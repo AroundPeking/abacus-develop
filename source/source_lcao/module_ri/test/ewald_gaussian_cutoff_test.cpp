@@ -19,6 +19,11 @@ void require(const bool condition, const char* message)
 
 int main()
 {
+    // This file checks the cutoff helper library itself.  Note that the
+    // production real-space path (Gaussian_Abfs::radial_cutoff) deliberately
+    // does NOT use real_space_radius: the l-aware radius leaves the bare ABFS
+    // support and breaks the V_bare - V_gauss cancellation.  Only the
+    // reciprocal cutoff (reciprocal_radius) is used with an l-dependent value.
     const double historical_exponent = 17.5;
     const double l8_tail = EwaldGaussianCutoff::real_space_multipole_tail(historical_exponent, 8);
     require(std::abs(l8_tail - 1.396683e-2) < 1.0e-8,

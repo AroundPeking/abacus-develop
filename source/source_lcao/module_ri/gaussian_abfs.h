@@ -44,7 +44,31 @@ class Gaussian_Abfs
   public:
     static double radial_cutoff(const double lambda, const int angular_momentum)
     {
-        return EwaldGaussianCutoff::real_space_radius(lambda, angular_momentum);
+        // The real-space Gaussian subtraction must stay strictly inside the
+        // support of the bare auxiliary orbital, otherwise V_bare - V_gauss
+        // stops cancelling and the Ewald split becomes wrong away from the
+        // origin.  The angular-momentum-aware radius returns e = lambda r^2/2
+        // up to 54.7 (l = 8), i.e. r = sqrt(2*54.7/lambda) = 10.46 bohr at
+        // lambda = 1, which exceeds the 10 bohr support of the ABFS orbitals
+        // used here for l >= 6.
+        //
+        // Keeping the historical angular-momentum-independent value
+        // sqrt(35/lambda) (e = 17.5) keeps every channel inside the support.
+        // Measured on MoS2 k12 the Gamma s-s element is 12624.06 with this
+        // cutoff, and the independent direct mixed-Fourier construction, which
+        // never subtracts a Gaussian, gives 12628.52 there (+0.035%).  The
+        // l-aware path instead gives 14096.07 (+11.7%) and breaks the 1/q
+        // positive-definite asymptotics of the 2D Coulomb kernel at q != 0.
+        //
+        // The reciprocal-space cutoff stays angular-momentum aware on purpose:
+        // it only controls how many G vectors enter the sum, and that was
+        // verified to be converged independently of this choice.
+        (void)angular_momentum;
+        if (lambda <= 0.0)
+        {
+            throw std::invalid_argument("Ewald Gaussian lambda must be positive");
+        }
+        return std::sqrt(35.0 / lambda);
     }
 
     void init(const UnitCell& ucell,
