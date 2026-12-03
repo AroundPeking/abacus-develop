@@ -20,7 +20,9 @@
 #include "exx_rotate_abfs.h"
 #include "gaussian_abfs.h"
 #include "source_basis/module_ao/elem_basis_idx_orb.h"
+#include "source_base/constants.h"
 #include "source_base/element_basis_index.h"
+#include "source_base/math_integral.h"
 #include "source_base/timer.h"
 #include "source_base/tool_title.h"
 #include "singular_value.h"
@@ -100,6 +102,32 @@ void Ewald_Vq<Tdata>::init(const UnitCell& ucell,
                                                         this->coulomb_param,
                                                         this->exact_ccp_rmesh_times);
     this->multipole = Exx_Abfs::Construct_Orbs::get_multipole(abfs_in);
+    this->s_second_moment.clear();
+    this->s_second_moment.resize(abfs_in.size());
+    for (std::size_t T = 0; T != abfs_in.size(); ++T)
+    {
+        if (abfs_in[T].empty())
+        {
+            continue;
+        }
+        this->s_second_moment[T].resize(abfs_in[T][0].size(), 0.0);
+        for (std::size_t N = 0; N != abfs_in[T][0].size(); ++N)
+        {
+            const Numerical_Orbital_Lm& orb_lm = abfs_in[T][0][N];
+            const int nr = orb_lm.getNr();
+            std::vector<double> integrand(static_cast<std::size_t>(nr), 0.0);
+            for (int ir = 0; ir != nr; ++ir)
+            {
+                const double r = orb_lm.getRadial(ir);
+                const double r2 = r * r;
+                integrand[static_cast<std::size_t>(ir)] = orb_lm.getPsi(ir) * r2 * r2;
+            }
+            ModuleBase::Integral::Simpson_Integral(nr,
+                                                   integrand.data(),
+                                                   orb_lm.getRab(),
+                                                   this->s_second_moment[T][N]);
+        }
+    }
     this->abfs = abfs_in;
     this->abfs_Lmax = 0;
     for (const auto& type_orbs : abfs_in)
@@ -378,9 +406,84 @@ double Ewald_Vq<Tdata>::cal_V_Rcut(const int it0, const int it1)
 template <typename Tdata>
 double Ewald_Vq<Tdata>::get_Rcut_max(const int it0, const int it1)
 {
-    double lcaos_rmax = this->lcaos_rcut.at(it0) * this->ccp_rmesh_times + this->lcaos_rcut.at(it1);
-    double g_lcaos_rmax = this->g_lcaos_rcut.at(it0) * this->ccp_rmesh_times + this->g_lcaos_rcut.at(it1);
-    return std::min(lcaos_rmax, g_lcaos_rmax);
+    const double lcaos_rmax = this->lcaos_rcut.at(it0) * this->ccp_rmesh_times + this->lcaos_rcut.at(it1);
+    const double g_lcaos_rmax = this->g_lcaos_rcut.at(it0) * this->ccp_rmesh_times + this->g_lcaos_rcut.at(it1);
+    const double abfs_rmax = this->abfs_rcut.at(it0) * this->ccp_rmesh_times + this->abfs_rcut.at(it1);
+    const double g_abfs_rmax = this->g_abfs_ccp_rcut.at(it0) + this->g_abfs_rcut.at(it1);
+    return std::min({lcaos_rmax, g_lcaos_rmax, abfs_rmax, g_abfs_rmax});
+}
+
+template <typename Tdata>
+void Ewald_Vq<Tdata>::apply_3d_gamma_g0_correction(const UnitCell& ucell,
+                                                   const int it0,
+                                                   const int it1,
+                                                   const int ik,
+                                                   RI::Tensor<std::complex<double>>& data) const
+{
+    if (this->ewald_dimension != 3
+        || this->kvec_c.at(static_cast<std::size_t>(ik)).norm() >= 1e-10
+        || std::abs(this->bare_multipole_scale) <= std::numeric_limits<double>::epsilon())
+    {
+        return;
+    }
+
+    // Remove the finite G=0 real-space Taylor terms in 3D so V_ewald(Gamma)
+    // uses the same G=0 convention as direct_reciprocal (positive semidefinite):
+    //   s-s: -(8*pi^2 / (3*Omega)) * (p0_A * R2_B + R2_A * p0_B)
+    //   p-p: +(16*pi^2 / Omega)    * p1_A * p1_B * delta_{m0, m1}
+    if (!this->multipole.at(it0).empty() && !this->multipole.at(it1).empty())
+    {
+        const double s_prefac
+            = this->bare_multipole_scale * (8.0 * ModuleBase::PI * ModuleBase::PI) / (3.0 * ucell.omega);
+        const std::size_t n0_max = this->multipole.at(it0).at(0).size();
+        const std::size_t n1_max = this->multipole.at(it1).at(0).size();
+        for (std::size_t n0 = 0; n0 != n0_max; ++n0)
+        {
+            const double pA = this->multipole.at(it0).at(0).at(n0);
+            const double r2A = this->s_second_moment.at(it0).at(n0);
+            const std::size_t index0 = this->index_abfs.at(it0).at(0).at(n0).at(0);
+            for (std::size_t n1 = 0; n1 != n1_max; ++n1)
+            {
+                const double pB = this->multipole.at(it1).at(0).at(n1);
+                const double r2B = this->s_second_moment.at(it1).at(n1);
+                const std::size_t index1 = this->index_abfs.at(it1).at(0).at(n1).at(0);
+                const double corr = s_prefac * (pA * r2B + r2A * pB);
+                data(index0, index1) += std::complex<double>(corr, 0.0);
+            }
+        }
+    }
+    if (this->multipole.at(it0).size() > 1 && this->multipole.at(it1).size() > 1)
+    {
+        const double p_prefac
+            = -this->bare_multipole_scale * (16.0 * ModuleBase::PI * ModuleBase::PI) / ucell.omega;
+        const std::size_t n0_max = this->multipole.at(it0).at(1).size();
+        const std::size_t n1_max = this->multipole.at(it1).at(1).size();
+        for (std::size_t n0 = 0; n0 != n0_max; ++n0)
+        {
+            const double pA = this->multipole.at(it0).at(1).at(n0);
+            for (std::size_t n1 = 0; n1 != n1_max; ++n1)
+            {
+                const double pB = this->multipole.at(it1).at(1).at(n1);
+                const double corr = p_prefac * pA * pB;
+                for (std::size_t m = 0; m != 3; ++m)
+                {
+                    const std::size_t index0 = this->index_abfs.at(it0).at(1).at(n0).at(m);
+                    const std::size_t index1 = this->index_abfs.at(it1).at(1).at(n1).at(m);
+                    data(index0, index1) += std::complex<double>(corr, 0.0);
+                }
+            }
+        }
+    }
+}
+
+template <typename Tdata>
+void Ewald_Vq<Tdata>::apply_3d_gamma_g0_correction(const UnitCell&,
+                                                   const int,
+                                                   const int,
+                                                   const int,
+                                                   std::array<RI::Tensor<std::complex<double>>, Ndim>&) const
+{
+    // G=0 terms are independent of atomic positions tau0 - tau1, so dVq has zero contribution.
 }
 
 template <typename Tdata>
@@ -1147,6 +1250,7 @@ auto Ewald_Vq<Tdata>::set_Vq_dVq(const UnitCell& ucell,
                     }
                 }
             }
+            this->apply_3d_gamma_g0_correction(ucell, it0, it1, ik, data);
 
 #pragma omp critical(Ewald_Vq_set_Vq_dVq)
             if (LRI_CV_Tools::exist(Vq_dVq_minus_gauss.at(list_A0_pair_k[i0]).at(re_index)))
@@ -1298,6 +1402,7 @@ auto Ewald_Vq<Tdata>::cal_Vs_split(const UnitCell& ucell,
                     }
                 }
             }
+            this->apply_3d_gamma_g0_correction(ucell, it0, it1, ik, data);
 
 #pragma omp critical(Ewald_Vq_cal_Vs_split)
             if (LRI_CV_Tools::exist(data))
@@ -1773,6 +1878,7 @@ auto Ewald_Vq<Tdata>::cal_long_range_Vs_gauss(const UnitCell& ucell, const doubl
                     }
                 }
             }
+            this->apply_3d_gamma_g0_correction(ucell, it0, it1, ik, data);
 
 #pragma omp critical(Ewald_Vq_cal_long_range_Vs_gauss)
             Vq_long_full[this->list_A0_pair_k[i0]][re_index] = std::move(data);

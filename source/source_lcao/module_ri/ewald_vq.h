@@ -155,6 +155,7 @@ class Ewald_Vq
     int abfs_Lmax = 0;
 
     std::vector<std::vector<std::vector<double>>> multipole;
+    std::vector<std::vector<double>> s_second_moment;
     ModuleBase::Element_Basis_Index::IndexLNM index_abfs;
     std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>> abfs;
     ModuleBase::Element_Basis_Index::IndexPermutation abfs_old_to_new;
@@ -305,6 +306,17 @@ class Ewald_Vq
 
     std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>> init_gauss(
         std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>>& orb_in);
+
+    inline void apply_3d_gamma_g0_correction(const UnitCell& ucell,
+                                             const int it0,
+                                             const int it1,
+                                             const int ik,
+                                             RI::Tensor<std::complex<double>>& data) const;
+    inline void apply_3d_gamma_g0_correction(const UnitCell& ucell,
+                                             const int it0,
+                                             const int it1,
+                                             const int ik,
+                                             std::array<RI::Tensor<std::complex<double>>, Ndim>& data) const;
 
     inline double cal_V_Rcut(const int it0, const int it1);
     inline double get_Rcut_max(const int it0, const int it1);
