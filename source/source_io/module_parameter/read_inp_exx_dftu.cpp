@@ -272,7 +272,7 @@ void ReadInput::item_exx()
         item.annotation = "Coulomb-metric energy threshold (Ha/pair) for otf_2c_lri ABFs";
         item.category = "Exact Exchange (LCAO)";
         item.type = "Real";
-        item.default_value = "5e-7";
+        item.default_value = "1e-6";
         read_sync_double(input.exx_otf_eps_cut);
         item.check_value = [](const Input_Item&, const Parameter& para) {
             if (para.input.exx_otf_eps_cut <= 0.0)

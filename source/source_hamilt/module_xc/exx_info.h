@@ -21,7 +21,7 @@ struct Exx_Info
 
         double pca_threshold = 0;
         std::string abfs_mode = "pca";
-        double otf_eps_cut = 5.0e-7;
+        double otf_eps_cut = 1.0e-6;
         double otf_eta = 3.0e-3;
         double otf_w0 = 4.0;
         int otf_lcap = 0;
