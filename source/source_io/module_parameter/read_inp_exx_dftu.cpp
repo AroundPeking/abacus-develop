@@ -251,6 +251,152 @@ void ReadInput::item_exx()
         this->add_item(item);
     }
     {
+        Input_Item item("exx_abfs_mode");
+        item.annotation = "auxiliary basis construction mode: pca or otf_2c_lri";
+        item.category = "Exact Exchange (LCAO)";
+        item.type = "String";
+        item.description = "Select pca for legacy on-site overlap PCA or otf_2c_lri for crystal-adaptive homonuclear/heteronuclear two-center LRI auxiliary basis generation.";
+        item.default_value = "pca";
+        item.unit = "";
+        read_sync_string(input.exx_abfs_mode);
+        item.check_value = [](const Input_Item&, const Parameter& para) {
+            if (para.input.exx_abfs_mode != "pca" && para.input.exx_abfs_mode != "otf_2c_lri")
+            {
+                ModuleBase::WARNING_QUIT("ReadInput", "exx_abfs_mode must be pca or otf_2c_lri");
+            }
+        };
+        this->add_item(item);
+    }
+    {
+        Input_Item item("exx_otf_eps_cut");
+        item.annotation = "Coulomb-metric energy threshold (Ha/pair) for otf_2c_lri ABFs";
+        item.category = "Exact Exchange (LCAO)";
+        item.type = "Real";
+        item.default_value = "5e-7";
+        read_sync_double(input.exx_otf_eps_cut);
+        item.check_value = [](const Input_Item&, const Parameter& para) {
+            if (para.input.exx_otf_eps_cut <= 0.0)
+            {
+                ModuleBase::WARNING_QUIT("ReadInput", "exx_otf_eps_cut must be > 0");
+            }
+        };
+        this->add_item(item);
+    }
+    {
+        Input_Item item("exx_otf_eta");
+        item.annotation = "dimensionless Coulomb-metric Tikhonov regularization for otf_2c_lri";
+        item.category = "Exact Exchange (LCAO)";
+        item.type = "Real";
+        item.default_value = "3e-3";
+        read_sync_double(input.exx_otf_eta);
+        item.check_value = [](const Input_Item&, const Parameter& para) {
+            if (para.input.exx_otf_eta < 0.0)
+            {
+                ModuleBase::WARNING_QUIT("ReadInput", "exx_otf_eta must be >= 0");
+            }
+        };
+        this->add_item(item);
+    }
+    {
+        Input_Item item("exx_otf_w0");
+        item.annotation = "on-site weight for otf_2c_lri (raw_z mode)";
+        item.category = "Exact Exchange (LCAO)";
+        item.type = "Real";
+        item.default_value = "4.0";
+        read_sync_double(input.exx_otf_w0);
+        item.check_value = [](const Input_Item&, const Parameter& para) {
+            if (para.input.exx_otf_w0 < 0.0)
+            {
+                ModuleBase::WARNING_QUIT("ReadInput", "exx_otf_w0 must be >= 0");
+            }
+        };
+        this->add_item(item);
+    }
+    {
+        Input_Item item("exx_otf_lcap");
+        item.annotation = "candidate pool L ceiling for otf_2c_lri (0 = auto max(2*lmax+4, 8))";
+        item.category = "Exact Exchange (LCAO)";
+        item.type = "Integer";
+        item.default_value = "0";
+        read_sync_int(input.exx_otf_lcap);
+        item.check_value = [](const Input_Item&, const Parameter& para) {
+            if (para.input.exx_otf_lcap < 0)
+            {
+                ModuleBase::WARNING_QUIT("ReadInput", "exx_otf_lcap must be >= 0");
+            }
+        };
+        this->add_item(item);
+    }
+    {
+        Input_Item item("exx_otf_nbessel");
+        item.annotation = "number of truncated spherical Bessel candidates per L for otf_2c_lri";
+        item.category = "Exact Exchange (LCAO)";
+        item.type = "Integer";
+        item.default_value = "22";
+        read_sync_int(input.exx_otf_nbessel);
+        item.check_value = [](const Input_Item&, const Parameter& para) {
+            if (para.input.exx_otf_nbessel < 1)
+            {
+                ModuleBase::WARNING_QUIT("ReadInput", "exx_otf_nbessel must be >= 1");
+            }
+        };
+        this->add_item(item);
+    }
+    {
+        Input_Item item("exx_otf_min_s");
+        item.annotation = "adaptive minimum l=0 functions for otf_2c_lri";
+        item.category = "Exact Exchange (LCAO)";
+        item.type = "Integer";
+        item.default_value = "12";
+        read_sync_int(input.exx_otf_min_s);
+        item.check_value = [](const Input_Item&, const Parameter& para) {
+            if (para.input.exx_otf_min_s < 0)
+            {
+                ModuleBase::WARNING_QUIT("ReadInput", "exx_otf_min_s must be >= 0");
+            }
+        };
+        this->add_item(item);
+    }
+    {
+        Input_Item item("exx_otf_bin_tol");
+        item.annotation = "neighbor shell clustering tolerance (bohr) for otf_2c_lri";
+        item.category = "Exact Exchange (LCAO)";
+        item.type = "Real";
+        item.default_value = "0.20";
+        read_sync_double(input.exx_otf_bin_tol);
+        item.check_value = [](const Input_Item&, const Parameter& para) {
+            if (para.input.exx_otf_bin_tol <= 0.0)
+            {
+                ModuleBase::WARNING_QUIT("ReadInput", "exx_otf_bin_tol must be > 0");
+            }
+        };
+        this->add_item(item);
+    }
+    {
+        Input_Item item("exx_otf_max_shells");
+        item.annotation = "maximum representative neighbor shells per species pair for otf_2c_lri";
+        item.category = "Exact Exchange (LCAO)";
+        item.type = "Integer";
+        item.default_value = "6";
+        read_sync_int(input.exx_otf_max_shells);
+        item.check_value = [](const Input_Item&, const Parameter& para) {
+            if (para.input.exx_otf_max_shells < 1)
+            {
+                ModuleBase::WARNING_QUIT("ReadInput", "exx_otf_max_shells must be >= 1");
+            }
+        };
+        this->add_item(item);
+    }
+    {
+        Input_Item item("exx_otf_out_abfs");
+        item.annotation = "write generated otf_2c_lri .abfs files to output directory";
+        item.category = "Exact Exchange (LCAO)";
+        item.type = "Boolean";
+        item.default_value = "0";
+        read_sync_bool(input.exx_otf_out_abfs);
+        this->add_item(item);
+    }
+    {
         Input_Item item("exx_c_threshold");
         item.annotation = "threshold to screen C matrix in exx";
         item.category = "Exact Exchange (LCAO)";

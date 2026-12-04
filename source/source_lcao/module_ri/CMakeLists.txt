@@ -19,6 +19,7 @@ if (ENABLE_LIBRI)
         exx_abfs_io.cpp
         exx_abfs_jle.cpp
         abfs_construct_pca.cpp
+        abfs_construct_otf_2clri.cpp
         exx_opt_orb_print.cpp
         exx_opt_orb.cpp
         gaussian_abfs.cpp

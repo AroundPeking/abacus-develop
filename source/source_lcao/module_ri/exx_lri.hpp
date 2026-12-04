@@ -10,6 +10,7 @@
 #include "ri_2d_comm.h"
 #include "ri_util.h"
 #include "source_lcao/module_ri/exx_rotate_abfs.h"
+#include "source_lcao/module_ri/abfs_construct_otf_2clri.h"
 #include "source_lcao/module_ri/exx_abfs_ctor_orbs.h"
 #include "source_lcao/module_ri/exx_abfs_io.h"
 #include "source_lcao/module_ri/conv_coulomb_pot_k.h"
@@ -443,13 +444,28 @@ inline std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>> prepare_abfs(
     const std::vector<std::string>& files_abfs,
     const ExxLriRuntime& runtime)
 {
-    std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>> abfs
-        = Exx_Abfs::Construct_Orbs::abfs_same_atom(
+    std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>> abfs;
+    if (info.abfs_mode == "otf_2c_lri")
+    {
+        abfs = ABFs_Construct::OTF_2cLRI::generate_abfs(
+            ucell,
+            orb,
+            lcaos,
+            info,
+            runtime.rank,
+            runtime.output_dir,
+            runtime.log,
+            runtime.cal_force);
+    }
+    else
+    {
+        abfs = Exx_Abfs::Construct_Orbs::abfs_same_atom(
             ucell,
             orb,
             lcaos,
             info.kmesh_times,
             pca_threshold);
+    }
     if (!files_abfs.empty())
     {
         abfs = Exx_Abfs::IO::construct_abfs(abfs, orb, files_abfs, info.kmesh_times);

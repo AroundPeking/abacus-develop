@@ -623,6 +623,16 @@ struct Input_para
     double exx_mixing_beta = 1.0;                ///< mixing_beta for outer-loop when exx_separate_loop=1
     std::string exx_real_number = "default";     ///< exx calculated in real or complex
     double exx_pca_threshold = 0.0001;           ///< threshold to screen on-site ABFs in exx
+    std::string exx_abfs_mode = "pca";           ///< ABF construction mode: pca or otf_2c_lri
+    double exx_otf_eps_cut = 5.0e-7;             ///< energy threshold (Ha/pair) for on-the-fly 2c-LRI ABFs
+    double exx_otf_eta = 3.0e-3;                 ///< dimensionless Coulomb-metric regularization for otf_2c_lri
+    double exx_otf_w0 = 4.0;                     ///< on-site weight for otf_2c_lri (raw_z mode)
+    int exx_otf_lcap = 0;                        ///< candidate L ceiling for otf_2c_lri (0 = auto max(2*lmax+4,8))
+    int exx_otf_nbessel = 22;                    ///< spherical Bessel candidates per L for otf_2c_lri
+    int exx_otf_min_s = 12;                      ///< adaptive minimum l=0 functions for otf_2c_lri
+    double exx_otf_bin_tol = 0.20;               ///< neighbor shell clustering tolerance (bohr) for otf_2c_lri
+    int exx_otf_max_shells = 6;                  ///< max representative shells per species pair for otf_2c_lri
+    bool exx_otf_out_abfs = false;               ///< write generated otf_2c_lri .abfs files to output directory
     double exx_c_threshold = 0.0001;             ///< threshold to screen C matrix in exx
     double exx_v_threshold = 0.1;                ///< threshold to screen C matrix in exx
     double exx_v_threshold_long = 0.0;           ///< threshold to screen long-range V matrix in exx

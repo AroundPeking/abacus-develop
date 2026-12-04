@@ -20,6 +20,16 @@ struct Exx_Info
         bool rotate_abfs = false;
 
         double pca_threshold = 0;
+        std::string abfs_mode = "pca";
+        double otf_eps_cut = 5.0e-7;
+        double otf_eta = 3.0e-3;
+        double otf_w0 = 4.0;
+        int otf_lcap = 0;
+        int otf_nbessel = 22;
+        int otf_min_s = 12;
+        double otf_bin_tol = 0.20;
+        int otf_max_shells = 6;
+        bool otf_out_abfs = false;
         std::vector<std::string> files_abfs;
         std::vector<std::string> files_shrink_abfs;
         double C_threshold = 0;

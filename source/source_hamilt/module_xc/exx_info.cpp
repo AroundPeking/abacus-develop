@@ -224,6 +224,16 @@ bool init_exx_info(Exx_Info& exx_info, const Input_para& inp)
 
         exx_info.info_ri.real_number = std::stoi(inp.exx_real_number);
         exx_info.info_ri.pca_threshold = inp.exx_pca_threshold;
+        exx_info.info_ri.abfs_mode = inp.exx_abfs_mode;
+        exx_info.info_ri.otf_eps_cut = inp.exx_otf_eps_cut;
+        exx_info.info_ri.otf_eta = inp.exx_otf_eta;
+        exx_info.info_ri.otf_w0 = inp.exx_otf_w0;
+        exx_info.info_ri.otf_lcap = inp.exx_otf_lcap;
+        exx_info.info_ri.otf_nbessel = inp.exx_otf_nbessel;
+        exx_info.info_ri.otf_min_s = inp.exx_otf_min_s;
+        exx_info.info_ri.otf_bin_tol = inp.exx_otf_bin_tol;
+        exx_info.info_ri.otf_max_shells = inp.exx_otf_max_shells;
+        exx_info.info_ri.otf_out_abfs = inp.exx_otf_out_abfs;
         exx_info.info_ri.C_threshold = inp.exx_c_threshold;
         exx_info.info_ri.V_threshold = inp.exx_v_threshold;
         exx_info.info_ri.V_threshold_long = inp.exx_v_threshold_long;
