@@ -1220,6 +1220,28 @@ void RPA_LRI<T, Tdata>::cal_postSCF_exx(const module_dm::DensityMatrix<T, Tdata>
     // and sync_from_global() was called, but this->info (value copy) already has the correct
     // coulomb_param from construction time, so those writes are redundant and removed.
     this->ccp_rmesh_times_ewald = this->info.ccp_rmesh_times;
+    // Ensure the Spencer-Alavi cut-Coulomb radial grid covers Rcut_spencer + Rcut_orb
+    // so cos(k * Rcut_spencer) does not alias into negative V_cut eigenvalues on large cells.
+    if (!this->orb_cutoff_.empty())
+    {
+        const double min_orb_rcut = *std::min_element(this->orb_cutoff_.begin(), this->orb_cutoff_.end());
+        if (min_orb_rcut > 0.0)
+        {
+            const double spencer_rcut = ExxLriDetail::default_spencer_rcut(ucell, kv);
+            const double min_spencer_rmesh_times = std::ceil(1.0 + spencer_rcut / min_orb_rcut);
+            if (this->ccp_rmesh_times_cut < min_spencer_rmesh_times)
+            {
+                if (this->runtime.rank == 0)
+                {
+                    std::cout << "Auto-enlarged rpa_ccp_rmesh_times_cut from " << this->ccp_rmesh_times_cut
+                              << " to " << min_spencer_rmesh_times
+                              << " (Spencer Rcut=" << spencer_rcut
+                              << " Bohr, min_orb_rcut=" << min_orb_rcut << " Bohr)" << std::endl;
+                }
+                this->ccp_rmesh_times_cut = min_spencer_rmesh_times;
+            }
+        }
+    }
     // Using rpa_ccp_rmesh_times to calculate cut Coulomb this->Vs_period
     Exx_Info::Exx_Info_RI local_info = this->info;
     local_info.ccp_rmesh_times = this->ccp_rmesh_times_cut;

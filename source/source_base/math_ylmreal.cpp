@@ -685,12 +685,12 @@ long double YlmReal::Fact(const int n)
     return f;
 }
 
-int YlmReal::Semi_Fact(const int n)
+double YlmReal::Semi_Fact(const int n)
 {
-    int semif = 1;
+    double semif = 1.0;
     for (int i=n; i>2; i -= 2)
     {
-        semif *= i;
+        semif *= static_cast<double>(i);
     }
     return semif;
 }
