@@ -16,11 +16,11 @@ namespace OTF_2cLRI
 
 struct Config
 {
-    double eps_cut = 1.0e-6;     ///< Global single-center Coulomb-metric energy threshold (Ha/pair)
+    double eps_cut = 1.0e-5;     ///< Global single-center Coulomb-metric energy threshold (Ha/pair)
     double eta = 3.0e-3;         ///< Dimensionless Coulomb-metric Tikhonov regularization for d > 0
     double w0 = 4.0;             ///< On-site (d = 0) weight relative to raw_z shell coordination numbers
     int lcap = 0;                ///< Candidate-pool L ceiling (0 = auto max(2*lmax_orb + 4, 8))
-    int n_bessel = 22;           ///< Number of truncated spherical Bessel candidates per L channel
+    int n_bessel = 0;            ///< Spherical Bessel candidates per L (0 = auto clamp(ceil(12.5*r_cut/pi), 22, 60))
     int min_s = 12;              ///< Adaptive minimum l=0 functions: min(min_s, N_pool_s)
     double bin_tol = 0.20;       ///< Neighbor shell clustering tolerance (bohr)
     int max_shells = 6;          ///< Max representative shells kept per unordered species pair

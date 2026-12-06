@@ -820,6 +820,7 @@ struct SpeciesData
     double r_cut = 0.0;
     int l_max_orb = 0;
     int L_max = 0;
+    int n_bessel_eff = 22;
 
     std::vector<double> r_grid;
     std::vector<double> r_weights;
@@ -894,9 +895,14 @@ struct SpeciesData
         }
         n_orb = static_cast<int>(orb_index.size());
 
+        // Resolve per-species spherical Bessel candidate count (0 = auto by r_cut so k_max >= 12.5 bohr^-1)
+        n_bessel_eff = (n_bessel > 0)
+            ? n_bessel
+            : std::max(22, std::min(60, static_cast<int>(std::ceil(12.5 * r_cut / kPi))));
+
         // Precompute spherical Bessel zeros for l = 0..L_max
-        std::vector<double> all_zeros(static_cast<std::size_t>(L_max + 1) * n_bessel, 0.0);
-        ModuleBase::Sphbes::sphbes_zeros(L_max, n_bessel, all_zeros.data(), true);
+        std::vector<double> all_zeros(static_cast<std::size_t>(L_max + 1) * n_bessel_eff, 0.0);
+        ModuleBase::Sphbes::sphbes_zeros(L_max, n_bessel_eff, all_zeros.data(), true);
 
         const int nk = static_cast<int>(k_grid.size());
         b_mat.resize(L_max + 1);
@@ -1001,9 +1007,9 @@ struct SpeciesData
             }
 
             // 2. Truncated spherical Bessel functions j_l(q_{l,alpha} * r)
-            for (int alpha = 0; alpha < n_bessel; ++alpha)
+            for (int alpha = 0; alpha < n_bessel_eff; ++alpha)
             {
-                const double q = all_zeros[static_cast<std::size_t>(l) * n_bessel + alpha] / r_cut;
+                const double q = all_zeros[static_cast<std::size_t>(l) * n_bessel_eff + alpha] / r_cut;
                 std::vector<double> f(nr, 0.0);
                 ModuleBase::Sphbes::sphbesj(nr, r_grid.data(), q, l, f.data());
                 f[nr - 1] = 0.0;
@@ -2171,7 +2177,8 @@ std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>> generate_abfs(
             compress_species(sp_data[T], M_accum[T], cfg, all_psis[T], n_ang);
             std::ostringstream ss;
             ss << "  " << sp_data[T].label << ": n_ang=" << n_ang
-               << ", L_eff=" << (static_cast<int>(all_psis[T].size()) - 1) << " (";
+               << ", L_eff=" << (static_cast<int>(all_psis[T].size()) - 1)
+               << ", nbessel=" << sp_data[T].n_bessel_eff << " (";
             for (std::size_t l = 0; l < all_psis[T].size(); ++l)
             {
                 if (l > 0) ss << " ";

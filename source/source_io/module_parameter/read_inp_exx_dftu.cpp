@@ -272,7 +272,7 @@ void ReadInput::item_exx()
         item.annotation = "Coulomb-metric energy threshold (Ha/pair) for otf_2c_lri ABFs";
         item.category = "Exact Exchange (LCAO)";
         item.type = "Real";
-        item.default_value = "1e-6";
+        item.default_value = "1e-5";
         read_sync_double(input.exx_otf_eps_cut);
         item.check_value = [](const Input_Item&, const Parameter& para) {
             if (para.input.exx_otf_eps_cut <= 0.0)
@@ -329,15 +329,15 @@ void ReadInput::item_exx()
     }
     {
         Input_Item item("exx_otf_nbessel");
-        item.annotation = "number of truncated spherical Bessel candidates per L for otf_2c_lri";
+        item.annotation = "number of truncated spherical Bessel candidates per L for otf_2c_lri (0 = auto by r_cut)";
         item.category = "Exact Exchange (LCAO)";
         item.type = "Integer";
-        item.default_value = "22";
+        item.default_value = "0";
         read_sync_int(input.exx_otf_nbessel);
         item.check_value = [](const Input_Item&, const Parameter& para) {
-            if (para.input.exx_otf_nbessel < 1)
+            if (para.input.exx_otf_nbessel < 0)
             {
-                ModuleBase::WARNING_QUIT("ReadInput", "exx_otf_nbessel must be >= 1");
+                ModuleBase::WARNING_QUIT("ReadInput", "exx_otf_nbessel must be >= 0");
             }
         };
         this->add_item(item);

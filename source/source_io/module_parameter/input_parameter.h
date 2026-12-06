@@ -624,11 +624,11 @@ struct Input_para
     std::string exx_real_number = "default";     ///< exx calculated in real or complex
     double exx_pca_threshold = 0.0001;           ///< threshold to screen on-site ABFs in exx
     std::string exx_abfs_mode = "pca";           ///< ABF construction mode: pca or otf_2c_lri
-    double exx_otf_eps_cut = 1.0e-6;             ///< energy threshold (Ha/pair) for on-the-fly 2c-LRI ABFs
+    double exx_otf_eps_cut = 1.0e-5;             ///< energy threshold (Ha/pair) for on-the-fly 2c-LRI ABFs
     double exx_otf_eta = 3.0e-3;                 ///< dimensionless Coulomb-metric regularization for otf_2c_lri
     double exx_otf_w0 = 4.0;                     ///< on-site weight for otf_2c_lri (raw_z mode)
     int exx_otf_lcap = 0;                        ///< candidate L ceiling for otf_2c_lri (0 = auto max(2*lmax+4,8))
-    int exx_otf_nbessel = 22;                    ///< spherical Bessel candidates per L for otf_2c_lri
+    int exx_otf_nbessel = 0;                     ///< spherical Bessel candidates per L for otf_2c_lri (0 = auto by r_cut)
     int exx_otf_min_s = 12;                      ///< adaptive minimum l=0 functions for otf_2c_lri
     double exx_otf_bin_tol = 0.20;               ///< neighbor shell clustering tolerance (bohr) for otf_2c_lri
     int exx_otf_max_shells = 6;                  ///< max representative shells per species pair for otf_2c_lri
