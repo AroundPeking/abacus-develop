@@ -263,7 +263,20 @@ std::vector<SternheimerABFBlochGridChannel> sample_sternheimer_abf_bloch_grid_ch
         {
             throw std::invalid_argument("Sternheimer ABFS perturbation atom type is out of range.");
         }
+        struct ActiveRadialGroup
+        {
+            const SternheimerRadialPerturbation* radial = nullptr;
+            double cutoff = 0.0;
+            std::vector<std::pair<std::size_t, int>> ch_and_ylm;
+        };
+        std::vector<ActiveRadialGroup> active_radials;
+        const std::size_t atom_ch_begin = channels.size();
+        int atom_max_l = 0;
+        double atom_max_cutoff = 0.0;
+        bool atom_any_coulomb_tail = false;
+        bool reached_max = false;
         int atom_local_index = 0;
+
         for (const SternheimerRadialPerturbation& radial: radials_by_type[type])
         {
             validate_radial(radial);
@@ -274,11 +287,15 @@ std::vector<SternheimerABFBlochGridChannel> sample_sternheimer_abf_bloch_grid_ch
                 throw std::invalid_argument(
                     "Coulomb multipole tails require an isolated grid and a charge-derived coefficient.");
             }
+            ActiveRadialGroup grp;
+            grp.radial = &radial;
+            grp.cutoff = radial.radial_grid.back();
             for (int m_index = 0; m_index != 2 * radial.angular_momentum + 1; ++m_index)
             {
                 if (max_channels > 0 && static_cast<int>(channels.size()) >= max_channels)
                 {
-                    return channels;
+                    reached_max = true;
+                    break;
                 }
                 if (channel_index < start_channel)
                 {
@@ -286,7 +303,6 @@ std::vector<SternheimerABFBlochGridChannel> sample_sternheimer_abf_bloch_grid_ch
                     ++atom_local_index;
                     continue;
                 }
-
                 SternheimerABFBlochGridChannel channel;
                 channel.channel_index = channel_index++;
                 channel.atom_index = static_cast<int>(iat);
@@ -297,68 +313,113 @@ std::vector<SternheimerABFBlochGridChannel> sample_sternheimer_abf_bloch_grid_ch
                 channel.magnetic_index = m_index;
                 channel.label = radial.label;
                 channel.potential_r.assign(size, std::complex<double>(0.0, 0.0));
+                const std::size_t ch_idx = channels.size();
+                channels.push_back(std::move(channel));
+                grp.ch_and_ylm.emplace_back(ch_idx, radial.angular_momentum * radial.angular_momentum + m_index);
+            }
+            if (!grp.ch_and_ylm.empty())
+            {
+                atom_max_l = std::max(atom_max_l, radial.angular_momentum);
+                atom_max_cutoff = std::max(atom_max_cutoff, grp.cutoff);
+                atom_any_coulomb_tail = atom_any_coulomb_tail || radial.continue_coulomb_tail;
+                active_radials.push_back(std::move(grp));
+            }
+            if (reached_max)
+            {
+                break;
+            }
+        }
 
-                const int ylm_index = radial.angular_momentum * radial.angular_momentum + m_index;
-                const double cutoff = radial.radial_grid.back();
-                double channel_max_abs = 0.0;
-#pragma omp parallel reduction(max : channel_max_abs)
-                {
-                    std::vector<double> ylm;
+        const std::size_t atom_nch = channels.size() - atom_ch_begin;
+        if (atom_nch > 0)
+        {
+            std::vector<double> max_abs_by_ch(atom_nch, 0.0);
+#pragma omp parallel
+            {
+                std::vector<double> ylm;
+                std::vector<double> local_max(atom_nch, 0.0);
 #pragma omp for collapse(3) schedule(static)
-                    for (int iz = 0; iz != grid.nz; ++iz)
+                for (int iz = 0; iz != grid.nz; ++iz)
+                {
+                    for (int iy = 0; iy != grid.ny; ++iy)
                     {
-                        for (int iy = 0; iy != grid.ny; ++iy)
+                        for (int ix = 0; ix != grid.nx; ++ix)
                         {
-                            for (int ix = 0; ix != grid.nx; ++ix)
-                            {
-                                const std::array<double, 3> position
-                                    = sternheimer_fd_grid_cartesian_position(grid, ix, iy, iz);
-                                const std::array<double, 3> displacement{position[0] - atom_positions[iat].x,
-                                                                         position[1] - atom_positions[iat].y,
-                                                                         position[2] - atom_positions[iat].z};
-                                const std::array<PeriodicImageRange, 3> image_ranges
-                                    = periodic_image_ranges(displacement, grid, cutoff);
-                                const int ir = grid_index(grid, ix, iy, iz);
+                            const std::array<double, 3> position
+                                = sternheimer_fd_grid_cartesian_position(grid, ix, iy, iz);
+                            const std::array<double, 3> displacement{position[0] - atom_positions[iat].x,
+                                                                     position[1] - atom_positions[iat].y,
+                                                                     position[2] - atom_positions[iat].z};
+                            const std::array<PeriodicImageRange, 3> image_ranges
+                                = periodic_image_ranges(displacement, grid, atom_max_cutoff);
+                            const int ir = grid_index(grid, ix, iy, iz);
 
-                                for (int rz = image_ranges[2].first; rz <= image_ranges[2].last; ++rz)
+                            for (int rz = image_ranges[2].first; rz <= image_ranges[2].last; ++rz)
+                            {
+                                for (int ry = image_ranges[1].first; ry <= image_ranges[1].last; ++ry)
                                 {
-                                    for (int ry = image_ranges[1].first; ry <= image_ranges[1].last; ++ry)
+                                    for (int rx = image_ranges[0].first; rx <= image_ranges[0].last; ++rx)
                                     {
-                                        for (int rx = image_ranges[0].first; rx <= image_ranges[0].last; ++rx)
+                                        const std::array<int, 3> image{rx, ry, rz};
+                                        const std::array<double, 3> translation
+                                            = sternheimer_fd_grid_lattice_translation(grid, image);
+                                        const double dx = displacement[0] - translation[0];
+                                        const double dy = displacement[1] - translation[1];
+                                        const double dz = displacement[2] - translation[2];
+                                        const double radius = std::sqrt(dx * dx + dy * dy + dz * dz);
+                                        if (radius > atom_max_cutoff && !atom_any_coulomb_tail)
                                         {
-                                            const std::array<int, 3> image{rx, ry, rz};
-                                            const std::array<double, 3> translation
-                                                = sternheimer_fd_grid_lattice_translation(grid, image);
-                                            const double dx = displacement[0] - translation[0];
-                                            const double dy = displacement[1] - translation[1];
-                                            const double dz = displacement[2] - translation[2];
-                                            const double radius = std::sqrt(dx * dx + dy * dy + dz * dz);
-                                            if (radius > cutoff && !radial.continue_coulomb_tail)
+                                            continue;
+                                        }
+                                        evaluate_real_spherical_harmonics(atom_max_l, dx, dy, dz, ylm);
+                                        const std::complex<double> phase = sternheimer_bloch_phase(qpoint, image);
+
+                                        for (const auto& grp : active_radials)
+                                        {
+                                            const auto& radial = *grp.radial;
+                                            if (radius > grp.cutoff && !radial.continue_coulomb_tail)
                                             {
                                                 continue;
                                             }
-                                            evaluate_real_spherical_harmonics(radial.angular_momentum, dx, dy, dz, ylm);
-                                            // Outside a compact charge, the isolated l-channel potential is r^(-l-1).
                                             const double radial_value
-                                                = radius > cutoff ? radial.coulomb_tail_coefficient
-                                                                        / std::pow(radius, radial.angular_momentum + 1)
-                                                                  : interpolate_radial(radial.radial_grid,
-                                                                                       radial.radial_values,
-                                                                                       radius);
-                                            const double radial_angular_value = radial_value * ylm[ylm_index];
-                                            const std::complex<double> phase = sternheimer_bloch_phase(qpoint, image);
-                                            channel.potential_r[ir] += phase * radial_angular_value;
+                                                = radius > grp.cutoff
+                                                      ? radial.coulomb_tail_coefficient
+                                                            / std::pow(radius, radial.angular_momentum + 1)
+                                                      : interpolate_radial(radial.radial_grid,
+                                                                           radial.radial_values,
+                                                                           radius);
+                                            const std::complex<double> scaled = phase * radial_value;
+                                            for (const auto& cy : grp.ch_and_ylm)
+                                            {
+                                                channels[cy.first].potential_r[ir] += scaled * ylm[cy.second];
+                                            }
                                         }
                                     }
                                 }
-                                channel_max_abs = std::max(channel_max_abs, std::abs(channel.potential_r[ir]));
+                            }
+                            for (std::size_t k = 0; k < atom_nch; ++k)
+                            {
+                                local_max[k] = std::max(local_max[k], std::abs(channels[atom_ch_begin + k].potential_r[ir]));
                             }
                         }
                     }
                 }
-                channel.max_abs = channel_max_abs;
-                channels.push_back(std::move(channel));
+#pragma omp critical
+                {
+                    for (std::size_t k = 0; k < atom_nch; ++k)
+                    {
+                        max_abs_by_ch[k] = std::max(max_abs_by_ch[k], local_max[k]);
+                    }
+                }
             }
+            for (std::size_t k = 0; k < atom_nch; ++k)
+            {
+                channels[atom_ch_begin + k].max_abs = max_abs_by_ch[k];
+            }
+        }
+        if (reached_max)
+        {
+            return channels;
         }
     }
     return channels;

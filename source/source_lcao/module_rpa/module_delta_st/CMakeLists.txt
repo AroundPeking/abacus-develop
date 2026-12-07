@@ -18,6 +18,16 @@ set(DELTA_ST_OBJECTS
   sternheimer_fd_preconditioner.cpp
   sternheimer_fd_projector_sampler.cpp
   sternheimer_fd_solver.cpp
+  sternheimer_fe_basis.cpp
+  sternheimer_fe_mesh.cpp
+  sternheimer_fe_assembly.cpp
+  sternheimer_fe_transfer.cpp
+  sternheimer_fe_hamiltonian.cpp
+  sternheimer_fe_delta.cpp
+  sternheimer_fe_chi0.cpp
+  sternheimer_fe_gw.cpp
+  sternheimer_fe_molecular_driver.cpp
+  sternheimer_fe_abacus_nonlocal.cpp
   sternheimer_galerkin_audit.cpp
   sternheimer_galerkin_operator.cpp
   sternheimer_grid_diagnostics.cpp

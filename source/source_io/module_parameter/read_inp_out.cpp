@@ -1961,6 +1961,32 @@ If EXX(exact exchange) is calculated (i.e. dft_fuctional==hse/hf/pbe0/scan0 or r
         this->add_item(item);
     }
     {
+        Input_Item item("sternheimer_response_discretization");
+        item.annotation = "Sternheimer real-space response discretization: fd or fe";
+        item.category = "Output information";
+        item.type = "String";
+        item.description = "Select the real-space discretization used by Delta-Sternheimer response solves: "
+                           "fd (uniform finite difference) or fe (4th-order Lagrange finite element).";
+        item.default_value = "fd";
+        item.unit = "";
+        item.set_availability("basis_type==lcao and out_sternheimer_librpa==true and sternheimer_delta==true");
+        read_sync_string(input.sternheimer_response_discretization);
+        item.reset_value = [](const Input_Item& item, Parameter& para) {
+            std::transform(para.input.sternheimer_response_discretization.begin(),
+                           para.input.sternheimer_response_discretization.end(),
+                           para.input.sternheimer_response_discretization.begin(),
+                           [](const unsigned char character) { return static_cast<char>(std::tolower(character)); });
+        };
+        item.check_value = [](const Input_Item& item, const Parameter& para) {
+            if (para.input.sternheimer_response_discretization != "fd"
+                && para.input.sternheimer_response_discretization != "fe")
+            {
+                ModuleBase::WARNING_QUIT("ReadInput", item.label + " must be fd or fe.");
+            }
+        };
+        this->add_item(item);
+    }
+    {
         Input_Item item("sternheimer_fd_order");
         item.annotation = "finite-difference Laplacian order for Sternheimer grid equations";
         item.category = "Output information";

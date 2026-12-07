@@ -24,7 +24,10 @@
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_chi0_mpi.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_coulomb_whitening.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_delta.h"
+#include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_molecular_driver.h"
+#include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_gw.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_abacus_fd_nonlocal.h"
+#include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_abacus_nonlocal.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_fd_solver.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_grid_diagnostics.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_galerkin_audit.h"
@@ -36,6 +39,10 @@
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_weak_q_dispatch.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_weak_q_reference.h"
 #include <fftw3.h>
+#include <mkl.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_periodic_solver.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_rpa.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_response_grid.h"
@@ -1534,7 +1541,22 @@ SternheimerPeriodicABFGridData build_abfs_full_coulomb_bloch_grid_channels(
     {
         result.densities = result.potentials;
     }
-    solve_sternheimer_abf_periodic_full_coulomb_in_place(result.potentials, grid, qpoint, gamma_inverse_k2);
+    if (runtime.input.exx_ewald_dimension == 2 && env_is_true("ABACUS_STERNHEIMER_PERIODIC_STRICT2D"))
+    {
+        const bool is_gamma_q = (std::abs(qpoint[0]) <= 1.0e-10 && std::abs(qpoint[1]) <= 1.0e-10 && std::abs(qpoint[2]) <= 1.0e-10);
+        if (is_gamma_q)
+        {
+            solve_sternheimer_abf_strict2d_coulomb_finite_part_in_place(result.potentials, grid, qpoint);
+        }
+        else
+        {
+            solve_sternheimer_abf_strict2d_coulomb_in_place(result.potentials, grid, qpoint);
+        }
+    }
+    else
+    {
+        solve_sternheimer_abf_periodic_full_coulomb_in_place(result.potentials, grid, qpoint, gamma_inverse_k2);
+    }
     append_chi0_progress_event("abfs_coulomb_ready",
                                0,
                                -1,
@@ -1790,7 +1812,8 @@ std::vector<SternheimerDeltaGridFunction> build_lcao_grid_functions_from_coeffic
     const SternheimerFDHamiltonian::Grid& grid,
     const LCAO_Orbitals& orb,
     const SternheimerReducedKPoint& kpoint,
-    const std::vector<std::vector<SternheimerFDHamiltonian::Complex>>& coefficients)
+    const std::vector<std::vector<SternheimerFDHamiltonian::Complex>>& coefficients,
+    const bool include_gradients = true)
 {
     if (coefficients.empty())
     {
@@ -1799,6 +1822,187 @@ std::vector<SternheimerDeltaGridFunction> build_lcao_grid_functions_from_coeffic
     const int grid_size = grid.size();
     constexpr int sample_chunk_size = 8192;
     std::vector<SternheimerDeltaGridFunction> functions(coefficients.size());
+    if (!include_gradients)
+    {
+        const std::size_t nstates = coefficients.size();
+        for (SternheimerDeltaGridFunction& function: functions)
+        {
+            function.values.assign(static_cast<std::size_t>(grid_size),
+                                   SternheimerFDHamiltonian::Complex(0.0, 0.0));
+        }
+        struct FastAtomImage
+        {
+            std::array<double, 3> shift;
+            std::vector<double> C_re;
+            std::vector<double> C_im;
+        };
+        struct FastAtomTask
+        {
+            int type = 0;
+            int ia = 0;
+            int atom_index = 0;
+            int orbital_count = 0;
+            double rcut2 = 0.0;
+            std::unique_ptr<ModuleGint::GintAtom> sampler;
+            std::vector<FastAtomImage> images;
+        };
+        std::vector<Atom> sampling_atoms(static_cast<std::size_t>(ucell.ntype));
+        std::vector<FastAtomTask> atom_tasks;
+        std::size_t ao_begin = 0;
+        int atom_index = 0;
+        for (int type = 0; type != ucell.ntype; ++type)
+        {
+            const Atom& unitcell_atom = ucell.atoms[type];
+            const Numerical_Orbital& atom_orbitals = orb.Phi[type];
+            Atom& sa = sampling_atoms[static_cast<std::size_t>(type)];
+            sa.nwl = atom_orbitals.getLmax();
+            sa.l_nchi.resize(static_cast<std::size_t>(sa.nwl + 1), 0);
+            for (int l = 0; l <= sa.nwl; ++l)
+            {
+                sa.l_nchi[static_cast<std::size_t>(l)] = atom_orbitals.getNchi(l);
+            }
+            int orbital_count = 0; for (int l = 0; l <= sa.nwl; ++l) { orbital_count += (2 * l + 1) * sa.l_nchi[static_cast<std::size_t>(l)]; }
+            sa.nw = orbital_count;
+            const double rcut = atom_orbitals.getRcut();
+            for (int ia = 0; ia != unitcell_atom.na; ++ia, ++atom_index)
+            {
+                for (const auto& sc: coefficients)
+                {
+                    if (ao_begin + static_cast<std::size_t>(orbital_count) > sc.size())
+                    {
+                        throw std::runtime_error("Sternheimer direct LCAO sampling coefficient basis is smaller than the sampled AO basis.");
+                    }
+                }
+                const ModuleBase::Vector3<double> apos = unitcell_atom.tau[ia] * ucell.lat0;
+                const std::vector<std::array<int, 3>> periodic_images
+                    = enumerate_delta_sternheimer_periodic_images(grid, {apos.x, apos.y, apos.z}, rcut);
+                FastAtomTask task;
+                task.type = type;
+                task.ia = ia;
+                task.atom_index = atom_index;
+                task.orbital_count = orbital_count;
+                task.rcut2 = rcut * rcut;
+                task.sampler = std::make_unique<ModuleGint::GintAtom>(
+                    &unitcell_atom,
+                    type,
+                    ia,
+                    atom_index,
+                    ModuleGint::Vec3i(0, 0, 0),
+                    ModuleGint::Vec3i(0, 0, 0),
+                    ModuleGint::Vec3d(0.0, 0.0, 0.0),
+                    &orb.Phi[type],
+                    &ucell);
+                task.images.reserve(periodic_images.size());
+                for (const auto& image: periodic_images)
+                {
+                    FastAtomImage fi;
+                    const auto trans = sternheimer_fd_grid_lattice_translation(grid, image);
+                    fi.shift = {apos.x + trans[0], apos.y + trans[1], apos.z + trans[2]};
+                    const auto phase = sternheimer_bloch_phase(kpoint, image);
+                    fi.C_re.resize(static_cast<std::size_t>(orbital_count) * nstates);
+                    fi.C_im.resize(static_cast<std::size_t>(orbital_count) * nstates);
+                    for (std::size_t s = 0; s != nstates; ++s)
+                    {
+                        for (int o = 0; o != orbital_count; ++o)
+                        {
+                            const auto w = phase * coefficients[s][ao_begin + static_cast<std::size_t>(o)];
+                            fi.C_re[static_cast<std::size_t>(o) * nstates + s] = w.real();
+                            fi.C_im[static_cast<std::size_t>(o) * nstates + s] = w.imag();
+                        }
+                    }
+                    task.images.push_back(std::move(fi));
+                }
+                atom_tasks.push_back(std::move(task));
+                ao_begin += static_cast<std::size_t>(orbital_count);
+            }
+        }
+        for (const auto& sc: coefficients)
+        {
+            if (sc.size() != ao_begin)
+            {
+                throw std::runtime_error("Sternheimer direct LCAO sampling coefficient basis exceeds the sampled AO basis.");
+            }
+        }
+        const int fast_chunk = 4096;
+        const int nchunks = (grid_size + fast_chunk - 1) / fast_chunk;
+        const int ny_nz = grid.ny * grid.nz;
+#pragma omp parallel
+        {
+            mkl_set_num_threads_local(1);
+            std::vector<int> active_local;
+            std::vector<ModuleGint::Vec3d> active_coords;
+            std::vector<double> active_vals;
+            std::vector<double> buf_re;
+            std::vector<double> buf_im;
+            std::vector<std::array<double, 3>> chunk_pos;
+            active_local.reserve(static_cast<std::size_t>(fast_chunk));
+            active_coords.reserve(static_cast<std::size_t>(fast_chunk));
+            chunk_pos.resize(static_cast<std::size_t>(fast_chunk));
+#pragma omp for schedule(dynamic, 4)
+            for (int ich = 0; ich < nchunks; ++ich)
+            {
+                const int first = ich * fast_chunk;
+                const int cur_chunk = std::min(fast_chunk, grid_size - first);
+                for (int local = 0; local != cur_chunk; ++local)
+                {
+                    const int linear = first + local;
+                    const int ix = linear / ny_nz;
+                    const int rem = linear - ix * ny_nz;
+                    const int iy = rem / grid.nz;
+                    const int iz = rem - iy * grid.nz;
+                    chunk_pos[static_cast<std::size_t>(local)] = sternheimer_fd_grid_cartesian_position(grid, ix, iy, iz);
+                }
+                for (const FastAtomTask& task: atom_tasks)
+                {
+                    const ModuleGint::GintAtom& sampler = *task.sampler;
+                    for (const FastAtomImage& fi: task.images)
+                    {
+                        active_local.clear();
+                        active_coords.clear();
+                        const double sx = fi.shift[0], sy = fi.shift[1], sz = fi.shift[2];
+                        const double r2max = task.rcut2;
+                        for (int local = 0; local != cur_chunk; ++local)
+                        {
+                            const auto& pos = chunk_pos[static_cast<std::size_t>(local)];
+                            const double dx = pos[0] - sx;
+                            const double dy = pos[1] - sy;
+                            const double dz = pos[2] - sz;
+                            if (dx * dx + dy * dy + dz * dz < r2max)
+                            {
+                                active_local.push_back(first + local);
+                                active_coords.emplace_back(dx, dy, dz);
+                            }
+                        }
+                        if (active_coords.empty()) continue;
+                        const int M = static_cast<int>(active_coords.size());
+                        const int K = task.orbital_count;
+                        const int N = static_cast<int>(nstates);
+                        active_vals.assign(static_cast<std::size_t>(M) * static_cast<std::size_t>(K), 0.0);
+                        sampler.set_phi(active_coords, K, active_vals.data());
+                        buf_re.resize(static_cast<std::size_t>(M) * nstates);
+                        buf_im.resize(static_cast<std::size_t>(M) * nstates);
+                        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K,
+                                    1.0, active_vals.data(), K, fi.C_re.data(), N, 0.0, buf_re.data(), N);
+                        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K,
+                                    1.0, active_vals.data(), K, fi.C_im.data(), N, 0.0, buf_im.data(), N);
+                        for (std::size_t s = 0; s != nstates; ++s)
+                        {
+                            auto* dst = functions[s].values.data();
+                            for (int i = 0; i != M; ++i)
+                            {
+                                dst[active_local[static_cast<std::size_t>(i)]]
+                                    += SternheimerFDHamiltonian::Complex(
+                                        buf_re[static_cast<std::size_t>(i) * nstates + s],
+                                        buf_im[static_cast<std::size_t>(i) * nstates + s]);
+                            }
+                        }
+                    }
+                }
+            }
+            mkl_set_num_threads_local(0);
+        }
+        return functions;
+    }
     for (SternheimerDeltaGridFunction& function: functions)
     {
         function.values.assign(static_cast<std::size_t>(grid_size),
@@ -1943,7 +2147,8 @@ SternheimerSampledLCAOKPoint sample_sternheimer_lcao_kpoint(
     const bool include_unoccupied,
     const int requested_unoccupied_states,
     const double volume_element,
-    const double norm_tolerance)
+    const double norm_tolerance,
+    const bool include_gradients = true)
 {
     SternheimerSampledLCAOKPoint sampled;
     const std::size_t occupied_count
@@ -1966,7 +2171,7 @@ SternheimerSampledLCAOKPoint sample_sternheimer_lcao_kpoint(
     }
     std::vector<SternheimerDeltaGridFunction> all_functions
         = build_lcao_grid_functions_from_coefficients(
-            ucell, grid, orbitals, sternheimer_lcao_grid_kpoint(record), all_coefficients);
+            ucell, grid, orbitals, sternheimer_lcao_grid_kpoint(record), all_coefficients, include_gradients);
 
     if (all_functions.size() != occupied_count + sampled_unoccupied_count)
     {
@@ -1982,7 +2187,28 @@ SternheimerSampledLCAOKPoint sample_sternheimer_lcao_kpoint(
         const double norm = sternheimer_fd_grid_norm(occupied_function.values, volume_element);
         if (norm <= norm_tolerance)
         {
-            throw std::runtime_error("Sternheimer periodic sampled occupied function has zero norm.");
+            double coefficient_norm_squared = 0.0;
+            double coefficient_max = 0.0;
+            for (const SternheimerFDHamiltonian::Complex& value: all_coefficients[ib])
+            {
+                coefficient_norm_squared += std::norm(value);
+                coefficient_max = std::max(coefficient_max, std::abs(value));
+            }
+            double sampled_max = 0.0;
+            for (const SternheimerFDHamiltonian::Complex& value: occupied_function.values)
+            {
+                sampled_max = std::max(sampled_max, std::abs(value));
+            }
+            std::ostringstream diagnostic;
+            diagnostic << "Sternheimer periodic sampled occupied function has zero norm: band=" << ib + 1
+                       << " local_k=" << record.local_k_index + 1
+                       << " global_k=" << record.global_k_index + 1
+                       << " k=" << record.kpoint[0] << ',' << record.kpoint[1] << ',' << record.kpoint[2]
+                       << " coeff_l2=" << std::sqrt(coefficient_norm_squared)
+                       << " coeff_max=" << coefficient_max
+                       << " sampled_max=" << sampled_max
+                       << " norm=" << norm << " tol=" << norm_tolerance;
+            throw std::runtime_error(diagnostic.str());
         }
         sampled.occupied_raw_norm_min = std::min(sampled.occupied_raw_norm_min, norm);
         sampled.occupied_raw_norm_max = std::max(sampled.occupied_raw_norm_max, norm);
@@ -4430,6 +4656,54 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                                    + std::to_string(grid_data.grid.nz) + ",grid_size="
                                    + std::to_string(grid_data.grid.size()),
                                runtime);
+    if (env_is_true("ABACUS_STERNHEIMER_SAMPLE_ONLY_DIAGNOSTIC"))
+    {
+        if (response_plan.kq_pairs.empty() || response_kpoints.empty())
+        {
+            throw std::runtime_error("Sample-only Sternheimer diagnostic found no full k-point records.");
+        }
+        double occupied_norm_min = std::numeric_limits<double>::infinity();
+        double occupied_norm_max = 0.0;
+        std::size_t sampled_occupied_states = 0;
+        for (const SternheimerLCAOOccupiedKPoint& record: response_kpoints)
+        {
+            const SternheimerSampledLCAOKPoint sampled = sample_sternheimer_lcao_kpoint(
+                ucell,
+                grid_data.grid,
+                orbitals,
+                record,
+                0,
+                false,
+                0,
+                grid_data.volume_element,
+                runtime.input.sternheimer_delta_norm_tol);
+            occupied_norm_min = std::min(occupied_norm_min, sampled.occupied_raw_norm_min);
+            occupied_norm_max = std::max(occupied_norm_max, sampled.occupied_raw_norm_max);
+            sampled_occupied_states += sampled.occupied_raw_norms.size();
+        }
+        append_chi0_progress_event("sample_only_complete",
+                                   0,
+                                   -1,
+                                   -1,
+                                   -1,
+                                   0,
+                                   nullptr,
+                                   -1.0,
+                                   elapsed_seconds_since(chi0_start_time),
+                                   "full_kpoints=" + std::to_string(response_kpoints.size())
+                                       + ",occupied_states=" + std::to_string(sampled_occupied_states),
+                                   runtime);
+        if (runtime.rank == 0)
+        {
+            out << "status diagnostic_only\nphysical_result no\nresponse_equations 0\n"
+                << "sample_only_complete yes\n"
+                << "sampled_full_kpoints " << response_kpoints.size() << '\n'
+                << "sampled_occupied_states " << sampled_occupied_states << '\n'
+                << "occupied_norm_min " << occupied_norm_min << '\n'
+                << "occupied_norm_max " << occupied_norm_max << '\n';
+        }
+        return;
+    }
     if (use_weak_q_unit)
     {
         run_sternheimer_weak_q_unit(ucell, orbitals, make_sternheimer_fd_full_grid(pw_basis), grid_data,
@@ -4788,6 +5062,250 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
     const std::vector<std::size_t> owned_pair_indices
         = kpoint_schedule.owned_pair_indices(response_plan, use_kpoint_mpi ? local_kpoint_group : 0);
     std::vector<SternheimerPartialResponseRecord> local_partial_records;
+    if (runtime.input.sternheimer_response_discretization == "fe")
+    {
+        if (use_symmetry_partial_response || use_supercell_translation_sum)
+        {
+            throw std::runtime_error("Periodic FE response currently requires symmetry=-1 without supercell translation sum.");
+        }
+        const std::vector<ModuleRI::fe::SternheimerFENonlocalAtom> fe_nonlocal_atoms
+            = ModuleRI::fe::make_sternheimer_fe_nonlocal_atoms_from_unitcell(ucell);
+        const int fe_default_n = positive_int_from_env("ABACUS_STERNHEIMER_FE_ELEMENTS", 4);
+        const int fe_n1 = positive_int_from_env("ABACUS_STERNHEIMER_FE_NX", fe_default_n);
+        const int fe_n2 = positive_int_from_env("ABACUS_STERNHEIMER_FE_NY", fe_default_n);
+        const int fe_nz = positive_int_from_env("ABACUS_STERNHEIMER_FE_NZ", fe_default_n);
+        const int fe_order = positive_int_from_env("ABACUS_STERNHEIMER_FE_ORDER", 4);
+        const double fe_graded_z_hw = nonnegative_double_from_env("ABACUS_STERNHEIMER_FE_GRADED_Z_HALF_WIDTH", 0.0);
+        const double fe_graded_z_center = nonnegative_double_from_env("ABACUS_STERNHEIMER_FE_Z_CENTER", 0.0);
+        const double fe_grade_xy = nonnegative_double_from_env("ABACUS_STERNHEIMER_FE_GRADE_XY", 0.0);
+        const double fe_sigma_xy = positive_double_from_env("ABACUS_STERNHEIMER_FE_SIGMA_XY", 0.12);
+        const double fe_grade_z = nonnegative_double_from_env("ABACUS_STERNHEIMER_FE_GRADE_Z", 0.0);
+        const double fe_sigma_z = positive_double_from_env("ABACUS_STERNHEIMER_FE_SIGMA_Z", 0.10);
+        const double fe_tol = positive_double_from_env("ABACUS_STERNHEIMER_FE_TOL", 1.0e-7);
+        const int fe_max_iter = positive_int_from_env("ABACUS_STERNHEIMER_FE_MAX_ITER", 5000);
+        const int fe_quad = positive_int_from_env("ABACUS_STERNHEIMER_FE_QUAD", 5);
+
+        const std::vector<double> fe_local_potential = response_grid.independent
+            ? independent_response_full_potential
+            : (use_kpoint_mpi ? kpoint_parallel_full_potential : copy_sternheimer_full_local_potential(potential, pw_basis, 0));
+        const auto fd_lattice = sternheimer_fd_grid_lattice_vectors(grid_data.grid);
+        int fe_dims[3] = {grid_data.grid.nx, grid_data.grid.ny, grid_data.grid.nz};
+        double fe_cell[3][3];
+        for (int comp = 0; comp < 3; ++comp)
+        {
+            for (int dir = 0; dir < 3; ++dir)
+            {
+                // FD lattice_vectors is row-major [dir][comp]; FE cell is column-major [comp][dir].
+                fe_cell[comp][dir] = fd_lattice[dir][comp];
+            }
+        }
+
+        if (env_is_true("ABACUS_STERNHEIMER_FE_GW"))
+        {
+            ModuleRI::fe::SternheimerFEGWPeriodicInput gw_input;
+            for (int d=0;d<3;++d){gw_input.local_potential.dims[d]=fe_dims[d]; for(int e=0;e<3;++e) gw_input.local_potential.cell[d][e]=fe_cell[d][e];} gw_input.local_potential.values=fe_local_potential;
+            gw_input.local_potential.z_fastest = true;
+            gw_input.atoms = fe_nonlocal_atoms;
+            gw_input.n1 = fe_n1;
+            gw_input.n2 = fe_n2;
+            gw_input.nz = fe_nz;
+            gw_input.order = fe_order;
+            gw_input.grade_xy_strength = fe_grade_xy;
+            gw_input.grade_xy_sigma = fe_sigma_xy;
+            gw_input.grade_z_strength = fe_grade_z;
+            gw_input.grade_z_sigma = fe_sigma_z;
+            gw_input.quadrature_points = fe_quad;
+            gw_input.solver_tolerance = fe_tol;
+            gw_input.solver_max_iterations = fe_max_iter;
+            gw_input.num_channels = num_channels;
+            gw_input.nsamples = positive_int_from_env("ABACUS_STERNHEIMER_FE_GW_NS", 16);
+            if (const char* nb = std::getenv("ABACUS_STERNHEIMER_FE_GW_NBANDS"))
+                gw_input.max_target_bands = std::stoi(nb);
+            if (const char* sb = std::getenv("ABACUS_STERNHEIMER_FE_GW_SAMPLE_BEGIN"))
+                gw_input.sample_begin = std::stoll(sb);
+            if (const char* sd = std::getenv("ABACUS_STERNHEIMER_FE_GW_SEED"))
+                gw_input.seed = std::stoull(sd);
+            if (const char* p = std::getenv("ABACUS_STERNHEIMER_FE_GW_TFGRID")) gw_input.tfgrid_path = p;
+            if (const char* p = std::getenv("ABACUS_STERNHEIMER_FE_GW_WC_DIR")) gw_input.wc_dir = p;
+            if (const char* p = std::getenv("ABACUS_STERNHEIMER_FE_GW_OUT_DIR")) gw_input.out_dir = p;
+            if (gw_input.out_dir.empty()) gw_input.out_dir = "fe_gw_out";
+            if (const char* ks = std::getenv("ABACUS_STERNHEIMER_FE_GW_K_INDICES"))
+            {
+                std::stringstream ss(ks);
+                std::string tok;
+                while (std::getline(ss, tok, ','))
+                    if (!tok.empty()) gw_input.target_k_indices.push_back(std::stoi(tok));
+            }
+            for (const auto& rec : response_kpoints)
+            {
+                gw_input.kpoints_reduced.push_back(sternheimer_lcao_grid_kpoint(rec));
+            }
+            gw_input.kpoint_wavefunctions_provider = [&](int ik,
+                                                         std::vector<std::vector<std::complex<double>>>& psi_k,
+                                                         std::vector<double>& eig_ry) {
+                const auto& rec = response_kpoints[static_cast<std::size_t>(ik)];
+                SternheimerSampledLCAOKPoint sampled = sample_sternheimer_lcao_kpoint(
+                    ucell, grid_data.grid, orbitals, rec, 0, true,
+                    delta_options.max_virtual_states, grid_data.volume_element,
+                    runtime.input.sternheimer_delta_norm_tol, false);
+                psi_k = sampled.states.wavefunctions;
+                eig_ry = sampled.states.eigenvalues;
+                for (std::size_t ia = 0; ia < sampled.unoccupied_functions.size(); ++ia)
+                {
+                    psi_k.push_back(sampled.unoccupied_functions[ia].values);
+                    eig_ry.push_back(sampled.unoccupied_states.eigenvalues[ia]);
+                }
+            };
+            const SternheimerABFSInput fe_gw_abfs_input
+                = build_abfs_density_input(ucell, pca_threshold, runtime, periodic_abfs_orbitals);
+            gw_input.qpoint_channels_provider = [&](int iq,
+                                                    std::vector<std::vector<std::complex<double>>>& chan_r) {
+                const auto q_red = gw_input.kpoints_reduced[static_cast<std::size_t>(iq)];
+                std::vector<SternheimerABFBlochGridChannel> pots = limit_sternheimer_abf_channels_per_atom(
+                    sample_sternheimer_abf_bloch_grid_channels(fe_gw_abfs_input.radials_by_type,
+                                                               fe_gw_abfs_input.atom_types,
+                                                               fe_gw_abfs_input.atom_positions,
+                                                               grid_data.grid,
+                                                               q_red,
+                                                               -1),
+                    max_channels);
+                solve_sternheimer_abf_periodic_full_coulomb_in_place(pots, grid_data.grid, q_red, gamma_inverse_k2);
+                chan_r.resize(pots.size());
+                for (std::size_t a = 0; a < pots.size(); ++a)
+                    chan_r[a] = std::move(pots[a].potential_r);
+            };
+            ModuleRI::fe::run_sternheimer_fe_gw_periodic(gw_input);
+            return;
+        }
+
+        ModuleRI::fe::SternheimerFEPeriodicInput fe_input;
+        fe_input.local_potential = ModuleRI::fe::read_grid(fe_dims, fe_cell, fe_local_potential);
+        fe_input.local_potential.z_fastest = true;
+        fe_input.qpoint_reduced = response_plan.qpoint;
+        fe_input.num_channels = num_channels;
+        fe_input.channel_potentials_ha_provider = [&](int alpha) -> const std::vector<std::complex<double>>* {
+            return &channels[static_cast<std::size_t>(alpha)].potential_r;
+        };
+        fe_input.frequencies_ha = frequency_grid.omega_ha;
+        fe_input.atoms = fe_nonlocal_atoms;
+        fe_input.n1 = fe_n1;
+        fe_input.n2 = fe_n2;
+        fe_input.nz = fe_nz;
+        fe_input.order = fe_order;
+        fe_input.graded_z_half_width = fe_graded_z_hw;
+        fe_input.graded_z_center = (fe_graded_z_center > 0.0 && fe_graded_z_center < 1.0) ? fe_graded_z_center : -1.0;
+        fe_input.grade_xy_strength = fe_grade_xy;
+        fe_input.grade_xy_sigma = fe_sigma_xy;
+        fe_input.grade_z_strength = fe_grade_z;
+        fe_input.grade_z_sigma = fe_sigma_z;
+        fe_input.quadrature_points = fe_quad;
+        fe_input.solver_tolerance = fe_tol;
+        fe_input.solver_max_iterations = fe_max_iter;
+
+        for (int it = 0; it != ucell.ntype; ++it)
+        {
+            for (int ia = 0; ia != ucell.atoms[it].na; ++ia)
+            {
+                const auto& taud = ucell.atoms[it].taud[ia];
+                fe_input.atom_fractional_coords.push_back({taud.x, taud.y, taud.z});
+            }
+        }
+
+        const long long fe_ranks = std::max(1, runtime.nproc);
+        fe_input.channel_begin = static_cast<int>(static_cast<long long>(runtime.rank) * num_channels / fe_ranks);
+        fe_input.channel_end = static_cast<int>(static_cast<long long>(runtime.rank + 1) * num_channels / fe_ranks);
+
+        const bool sample_unocc = use_delta_sternheimer;
+        int prof_max_pairs_sample = -1;
+        if (const char* env_mp = std::getenv("ABACUS_STERNHEIMER_FE_PROFILE_MAX_PAIRS"))
+        {
+            prof_max_pairs_sample = std::atoi(env_mp);
+        }
+        int sampled_pair_count = 0;
+        for (const std::size_t pair_index: owned_pair_indices)
+        {
+            if (prof_max_pairs_sample > 0 && sampled_pair_count >= prof_max_pairs_sample) break;
+            ++sampled_pair_count;
+            const SternheimerKQPair& pair = response_plan.kq_pairs[pair_index];
+            const auto& source_record = response_kpoints[static_cast<std::size_t>(response_plan.record_index_by_global_k[static_cast<std::size_t>(pair.source_index)])];
+            const auto& target_record = response_kpoints[static_cast<std::size_t>(response_plan.record_index_by_global_k[static_cast<std::size_t>(pair.target_index)])];
+            SternheimerSampledLCAOKPoint target = sample_sternheimer_lcao_kpoint(
+                ucell, grid_data.grid, orbitals, target_record, 0, sample_unocc,
+                delta_options.max_virtual_states, grid_data.volume_element, runtime.input.sternheimer_delta_norm_tol, false);
+            std::unique_ptr<SternheimerSampledLCAOKPoint> sampled_source;
+            if (&source_record != &target_record)
+            {
+                sampled_source = std::make_unique<SternheimerSampledLCAOKPoint>(
+                    sample_sternheimer_lcao_kpoint(ucell, grid_data.grid, orbitals, source_record, max_bands,
+                                                   false, 0, grid_data.volume_element, runtime.input.sternheimer_delta_norm_tol, false));
+            }
+            const SternheimerSampledLCAOKPoint& source = sampled_source ? *sampled_source : target;
+
+            ModuleRI::fe::SternheimerFEPeriodicKQPair fe_pair;
+            fe_pair.source_k_reduced = sternheimer_lcao_grid_kpoint(source_record);
+            fe_pair.target_k_reduced = sternheimer_lcao_grid_kpoint(target_record);
+            const int source_band_count = sternheimer_periodic_band_count(static_cast<int>(source.states.wavefunctions.size()), max_bands);
+            for (int ib = 0; ib != source_band_count; ++ib)
+            {
+                const double occ = response_matrix_scale * sternheimer_lcao_weighted_occupation(source_record, ib);
+                fe_pair.source_occupied.push_back(source.states.wavefunctions[static_cast<std::size_t>(ib)]);
+                fe_pair.source_energies_ry.push_back(source.states.eigenvalues[static_cast<std::size_t>(ib)]);
+                fe_pair.source_occupations.push_back(occ);
+            }
+            fe_pair.target_occupied = target.states.wavefunctions;
+            for (std::size_t ia = 0; ia != target.unoccupied_functions.size(); ++ia)
+            {
+                fe_pair.target_retained.push_back(target.unoccupied_functions[ia].values);
+                fe_pair.target_retained_energies_ry.push_back(target.unoccupied_states.eigenvalues[ia]);
+            }
+            target_projector_dimensions[pair_index] = static_cast<int>(fe_pair.target_occupied.size());
+            target_delta_dimensions[pair_index] = static_cast<int>(fe_pair.target_retained.size());
+            fe_input.kq_pairs.push_back(std::move(fe_pair));
+        }
+
+        const auto fe_start_time = std::chrono::steady_clock::now();
+        const ModuleRI::fe::SternheimerFEMolecularResult fe_result
+            = ModuleRI::fe::run_sternheimer_fe_periodic(fe_input);
+        const double fe_elapsed = elapsed_seconds_since(fe_start_time);
+
+        all_converged = all_converged && fe_result.all_converged;
+        max_solver_relative_residual = std::max(max_solver_relative_residual, fe_result.max_relative_residual);
+        for (const auto& p: fe_input.kq_pairs)
+        {
+            solved_equations += static_cast<int>(p.source_occupied.size())
+                                * std::max(0, fe_input.channel_end - fe_input.channel_begin) * nfreq;
+        }
+        for (int ifrequency = 0; ifrequency != nfreq; ++ifrequency)
+        {
+            const bool is_owner = use_kpoint_mpi ? (runtime.rank == 0)
+                                                 : (frequency_owners[static_cast<std::size_t>(ifrequency)] == runtime.rank && local_channel_replica == 0);
+            if (!is_owner) { continue; }
+            auto& branch = chi0_branches[static_cast<std::size_t>(ifrequency)];
+            for (std::size_t row = 0; row != static_cast<std::size_t>(num_channels); ++row)
+            {
+                for (std::size_t col = 0; col != static_cast<std::size_t>(num_channels); ++col)
+                {
+                    branch[row * static_cast<std::size_t>(num_channels) + col]
+                        += 0.5 * fe_result.chi0[static_cast<std::size_t>(ifrequency)][row][col];
+                }
+            }
+        }
+        append_chi0_progress_event("fe_periodic_complete",
+                                   0,
+                                   -1,
+                                   -1,
+                                   -1,
+                                   solved_equations,
+                                   nullptr,
+                                   -1.0,
+                                   elapsed_seconds_since(chi0_start_time),
+                                   "ndof=" + std::to_string(fe_result.ndof)
+                                       + ",fe_s=" + std::to_string(fe_elapsed)
+                                       + ",max_iter=" + std::to_string(fe_result.max_iterations)
+                                       + ",max_res=" + precise_double_string(fe_result.max_relative_residual),
+                                   runtime);
+    }
+    else
     for (const std::size_t pair_index: owned_pair_indices)
     {
         const SternheimerKQPair& pair = response_plan.kq_pairs[pair_index];
@@ -7338,7 +7856,8 @@ void run_sternheimer_abacus_chi0_output_impl(const elecstate::Potential& potenti
         {
             const SternheimerRPA::FrequencyMPIAssignment assignment = frequency_assignment(ifrequency);
             const int owner_rank = assignment.frequency_leader_rank;
-            if (!assignment.owns_frequency)
+            if (!assignment.owns_frequency
+                && runtime.input.sternheimer_response_discretization != "fe")
             {
                 continue;
             }
@@ -7385,8 +7904,185 @@ void run_sternheimer_abacus_chi0_output_impl(const elecstate::Potential& potenti
         SternheimerChannelWorkerPlan channel_worker_plan;
         bool channel_worker_plan_reported = false;
 
+        // Finite-element response: build mesh, operators, L2 orbital transfer,
+        // Ritz rotation, and streaming channel sources ONCE outside the
+        // frequency loop, then solve all frequencies in one call.
+        if (runtime.input.sternheimer_response_discretization == "fe")
+        {
+            const std::vector<ModuleRI::fe::SternheimerFENonlocalAtom> fe_nonlocal_atoms
+                = ModuleRI::fe::make_sternheimer_fe_nonlocal_atoms_from_unitcell(ucell);
+            const int fe_elements = positive_int_from_env("ABACUS_STERNHEIMER_FE_ELEMENTS", 5);
+            const int fe_order = positive_int_from_env("ABACUS_STERNHEIMER_FE_ORDER", 4);
+            const bool fe_graded = env_is_true("ABACUS_STERNHEIMER_FE_GRADED");
+            const double fe_graded_half_width
+                = positive_double_from_env("ABACUS_STERNHEIMER_FE_GRADED_HALF_WIDTH", 0.15);
+            const double fe_tol = positive_double_from_env("ABACUS_STERNHEIMER_FE_TOL", 1.0e-7);
+            const int fe_max_iter = positive_int_from_env("ABACUS_STERNHEIMER_FE_MAX_ITER", 5000);
+            const int fe_quad = positive_int_from_env("ABACUS_STERNHEIMER_FE_QUAD", 5);
+
+            for (std::size_t response_index = 0; response_index != response_count; ++response_index)
+            {
+                const SternheimerLCAOOccupiedKPoint* response_kpoint = response_kpoints[response_index];
+                const int response_k_index = response_kpoint == nullptr ? 0 : response_kpoint->local_k_index;
+                const SternheimerFDHamiltonian& hamiltonian = hamiltonians[response_index];
+                const SternheimerFDZeroOrderStates& states = states_by_response[response_index];
+                const SternheimerDeltaSubspace& delta_subspace = delta_subspaces[response_index];
+
+                ModuleRI::fe::SternheimerFEMolecularInput fe_input;
+                int fe_dims[3] = {hamiltonian.grid().nx, hamiltonian.grid().ny, hamiltonian.grid().nz};
+                double fe_cell[3][3];
+                for (int fd = 0; fd < 3; ++fd)
+                {
+                    for (int fe = 0; fe < 3; ++fe) { fe_cell[fd][fe] = hamiltonian.grid().lattice_vectors[fd][fe]; }
+                }
+                auto fe_grid = [&](const std::vector<double>& values) {
+                    auto g = ModuleRI::fe::read_grid(fe_dims, fe_cell, values);
+                    g.z_fastest = true; // ABACUS SternheimerFDHamiltonian uses ix*ny*nz + iy*nz + iz
+                    return g;
+                };
+                fe_input.local_potential = fe_grid(hamiltonian.local_potential());
+                fe_input.num_channels_override = num_channels;
+                fe_input.channel_values_provider = [&](int alpha) -> const std::vector<double>* {
+                    return &perturbations_ry[static_cast<std::size_t>(alpha)];
+                };
+
+                std::vector<int> fe_occ_band_indices;
+                for (int fe_ib = 0; fe_ib != static_cast<int>(states.wavefunctions.size()); ++fe_ib)
+                {
+                    const double occ = use_lcao_zero_order
+                                           ? sternheimer_lcao_weighted_occupation(*response_kpoint, fe_ib)
+                                           : elec_state.wg(response_k_index, fe_ib);
+                    if (occ <= 1.0e-8) { continue; }
+                    std::vector<double> re(states.wavefunctions[fe_ib].size()), im(states.wavefunctions[fe_ib].size());
+                    for (std::size_t q = 0; q < re.size(); ++q)
+                    {
+                        re[q] = states.wavefunctions[fe_ib][q].real();
+                        im[q] = states.wavefunctions[fe_ib][q].imag();
+                    }
+                    fe_input.occupied_real.push_back(fe_grid(re));
+                    fe_input.occupied_imag.push_back(fe_grid(im));
+                    fe_input.occupied_energies_ry.push_back(states.eigenvalues[fe_ib]);
+                    fe_input.occupations.push_back(occ);
+                    fe_occ_band_indices.push_back(fe_ib);
+                }
+                if (fe_input.occupied_real.empty()) { continue; }
+                for (const auto& virtual_state: delta_subspace.virtual_states)
+                {
+                    std::vector<double> re(virtual_state.orbital.size()), im(virtual_state.orbital.size());
+                    for (std::size_t q = 0; q < re.size(); ++q)
+                    {
+                        re[q] = virtual_state.orbital[q].real();
+                        im[q] = virtual_state.orbital[q].imag();
+                    }
+                    fe_input.retained_real.push_back(fe_grid(re));
+                    fe_input.retained_imag.push_back(fe_grid(im));
+                    fe_input.retained_energies_ry.push_back(virtual_state.eigenvalue);
+                }
+                if (use_analytic_ao && !delta_subspace.virtual_states.empty())
+                {
+                    const auto& tensor = analytic_ao_tensors[response_index];
+                    const std::size_t n_fe_occ = fe_occ_band_indices.size();
+                    const std::size_t n_virt = static_cast<std::size_t>(tensor.virtuals);
+                    fe_input.analytic_ao_couplings_ha.assign(
+                        n_fe_occ,
+                        std::vector<std::vector<std::complex<double>>>(
+                            static_cast<std::size_t>(num_channels),
+                            std::vector<std::complex<double>>(n_virt, std::complex<double>(0.0, 0.0))));
+                    for (std::size_t n = 0; n < n_fe_occ; ++n)
+                    {
+                        const int ib = fe_occ_band_indices[n];
+                        for (int alpha = 0; alpha < num_channels; ++alpha)
+                        {
+                            for (int a = 0; a < tensor.virtuals; ++a)
+                            {
+                                fe_input.analytic_ao_couplings_ha[n][static_cast<std::size_t>(alpha)]
+                                                                 [static_cast<std::size_t>(a)]
+                                    = tensor.at(ib, a, alpha);
+                            }
+                        }
+                    }
+                }
+                fe_input.frequencies_ry.reserve(static_cast<std::size_t>(nfreq));
+                for (int ifrequency = 0; ifrequency != nfreq; ++ifrequency)
+                {
+                    fe_input.frequencies_ry.push_back(
+                        2.0 * frequency_grid.omega_ha[static_cast<std::size_t>(ifrequency)]);
+                }
+                fe_input.atoms = fe_nonlocal_atoms;
+                const long long fe_ranks = std::max(1, runtime.nproc);
+                fe_input.channel_begin = static_cast<int>(
+                    static_cast<long long>(runtime.rank) * num_channels / fe_ranks);
+                fe_input.channel_end = static_cast<int>(
+                    static_cast<long long>(runtime.rank + 1) * num_channels / fe_ranks);
+                fe_input.elements_per_direction = fe_elements;
+                fe_input.order = fe_order;
+                fe_input.graded = fe_graded;
+                fe_input.graded_fraction = fe_graded_half_width;
+                fe_input.periodic = true;
+                fe_input.solver_tolerance = fe_tol;
+                fe_input.solver_max_iterations = fe_max_iter;
+                fe_input.quadrature_points = fe_quad;
+
+                const auto fe_start_time = std::chrono::steady_clock::now();
+                const ModuleRI::fe::SternheimerFEMolecularResult fe_result
+                    = ModuleRI::fe::run_sternheimer_fe_molecular(fe_input);
+                const double fe_elapsed
+                    = std::chrono::duration<double>(std::chrono::steady_clock::now() - fe_start_time).count();
+
+                all_converged = all_converged && fe_result.all_converged;
+                max_solver_relative_residual = std::max(max_solver_relative_residual, fe_result.max_relative_residual);
+                solved_equations += static_cast<int>(fe_occ_band_indices.size())
+                                    * std::max(0, fe_input.channel_end - fe_input.channel_begin) * nfreq;
+
+                if (write_librpa)
+                {
+                    // fe_result.chi0[ifreq] is already Hermitian (A + A^H) and
+                    // already MPI_Allreduced across all ranks.  Store 0.5 * chi0
+                    // only on the frequency leader rank so that the downstream
+                    // reduce_branch_to_root + symmetrize_chi0_imaginary_frequency
+                    // (B + B^H) yields exactly 1x chi0 without double-counting.
+                    for (int ifrequency = 0; ifrequency != nfreq; ++ifrequency)
+                    {
+                        const SternheimerRPA::FrequencyMPIAssignment assignment = frequency_assignment(ifrequency);
+                        const bool is_freq_leader
+                            = assignment.owns_frequency
+                              && (!use_channel_mpi || assignment.frequency_group_local_rank == 0);
+                        if (!is_freq_leader) { continue; }
+                        auto& branch = chi0_branches[static_cast<std::size_t>(ifrequency)];
+                        for (std::size_t row = 0; row != static_cast<std::size_t>(num_channels); ++row)
+                        {
+                            for (std::size_t col = 0; col != static_cast<std::size_t>(num_channels); ++col)
+                            {
+                                branch[row * static_cast<std::size_t>(num_channels) + col]
+                                    += 0.5 * fe_result.chi0[static_cast<std::size_t>(ifrequency)][row][col];
+                            }
+                        }
+                    }
+                }
+                if (runtime.rank == 0)
+                {
+                    runtime.log << "FE response: ndof=" << fe_result.ndof
+                                << " elem=" << fe_elements << " order=" << fe_order
+                                << " graded=" << (fe_graded ? 1 : 0)
+                                << " isolated_ri=" << (use_analytic_ao ? 1 : 0)
+                                << " nfreq=" << nfreq
+                                << " converged=" << (fe_result.all_converged ? 1 : 0)
+                                << " max_it=" << fe_result.max_iterations
+                                << " max_res=" << fe_result.max_relative_residual
+                                << " channels=[" << fe_input.channel_begin << "," << fe_input.channel_end << ")"
+                                << " nproc=" << runtime.nproc
+                                << " omp_threads=" << sternheimer_channel_openmp_threads()
+                                << " elapsed=" << fe_elapsed << "s" << std::endl;
+                }
+            }
+        }
+
         for (int ifrequency = 0; ifrequency != nfreq; ++ifrequency)
         {
+            if (runtime.input.sternheimer_response_discretization == "fe")
+            {
+                continue;
+            }
             const SternheimerRPA::FrequencyMPIAssignment assignment = frequency_assignment(ifrequency);
             const int owner_rank = assignment.frequency_leader_rank;
             if (!assignment.owns_frequency)
@@ -7415,7 +8111,6 @@ void run_sternheimer_abacus_chi0_output_impl(const elecstate::Potential& potenti
                 const auto& occupied_projector = occupied_projector_by_response[response_index];
                 const SternheimerDeltaSubspace& delta_subspace = delta_subspaces[response_index];
                 const SternheimerDeltaFixedSubspace& delta_fixed_subspace = delta_fixed_subspaces[response_index];
-
                 for (int ib = 0; ib != static_cast<int>(states.wavefunctions.size()); ++ib)
                 {
                     const double occupation

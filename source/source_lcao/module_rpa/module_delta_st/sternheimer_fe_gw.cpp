@@ -1,0 +1,891 @@
+#include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_gw.h"
+
+#include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_assembly.h"
+#include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_mesh.h"
+#include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_transfer.h"
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <iomanip>
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+extern "C" {
+void zheev_(const char* jobz, const char* uplo, const int* n,
+            std::complex<double>* a, const int* lda, double* w,
+            std::complex<double>* work, const int* lwork, double* rwork, int* info);
+void zgemm_(const char* transa, const char* transb, const int* m, const int* n, const int* k,
+            const std::complex<double>* alpha, const std::complex<double>* a, const int* lda,
+            const std::complex<double>* b, const int* ldb, const std::complex<double>* beta,
+            std::complex<double>* c, const int* ldc);
+}
+
+namespace ModuleRI
+{
+namespace fe
+{
+namespace
+{
+using Complex = std::complex<double>;
+
+std::uint64_t splitmix64(std::uint64_t x)
+{
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+} // namespace
+
+SternheimerFEGWRitzControl build_fe_gw_ritz_control_space(
+    const SternheimerFEHamiltonian& hamiltonian,
+    const double k[3],
+    const std::vector<std::vector<Complex>>& candidates)
+{
+    SternheimerFEGWRitzControl result;
+    if (candidates.empty()) return result;
+
+    const SternheimerFESystem& system = hamiltonian.system();
+    const int ndof = system.ndof;
+    std::vector<std::vector<Complex>> ortho = candidates;
+    orthonormalize_sternheimer_fe_block(system, ortho);
+    const int nctrl = static_cast<int>(ortho.size());
+    if (nctrl == 0) return result;
+
+    // Build H_proj(a, b) = <ortho_a | H(k) | ortho_b>
+    std::vector<Complex> h_proj(static_cast<std::size_t>(nctrl) * nctrl, Complex(0.0, 0.0));
+    std::vector<Complex> hv(static_cast<std::size_t>(ndof));
+    for (int b = 0; b < nctrl; ++b)
+    {
+        hamiltonian.apply(k, ortho[static_cast<std::size_t>(b)], hv);
+        for (int a = 0; a <= b; ++a)
+        {
+            Complex val(0.0, 0.0);
+            const auto& va = ortho[static_cast<std::size_t>(a)];
+            for (int i = 0; i < ndof; ++i) val += std::conj(va[i]) * hv[i];
+            h_proj[static_cast<std::size_t>(a) + static_cast<std::size_t>(b) * nctrl] = val;
+            if (a != b)
+                h_proj[static_cast<std::size_t>(b) + static_cast<std::size_t>(a) * nctrl] = std::conj(val);
+        }
+    }
+
+    // Diagonalize Hermitian H_proj
+    std::vector<double> w(static_cast<std::size_t>(nctrl), 0.0);
+    std::vector<double> rwork(static_cast<std::size_t>(std::max(1, 3 * nctrl - 2)), 0.0);
+    Complex work_query(0.0, 0.0);
+    int lwork = -1;
+    int info = 0;
+    const char jobz = 'V';
+    const char uplo = 'U';
+    zheev_(&jobz, &uplo, &nctrl, h_proj.data(), &nctrl, w.data(), &work_query, &lwork, rwork.data(), &info);
+    lwork = std::max(1, static_cast<int>(work_query.real()));
+    std::vector<Complex> work(static_cast<std::size_t>(lwork));
+    zheev_(&jobz, &uplo, &nctrl, h_proj.data(), &nctrl, w.data(), work.data(), &lwork, rwork.data(), &info);
+    if (info != 0) throw std::runtime_error("build_fe_gw_ritz_control_space: zheev failed");
+
+    // Rotate ortho vectors into Ritz eigenbasis
+    result.energies_ha = std::move(w);
+    result.vectors.assign(static_cast<std::size_t>(nctrl), std::vector<Complex>(static_cast<std::size_t>(ndof), Complex(0.0, 0.0)));
+    for (int a = 0; a < nctrl; ++a)
+    {
+        auto& out_vec = result.vectors[static_cast<std::size_t>(a)];
+        for (int b = 0; b < nctrl; ++b)
+        {
+            const Complex coeff = h_proj[static_cast<std::size_t>(b) + static_cast<std::size_t>(a) * nctrl];
+            const auto& in_vec = ortho[static_cast<std::size_t>(b)];
+            for (int i = 0; i < ndof; ++i) out_vec[i] += coeff * in_vec[i];
+        }
+    }
+    return result;
+}
+
+std::vector<Complex> make_fe_gw_z4_dual_samples(
+    int ndof,
+    int nsamples,
+    std::int64_t sample_begin,
+    std::uint64_t seed,
+    std::uint64_t k_tag)
+{
+    if (ndof <= 0 || nsamples <= 0 || sample_begin < 0)
+        throw std::invalid_argument("Invalid dimensions for FE GW Z4 samples");
+    static const Complex kPhases[4] = {
+        Complex(1.0, 0.0), Complex(-1.0, 0.0), Complex(0.0, 1.0), Complex(0.0, -1.0)
+    };
+    std::vector<Complex> z(static_cast<std::size_t>(ndof) * static_cast<std::size_t>(nsamples));
+    for (int s = 0; s < nsamples; ++s)
+    {
+        const std::uint64_t s_key = splitmix64(
+            seed ^ (k_tag * 0x9e3779b97f4a7c15ULL) ^
+            (static_cast<std::uint64_t>(sample_begin + s) * 0xbf58476d1ce4e5b9ULL));
+        for (int i = 0; i < ndof; ++i)
+        {
+            const std::uint64_t h = splitmix64(s_key ^ (static_cast<std::uint64_t>(i) + 1ULL));
+            z[static_cast<std::size_t>(i) + static_cast<std::size_t>(s) * ndof] = kPhases[h & 3ULL];
+        }
+    }
+    return z;
+}
+
+SternheimerFEGWGreenResult solve_fe_gw_greens_function_imagfreq(
+    const SternheimerFEHamiltonian& hamiltonian,
+    const double k[3],
+    double mu_ha,
+    const SternheimerFEGWRitzControl& control,
+    const std::vector<double>& frequencies_ha,
+    int nsamples,
+    const std::vector<Complex>& z_samples_flat,
+    const SternheimerFESolveOptions& options,
+    SternheimerFEBatchWorkspace* workspace)
+{
+    const int ndof = hamiltonian.ndof();
+    const int nctrl = static_cast<int>(control.vectors.size());
+    if (static_cast<int>(control.energies_ha.size()) != nctrl)
+        throw std::invalid_argument("FE GW Ritz control vectors/energies size mismatch");
+    if (nsamples <= 0 || static_cast<int>(z_samples_flat.size()) != ndof * nsamples)
+        throw std::invalid_argument("FE GW z_samples_flat size mismatch");
+
+    SternheimerFEGWGreenResult result;
+    result.ndof = ndof;
+    result.ncontrol = nctrl;
+    result.nsamples = nsamples;
+    result.mu_ha = mu_ha;
+    result.frequencies_ha = frequencies_ha;
+    result.control = control;
+    result.z_samples_flat = z_samples_flat;
+    result.delta_y_neg_flat.resize(frequencies_ha.size());
+
+    // Prepare Schur-complement Delta solver with occupied = {} and retained = control
+    const std::vector<std::vector<Complex>> empty_occ;
+    const SternheimerFEDeltaPrepared prepared = prepare_sternheimer_fe_delta(
+        hamiltonian, k, mu_ha, empty_occ, control.vectors, control.energies_ha);
+
+    // Precompute F_flat (ndof x nctrl) and F^dagger Z (nctrl x nsamples)
+    std::vector<Complex> f_flat(static_cast<std::size_t>(ndof) * nctrl);
+    for (int a = 0; a < nctrl; ++a)
+        std::copy(control.vectors[static_cast<std::size_t>(a)].begin(),
+                  control.vectors[static_cast<std::size_t>(a)].end(),
+                  f_flat.begin() + static_cast<std::size_t>(a) * ndof);
+
+    std::vector<Complex> fdz(static_cast<std::size_t>(nctrl) * nsamples, Complex(0.0, 0.0));
+    if (nctrl > 0)
+    {
+        const char ta = 'C', tb = 'N';
+        const Complex one(1.0, 0.0), zero(0.0, 0.0);
+        zgemm_(&ta, &tb, &nctrl, &nsamples, &ndof,
+               &one, f_flat.data(), &ndof,
+               z_samples_flat.data(), &ndof,
+               &zero, fdz.data(), &nctrl);
+    }
+
+    SternheimerFEBatchWorkspace local_ws;
+    SternheimerFEBatchWorkspace* ws = workspace ? workspace : &local_ws;
+    std::vector<Complex> scaled_fdz(static_cast<std::size_t>(nctrl) * nsamples);
+
+    for (std::size_t ifreq = 0; ifreq < frequencies_ha.size(); ++ifreq)
+    {
+        const double omega = frequencies_ha[ifreq];
+        // Solves [H(k) - (mu - i omega) S] u_s = z_s for all s=0..nsamples-1 in one BLAS-3 batch
+        const SternheimerFEBatchSolveResult batch = solve_sternheimer_fe_delta_prepared_batch(
+            hamiltonian, k, prepared, omega, nsamples, z_samples_flat.data(), options,
+            nullptr, nullptr, &mu_ha, ws);
+
+        result.max_iterations = std::max(result.max_iterations, batch.max_iterations);
+        result.max_relative_residual = std::max(result.max_relative_residual, batch.max_relative_residual);
+        result.all_converged = result.all_converged && batch.all_converged;
+
+        // y_s = -u_s = [(mu - i omega) S - H(k)]^{-1} z_s
+        auto& dy = result.delta_y_neg_flat[ifreq];
+        dy.resize(static_cast<std::size_t>(ndof) * nsamples);
+        for (std::size_t idx = 0; idx < dy.size(); ++idx) dy[idx] = -batch.solution_flat[idx];
+
+        // Subtract exact deterministic control variate: dy -= F * diag(1/(mu - i omega - eps_a)) * (F^dagger Z)
+        if (nctrl > 0)
+        {
+            for (int s = 0; s < nsamples; ++s)
+                for (int a = 0; a < nctrl; ++a)
+                {
+                    const Complex denom(mu_ha - control.energies_ha[static_cast<std::size_t>(a)], -omega);
+                    scaled_fdz[static_cast<std::size_t>(a) + static_cast<std::size_t>(s) * nctrl]
+                        = fdz[static_cast<std::size_t>(a) + static_cast<std::size_t>(s) * nctrl] / denom;
+                }
+            const char ta = 'N', tb = 'N';
+            const Complex minus_one(-1.0, 0.0), one(1.0, 0.0);
+            zgemm_(&ta, &tb, &ndof, &nsamples, &nctrl,
+                   &minus_one, f_flat.data(), &ndof,
+                   scaled_fdz.data(), &nctrl,
+                   &one, dy.data(), &ndof);
+        }
+    }
+    return result;
+}
+
+std::vector<Complex> evaluate_fe_gw_greens_matrix(
+    const SternheimerFEGWGreenResult& result,
+    int ifreq,
+    bool positive_omega,
+    int nL,
+    const Complex* bL_flat,
+    int nR,
+    const Complex* bR_flat,
+    bool deterministic_only)
+{
+    if (ifreq < 0 || ifreq >= static_cast<int>(result.frequencies_ha.size()))
+        throw std::out_of_range("evaluate_fe_gw_greens_matrix: invalid ifreq");
+    const int ndof = result.ndof;
+    const int nctrl = result.ncontrol;
+    const int ns = result.nsamples;
+    const double omega = result.frequencies_ha[static_cast<std::size_t>(ifreq)];
+
+    // By exact Hermiticity of H(p) and S:
+    //   G_{LR}(+i omega) = [G_{RL}(-i omega)]^dagger.
+    if (positive_omega)
+    {
+        const auto g_rl_neg = evaluate_fe_gw_greens_matrix(
+            result, ifreq, false, nR, bR_flat, nL, bL_flat, deterministic_only);
+        std::vector<Complex> g_lr_pos(static_cast<std::size_t>(nL) * nR);
+        for (int j = 0; j < nR; ++j)
+            for (int i = 0; i < nL; ++i)
+                g_lr_pos[static_cast<std::size_t>(i) + static_cast<std::size_t>(j) * nL]
+                    = std::conj(g_rl_neg[static_cast<std::size_t>(j) + static_cast<std::size_t>(i) * nR]);
+        return g_lr_pos;
+    }
+
+    std::vector<Complex> g_mat(static_cast<std::size_t>(nL) * nR, Complex(0.0, 0.0));
+    const char tc = 'C', tn = 'N';
+    const Complex one(1.0, 0.0), zero(0.0, 0.0);
+
+    // 1) Exact deterministic part: (bL^dagger F) * diag(1/(mu - i omega - eps_a)) * (F^dagger bR)
+    if (nctrl > 0)
+    {
+        std::vector<Complex> f_flat(static_cast<std::size_t>(ndof) * nctrl);
+        for (int a = 0; a < nctrl; ++a)
+            std::copy(result.control.vectors[static_cast<std::size_t>(a)].begin(),
+                      result.control.vectors[static_cast<std::size_t>(a)].end(),
+                      f_flat.begin() + static_cast<std::size_t>(a) * ndof);
+
+        std::vector<Complex> bLf(static_cast<std::size_t>(nL) * nctrl);
+        std::vector<Complex> fbR(static_cast<std::size_t>(nctrl) * nR);
+        zgemm_(&tc, &tn, &nL, &nctrl, &ndof, &one, bL_flat, &ndof, f_flat.data(), &ndof, &zero, bLf.data(), &nL);
+        zgemm_(&tc, &tn, &nctrl, &nR, &ndof, &one, f_flat.data(), &ndof, bR_flat, &ndof, &zero, fbR.data(), &nctrl);
+
+        for (int j = 0; j < nR; ++j)
+            for (int a = 0; a < nctrl; ++a)
+            {
+                const Complex denom(result.mu_ha - result.control.energies_ha[static_cast<std::size_t>(a)], -omega);
+                fbR[static_cast<std::size_t>(a) + static_cast<std::size_t>(j) * nctrl] /= denom;
+            }
+        zgemm_(&tn, &tn, &nL, &nR, &nctrl, &one, bLf.data(), &nL, fbR.data(), &nctrl, &one, g_mat.data(), &nL);
+    }
+
+    // 2) Stochastic complement-space correction: (1/Ns) (bL^dagger Delta_Y) (Z^dagger bR)
+    if (!deterministic_only && ns > 0)
+    {
+        const auto& dy = result.delta_y_neg_flat[static_cast<std::size_t>(ifreq)];
+        std::vector<Complex> bL_dy(static_cast<std::size_t>(nL) * ns);
+        std::vector<Complex> z_bR(static_cast<std::size_t>(ns) * nR);
+        zgemm_(&tc, &tn, &nL, &ns, &ndof, &one, bL_flat, &ndof, dy.data(), &ndof, &zero, bL_dy.data(), &nL);
+        zgemm_(&tc, &tn, &ns, &nR, &ndof, &one, result.z_samples_flat.data(), &ndof, bR_flat, &ndof, &zero, z_bR.data(), &ns);
+        const Complex inv_ns(1.0 / static_cast<double>(ns), 0.0);
+        zgemm_(&tn, &tn, &nL, &nR, &ns, &inv_ns, bL_dy.data(), &nL, z_bR.data(), &ns, &one, g_mat.data(), &nL);
+    }
+
+    return g_mat;
+}
+
+namespace
+{
+
+void gw_compute_dual_rows(const double cell[3][3], double dual[3][3])
+{
+    const double a0[3] = {cell[0][0], cell[1][0], cell[2][0]};
+    const double a1[3] = {cell[0][1], cell[1][1], cell[2][1]};
+    const double a2[3] = {cell[0][2], cell[1][2], cell[2][2]};
+    auto cross = [](const double u[3], const double v[3], double out[3]) {
+        out[0] = u[1] * v[2] - u[2] * v[1];
+        out[1] = u[2] * v[0] - u[0] * v[2];
+        out[2] = u[0] * v[1] - u[1] * v[0];
+    };
+    double c12[3], c20[3], c01[3];
+    cross(a1, a2, c12);
+    cross(a2, a0, c20);
+    cross(a0, a1, c01);
+    const double vol = a0[0] * c12[0] + a0[1] * c12[1] + a0[2] * c12[2];
+    for (int d = 0; d < 3; ++d)
+    {
+        dual[0][d] = c12[d] / vol;
+        dual[1][d] = c20[d] / vol;
+        dual[2][d] = c01[d] / vol;
+    }
+}
+
+void gw_strip_bloch_phase(const std::vector<std::complex<double>>& values,
+                          const int dims[3],
+                          const double cell[3][3],
+                          const std::array<double, 3>& k_reduced,
+                          SternheimerFEGridFunction& out_re,
+                          SternheimerFEGridFunction& out_im)
+{
+    constexpr double kTwoPi = 6.283185307179586476925286766559;
+    const int n0 = dims[0], n1 = dims[1], n2 = dims[2];
+    const std::size_t ntot = static_cast<std::size_t>(n0) * n1 * n2;
+    out_re.dims[0] = out_im.dims[0] = n0;
+    out_re.dims[1] = out_im.dims[1] = n1;
+    out_re.dims[2] = out_im.dims[2] = n2;
+    out_re.z_fastest = out_im.z_fastest = true;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            out_re.cell[r][c] = out_im.cell[r][c] = cell[r][c];
+    out_re.values.resize(ntot);
+    out_im.values.resize(ntot);
+    for (int i0 = 0; i0 < n0; ++i0)
+    {
+        const double f0 = static_cast<double>(i0) / static_cast<double>(n0);
+        for (int i1 = 0; i1 < n1; ++i1)
+        {
+            const double f1 = static_cast<double>(i1) / static_cast<double>(n1);
+            for (int i2 = 0; i2 < n2; ++i2)
+            {
+                const double f2 = static_cast<double>(i2) / static_cast<double>(n2);
+                const double arg = -kTwoPi * (k_reduced[0] * f0 + k_reduced[1] * f1 + k_reduced[2] * f2);
+                const std::complex<double> ph(std::cos(arg), std::sin(arg));
+                const std::size_t idx = static_cast<std::size_t>(i2)
+                    + static_cast<std::size_t>(n2) * (static_cast<std::size_t>(i1)
+                    + static_cast<std::size_t>(n1) * static_cast<std::size_t>(i0));
+                const std::complex<double> u = values[idx] * ph;
+                out_re.values[idx] = u.real();
+                out_im.values[idx] = u.imag();
+            }
+        }
+    }
+}
+
+void gw_eval_fe_block_at_quad(const SternheimerFEQuadratureCache& cache,
+                              int ncols,
+                              const std::complex<double>* nodal_colmajor,
+                              std::complex<double>* quad_colmajor)
+{
+    const int ndof = cache.ndof;
+    const int nquad = static_cast<int>(cache.points.size());
+    const int ne = cache.num_elements;
+    const int ls = cache.local_size;
+    const int nq3 = cache.nq3;
+#pragma omp parallel for schedule(static)
+    for (int col = 0; col < ncols; ++col)
+    {
+        const std::complex<double>* v = nodal_colmajor + static_cast<std::size_t>(col) * ndof;
+        std::complex<double>* dst = quad_colmajor + static_cast<std::size_t>(col) * nquad;
+        for (int e = 0; e < ne; ++e)
+        {
+            const int* dofs = &cache.element_dofs[static_cast<std::size_t>(e) * ls];
+            std::complex<double>* dst_e = dst + static_cast<std::size_t>(e) * nq3;
+            for (int q = 0; q < nq3; ++q)
+            {
+                const double* Nq = &cache.basis_at_quad[static_cast<std::size_t>(q) * ls];
+                std::complex<double> acc(0.0, 0.0);
+                for (int a = 0; a < ls; ++a) { acc += Nq[a] * v[dofs[a]]; }
+                dst_e[q] = acc;
+            }
+        }
+    }
+}
+
+struct GWMinimaxTFGrid
+{
+    int nfreq = 0;
+    double mu_ha = 0.0;
+    std::vector<double> omega_ha;
+    std::vector<double> tau_ha;
+    std::vector<double> cos_f2t; // row=itau, col=ifreq
+    std::vector<double> sin_f2t; // row=itau, col=ifreq
+    std::vector<double> cos_t2f; // row=ifreq, col=itau
+    std::vector<double> sin_t2f; // row=ifreq, col=itau
+};
+
+GWMinimaxTFGrid load_gw_tfgrid(const std::string& path)
+{
+    std::ifstream ifs(path);
+    if (!ifs) { throw std::runtime_error("FE-GW: failed to open tfgrid_path: " + path); }
+    GWMinimaxTFGrid g;
+    ifs >> g.nfreq >> g.mu_ha;
+    if (g.nfreq <= 0) { throw std::runtime_error("FE-GW: invalid nfreq in tfgrid_path."); }
+    g.omega_ha.resize(g.nfreq);
+    g.tau_ha.resize(g.nfreq);
+    g.cos_f2t.resize(static_cast<std::size_t>(g.nfreq) * g.nfreq);
+    g.sin_f2t.resize(static_cast<std::size_t>(g.nfreq) * g.nfreq);
+    g.cos_t2f.resize(static_cast<std::size_t>(g.nfreq) * g.nfreq);
+    g.sin_t2f.resize(static_cast<std::size_t>(g.nfreq) * g.nfreq);
+    for (int i = 0; i < g.nfreq; ++i) ifs >> g.omega_ha[i];
+    for (int i = 0; i < g.nfreq; ++i) ifs >> g.tau_ha[i];
+    for (std::size_t i = 0; i < g.cos_t2f.size(); ++i) ifs >> g.cos_t2f[i];
+    for (std::size_t i = 0; i < g.sin_t2f.size(); ++i) ifs >> g.sin_t2f[i];
+    for (std::size_t i = 0; i < g.cos_f2t.size(); ++i) ifs >> g.cos_f2t[i];
+    for (std::size_t i = 0; i < g.sin_f2t.size(); ++i) ifs >> g.sin_f2t[i];
+    if (!ifs) { throw std::runtime_error("FE-GW: truncated tfgrid_path: " + path); }
+    return g;
+}
+
+} // namespace
+
+SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
+    const SternheimerFEGWPeriodicInput& input)
+{
+    constexpr double kTwoPi = 6.283185307179586476925286766559;
+    const GWMinimaxTFGrid tfg = load_gw_tfgrid(input.tfgrid_path);
+    const int nfreq = tfg.nfreq;
+    const int nk = static_cast<int>(input.kpoints_reduced.size());
+    const int nch = input.num_channels;
+    const int ns = input.nsamples;
+    if (nk <= 0 || nch <= 0 || ns <= 0)
+    {
+        throw std::invalid_argument("FE-GW periodic driver requires positive nk, num_channels, nsamples.");
+    }
+
+    SternheimerFEMeshSpec spec;
+    for (int d = 0; d < 3; ++d)
+    {
+        spec.a1[d] = input.local_potential.cell[d][0];
+        spec.a2[d] = input.local_potential.cell[d][1];
+        spec.a3[d] = input.local_potential.cell[d][2];
+    }
+    double dual[3][3];
+    gw_compute_dual_rows(input.local_potential.cell, dual);
+    spec.n1 = input.n1;
+    spec.n2 = input.n2;
+    spec.nz = input.nz;
+    spec.order = input.order;
+    spec.periodic_x = spec.periodic_y = spec.periodic_z = true;
+
+    SternheimerFEMesh mesh(spec);
+    const int ndof = mesh.ndof();
+    const SternheimerFESystem system = assemble_sternheimer_fe_system(mesh, input.quadrature_points);
+    const SternheimerFEQuadratureCache quad_cache
+        = build_sternheimer_fe_quadrature_cache(mesh, input.quadrature_points);
+    const int nquad = static_cast<int>(quad_cache.points.size());
+
+    SternheimerFEGridFunction local_ha = input.local_potential;
+    for (double& v : local_ha.values) { v *= 0.5; }
+    SternheimerFEHamiltonian hamiltonian(mesh, system, &local_ha,
+                                         input.atoms.empty() ? nullptr : &input.atoms,
+                                         input.quadrature_points);
+
+    std::vector<std::array<double, 3>> quad_frac(nquad);
+    for (int q = 0; q < nquad; ++q)
+    {
+        const auto& r = quad_cache.points[q];
+        for (int d = 0; d < 3; ++d)
+            quad_frac[q][d] = dual[d][0] * r[0] + dual[d][1] * r[1] + dual[d][2] * r[2];
+    }
+
+    auto reduced_to_cart = [&](const std::array<double, 3>& k_red, double k_cart[3]) {
+        for (int c = 0; c < 3; ++c)
+            k_cart[c] = kTwoPi * (k_red[0] * dual[0][c] + k_red[1] * dual[1][c] + k_red[2] * dual[2][c]);
+    };
+
+    std::vector<int> target_ks = input.target_k_indices;
+    if (target_ks.empty())
+    {
+        target_ks.resize(nk);
+        for (int i = 0; i < nk; ++i) target_ks[i] = i;
+    }
+
+    std::fprintf(stderr, "[FE-GW] mesh=%dx%dx%d order=%d ndof=%d nquad=%d nk=%d nch=%d nfreq=%d Ns=%d mu=%.6f Ha\n",
+                 spec.n1, spec.n2, spec.nz, spec.order, ndof, nquad, nk, nch, nfreq, ns, tfg.mu_ha);
+    std::fflush(stderr);
+
+    // Stage 1: Solve FE Green's function at all nk p-points (16 positive frequencies only!)
+    const auto t_solve0 = std::chrono::steady_clock::now();
+    int nbands = 0;
+    struct PPointData
+    {
+        int nctrl = 0;
+        std::vector<double> f_energies_ha;
+        std::vector<std::complex<double>> u_quad;    // nquad x nbands (col-major)
+        std::vector<std::complex<double>> f_quad;    // nquad x nctrl  (col-major)
+        std::vector<std::complex<double>> z_quad;    // nquad x ns     (col-major)
+        std::vector<std::vector<std::complex<double>>> dy_cos_quad; // [itau] nquad x ns
+        std::vector<std::vector<std::complex<double>>> dy_sin_quad; // [itau] nquad x ns
+    };
+    std::vector<PPointData> pdata(nk);
+
+    SternheimerFESolveOptions solve_opts;
+    solve_opts.tolerance = input.solver_tolerance;
+    solve_opts.max_iterations = input.solver_max_iterations;
+    solve_opts.jacobi_preconditioner = true;
+    SternheimerFEBatchWorkspace workspace;
+
+    SternheimerFEGWPeriodicResult result;
+    result.ndof = ndof;
+    result.nfreq = nfreq;
+
+    for (int ip = 0; ip < nk; ++ip)
+    {
+        const auto tp0 = std::chrono::steady_clock::now();
+        std::vector<std::vector<std::complex<double>>> psi_k;
+        std::vector<double> eig_ry;
+        input.kpoint_wavefunctions_provider(ip, psi_k, eig_ry);
+        if (ip == 0) { nbands = static_cast<int>(psi_k.size()); result.nbands = nbands; }
+
+        double p_cart[3];
+        reduced_to_cart(input.kpoints_reduced[ip], p_cart);
+        hamiltonian.rebuild_nonlocal_for_k(p_cart);
+
+        PPointData& pd = pdata[ip];
+        pd.u_quad.resize(static_cast<std::size_t>(nquad) * nbands);
+        std::vector<std::vector<std::complex<double>>> wf_fe(nbands);
+
+#pragma omp parallel
+        {
+            SternheimerFEGridFunction w_re, w_im;
+            std::vector<double> re_q, im_q;
+            std::vector<std::complex<double>> u_q(nquad), rhs;
+#pragma omp for schedule(dynamic)
+            for (int ib = 0; ib < nbands; ++ib)
+            {
+                gw_strip_bloch_phase(psi_k[ib], input.local_potential.dims, input.local_potential.cell,
+                                     input.kpoints_reduced[ip], w_re, w_im);
+                interpolate_sternheimer_fe_grid(w_re, quad_cache.points, re_q);
+                interpolate_sternheimer_fe_grid(w_im, quad_cache.points, im_q);
+                std::complex<double>* dst = pd.u_quad.data() + static_cast<std::size_t>(ib) * nquad;
+                for (int q = 0; q < nquad; ++q)
+                {
+                    u_q[q] = std::complex<double>(re_q[q], im_q[q]);
+                    dst[q] = u_q[q];
+                }
+                project_sternheimer_fe_quadrature_values(quad_cache, u_q, rhs);
+                solve_sternheimer_fe_overlap_cg(system, rhs, wf_fe[ib], 1e-12, 4000, nullptr);
+            }
+        }
+
+        const SternheimerFEGWRitzControl ctrl = build_fe_gw_ritz_control_space(hamiltonian, p_cart, wf_fe);
+        pd.nctrl = static_cast<int>(ctrl.vectors.size());
+        pd.f_energies_ha = ctrl.energies_ha;
+
+        // Evaluate Ritz control vectors at quadrature points
+        std::vector<std::complex<double>> f_nodal(static_cast<std::size_t>(ndof) * pd.nctrl);
+        for (int a = 0; a < pd.nctrl; ++a)
+            std::copy(ctrl.vectors[a].begin(), ctrl.vectors[a].end(),
+                      f_nodal.begin() + static_cast<std::size_t>(a) * ndof);
+        pd.f_quad.resize(static_cast<std::size_t>(nquad) * pd.nctrl);
+        gw_eval_fe_block_at_quad(quad_cache, pd.nctrl, f_nodal.data(), pd.f_quad.data());
+
+        // Draw seeded Z4 dual random vectors & solve at 16 positive frequencies
+        const std::vector<std::complex<double>> z_flat = make_fe_gw_z4_dual_samples(
+            ndof, ns, input.sample_begin, input.seed, static_cast<std::uint64_t>(ip + 1));
+        const SternheimerFEGWGreenResult gres = solve_fe_gw_greens_function_imagfreq(
+            hamiltonian, p_cart, tfg.mu_ha, ctrl, tfg.omega_ha, ns, z_flat, solve_opts, &workspace);
+
+        result.max_iterations = std::max(result.max_iterations, gres.max_iterations);
+        result.max_relative_residual = std::max(result.max_relative_residual, gres.max_relative_residual);
+        result.all_converged = result.all_converged && gres.all_converged;
+
+        // Evaluate z_flat at quadrature points
+        pd.z_quad.resize(static_cast<std::size_t>(nquad) * ns);
+        gw_eval_fe_block_at_quad(quad_cache, ns, z_flat.data(), pd.z_quad.data());
+
+        // Transform delta_y_neg(ifreq) -> dy_cos(itau) and dy_sin(itau) in FE nodal space, then eval at quad
+        pd.dy_cos_quad.resize(nfreq);
+        pd.dy_sin_quad.resize(nfreq);
+        const std::size_t n_nodal_ns = static_cast<std::size_t>(ndof) * ns;
+        std::vector<std::complex<double>> dy_cos_nodal(n_nodal_ns), dy_sin_nodal(n_nodal_ns);
+        for (int itau = 0; itau < nfreq; ++itau)
+        {
+            std::fill(dy_cos_nodal.begin(), dy_cos_nodal.end(), std::complex<double>(0.0, 0.0));
+            std::fill(dy_sin_nodal.begin(), dy_sin_nodal.end(), std::complex<double>(0.0, 0.0));
+            for (int ifreq = 0; ifreq < nfreq; ++ifreq)
+            {
+                const double wc = tfg.cos_f2t[static_cast<std::size_t>(itau) * nfreq + ifreq];
+                const double ws = tfg.sin_f2t[static_cast<std::size_t>(itau) * nfreq + ifreq];
+                const auto& dy = gres.delta_y_neg_flat[ifreq];
+                for (std::size_t idx = 0; idx < n_nodal_ns; ++idx)
+                {
+                    dy_cos_nodal[idx] += wc * dy[idx];
+                    dy_sin_nodal[idx] += ws * dy[idx];
+                }
+            }
+            pd.dy_cos_quad[itau].resize(static_cast<std::size_t>(nquad) * ns);
+            pd.dy_sin_quad[itau].resize(static_cast<std::size_t>(nquad) * ns);
+            gw_eval_fe_block_at_quad(quad_cache, ns, dy_cos_nodal.data(), pd.dy_cos_quad[itau].data());
+            gw_eval_fe_block_at_quad(quad_cache, ns, dy_sin_nodal.data(), pd.dy_sin_quad[itau].data());
+        }
+        const double tp_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+        std::fprintf(stderr, "[FE-GW] p %d/%d nctrl=%d max_iter=%d max_res=%.2e elapsed_s=%.2f\n",
+                     ip + 1, nk, pd.nctrl, gres.max_iterations, gres.max_relative_residual, tp_s);
+        std::fflush(stderr);
+    }
+    result.solve_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_solve0).count();
+
+    // Stage 2: Contract in imaginary time tau over all q-points
+    const auto t_con0 = std::chrono::steady_clock::now();
+    const int ntk = static_cast<int>(target_ks.size());
+    const int ntb = (input.max_target_bands > 0 && input.max_target_bands < nbands) ? input.max_target_bands : nbands;
+    auto sidx = [&](int itk, int ib, int itau) -> std::size_t {
+        return (static_cast<std::size_t>(itk) * ntb + ib) * nfreq + itau;
+    };
+    std::vector<double> sigc_det_pos(static_cast<std::size_t>(ntk) * ntb * nfreq, 0.0);
+    std::vector<double> sigc_det_neg(static_cast<std::size_t>(ntk) * ntb * nfreq, 0.0);
+    std::vector<double> sigc_comp_cos(static_cast<std::size_t>(ntk) * ntb * nfreq, 0.0);
+    std::vector<double> sigc_comp_sin(static_cast<std::size_t>(ntk) * ntb * nfreq, 0.0);
+
+    const std::complex<double> one(1.0, 0.0), zero(0.0, 0.0);
+    const char transT = 'T', transN = 'N';
+    const double inv_nq = 1.0 / static_cast<double>(nk);
+    const double inv_ns = 1.0 / static_cast<double>(ns);
+
+    std::vector<std::complex<double>> WPhi_q(static_cast<std::size_t>(nquad) * nch);
+    std::vector<std::vector<std::complex<double>>> K_T(nfreq, std::vector<std::complex<double>>(static_cast<std::size_t>(nch) * nch));
+
+    for (int iq = 0; iq < nk; ++iq)
+    {
+        // Check if K_q_<iq>_itau_0.bin exists
+        const std::string f0 = input.wc_dir + "/K_q_" + std::to_string(iq) + "_itau_0.bin";
+        std::ifstream test_f(f0, std::ios::binary);
+        if (!test_f)
+        {
+            std::fprintf(stderr, "[FE-GW] q %d/%d skipped (no %s)\n", iq + 1, nk, f0.c_str());
+            continue;
+        }
+        test_f.close();
+        for (int itau = 0; itau < nfreq; ++itau)
+        {
+            const std::string fn = input.wc_dir + "/K_q_" + std::to_string(iq) + "_itau_" + std::to_string(itau) + ".bin";
+            std::ifstream ifs(fn, std::ios::binary);
+            ifs.read(reinterpret_cast<char*>(K_T[itau].data()),
+                     static_cast<std::streamsize>(sizeof(std::complex<double>) * nch * nch));
+            if (!ifs) { throw std::runtime_error("FE-GW: failed reading " + fn); }
+        }
+
+        const auto tq0 = std::chrono::steady_clock::now();
+        std::vector<std::vector<std::complex<double>>> chan_r;
+        input.qpoint_channels_provider(iq, chan_r);
+
+#pragma omp parallel
+        {
+            SternheimerFEGridFunction v_re, v_im;
+            std::vector<double> re_q, im_q;
+#pragma omp for schedule(static)
+            for (int alpha = 0; alpha < nch; ++alpha)
+            {
+                gw_strip_bloch_phase(chan_r[alpha], input.local_potential.dims, input.local_potential.cell,
+                                     input.kpoints_reduced[iq], v_re, v_im);
+                interpolate_sternheimer_fe_grid(v_re, quad_cache.points, re_q);
+                interpolate_sternheimer_fe_grid(v_im, quad_cache.points, im_q);
+                std::complex<double>* dst = WPhi_q.data() + static_cast<std::size_t>(alpha) * nquad;
+                for (int q = 0; q < nquad; ++q)
+                    dst[q] = quad_cache.weights[q] * std::complex<double>(re_q[q], im_q[q]);
+            }
+        }
+
+        for (int itk = 0; itk < ntk; ++itk)
+        {
+            const int ik = target_ks[itk];
+            // Find ip and integer G = k - q - p
+            int ip_found = -1;
+            int g_int[3] = {0, 0, 0};
+            for (int ip = 0; ip < nk; ++ip)
+            {
+                bool ok = true;
+                int gtmp[3];
+                for (int d = 0; d < 3; ++d)
+                {
+                    const double diff = input.kpoints_reduced[ik][d] - input.kpoints_reduced[iq][d] - input.kpoints_reduced[ip][d];
+                    const double rd = std::round(diff);
+                    if (std::abs(diff - rd) > 1e-5) { ok = false; break; }
+                    gtmp[d] = static_cast<int>(rd);
+                }
+                if (ok) { ip_found = ip; g_int[0] = gtmp[0]; g_int[1] = gtmp[1]; g_int[2] = gtmp[2]; break; }
+            }
+            if (ip_found < 0) { throw std::runtime_error("FE-GW: failed to match p = k - q in kpoints_reduced."); }
+
+            std::vector<std::complex<double>> phase_G(nquad);
+            for (int q = 0; q < nquad; ++q)
+            {
+                const double arg = -kTwoPi * (g_int[0] * quad_frac[q][0] + g_int[1] * quad_frac[q][1] + g_int[2] * quad_frac[q][2]);
+                phase_G[q] = std::complex<double>(std::cos(arg), std::sin(arg));
+            }
+
+            const PPointData& pk = pdata[ik];
+            const PPointData& pp = pdata[ip_found];
+            const int nctrl = pp.nctrl;
+
+            // Deterministic AO-control-space contraction (batched over bands & control states)
+            {
+                const int tot_cols = ntb * nctrl;
+                std::vector<std::complex<double>> M_f(static_cast<std::size_t>(nquad) * tot_cols);
+#pragma omp parallel for schedule(static)
+                for (int ib = 0; ib < ntb; ++ib)
+                {
+                    const std::complex<double>* uk = pk.u_quad.data() + static_cast<std::size_t>(ib) * nquad;
+                    for (int a = 0; a < nctrl; ++a)
+                    {
+                        const std::complex<double>* fa = pp.f_quad.data() + static_cast<std::size_t>(a) * nquad;
+                        std::complex<double>* dst = M_f.data() + static_cast<std::size_t>(ib * nctrl + a) * nquad;
+                        for (int q = 0; q < nquad; ++q) dst[q] = phase_G[q] * std::conj(uk[q]) * fa[q];
+                    }
+                }
+                std::vector<std::complex<double>> X(static_cast<std::size_t>(nch) * tot_cols);
+                zgemm_(&transT, &transN, &nch, &tot_cols, &nquad, &one,
+                       WPhi_q.data(), &nquad, M_f.data(), &nquad, &zero, X.data(), &nch);
+
+                std::vector<std::complex<double>> KX(static_cast<std::size_t>(nch) * tot_cols);
+                for (int itau = 0; itau < nfreq; ++itau)
+                {
+                    zgemm_(&transN, &transN, &nch, &tot_cols, &nch, &one,
+                           K_T[itau].data(), &nch, X.data(), &nch, &zero, KX.data(), &nch);
+                    const double tau = tfg.tau_ha[itau];
+                    for (int ib = 0; ib < ntb; ++ib)
+                    {
+                        double acc_pos = 0.0, acc_neg = 0.0;
+                        for (int a = 0; a < nctrl; ++a)
+                        {
+                            const std::complex<double>* xa = X.data() + static_cast<std::size_t>(ib * nctrl + a) * nch;
+                            const std::complex<double>* kxa = KX.data() + static_cast<std::size_t>(ib * nctrl + a) * nch;
+                            double w_re = 0.0;
+                            for (int al = 0; al < nch; ++al)
+                                w_re += xa[al].real() * kxa[al].real() + xa[al].imag() * kxa[al].imag();
+                            const double de = pp.f_energies_ha[a] - tfg.mu_ha;
+                            if (de > 0.0) acc_pos += std::exp(-de * tau) * w_re; // -(-exp(-de*tau)) = +exp
+                            else          acc_neg -= std::exp( de * tau) * w_re; // -(+exp( de*tau)) = -exp
+                        }
+                        sigc_det_pos[sidx(itk, ib, itau)] += inv_nq * acc_pos;
+                        sigc_det_neg[sidx(itk, ib, itau)] += inv_nq * acc_neg;
+                    }
+                }
+            }
+
+            // Stochastic FE-complement contraction
+            {
+                const int tot_cols = ntb * ns;
+                std::vector<std::complex<double>> M_buf(static_cast<std::size_t>(nquad) * tot_cols);
+#pragma omp parallel for schedule(static)
+                for (int ib = 0; ib < ntb; ++ib)
+                {
+                    const std::complex<double>* uk = pk.u_quad.data() + static_cast<std::size_t>(ib) * nquad;
+                    for (int s = 0; s < ns; ++s)
+                    {
+                        const std::complex<double>* zs = pp.z_quad.data() + static_cast<std::size_t>(s) * nquad;
+                        std::complex<double>* dst = M_buf.data() + static_cast<std::size_t>(ib * ns + s) * nquad;
+                        for (int q = 0; q < nquad; ++q) dst[q] = phase_G[q] * std::conj(uk[q]) * zs[q];
+                    }
+                }
+                std::vector<std::complex<double>> V(static_cast<std::size_t>(nch) * tot_cols);
+                zgemm_(&transT, &transN, &nch, &tot_cols, &nquad, &one,
+                       WPhi_q.data(), &nquad, M_buf.data(), &nquad, &zero, V.data(), &nch);
+
+                std::vector<std::complex<double>> KV(static_cast<std::size_t>(nch) * tot_cols);
+                std::vector<std::complex<double>> U_buf(static_cast<std::size_t>(nch) * tot_cols);
+
+                for (int itau = 0; itau < nfreq; ++itau)
+                {
+                    zgemm_(&transN, &transN, &nch, &tot_cols, &nch, &one,
+                           K_T[itau].data(), &nch, V.data(), &nch, &zero, KV.data(), &nch);
+
+                    // Cos part
+#pragma omp parallel for schedule(static)
+                    for (int ib = 0; ib < ntb; ++ib)
+                    {
+                        const std::complex<double>* uk = pk.u_quad.data() + static_cast<std::size_t>(ib) * nquad;
+                        for (int s = 0; s < ns; ++s)
+                        {
+                            const std::complex<double>* dys = pp.dy_cos_quad[itau].data() + static_cast<std::size_t>(s) * nquad;
+                            std::complex<double>* dst = M_buf.data() + static_cast<std::size_t>(ib * ns + s) * nquad;
+                            for (int q = 0; q < nquad; ++q) dst[q] = phase_G[q] * std::conj(uk[q]) * dys[q];
+                        }
+                    }
+                    zgemm_(&transT, &transN, &nch, &tot_cols, &nquad, &one,
+                           WPhi_q.data(), &nquad, M_buf.data(), &nquad, &zero, U_buf.data(), &nch);
+                    for (int ib = 0; ib < ntb; ++ib)
+                    {
+                        double re_sum = 0.0;
+                        for (int s = 0; s < ns; ++s)
+                        {
+                            const std::complex<double>* u = U_buf.data() + static_cast<std::size_t>(ib * ns + s) * nch;
+                            const std::complex<double>* kv = KV.data() + static_cast<std::size_t>(ib * ns + s) * nch;
+                            for (int al = 0; al < nch; ++al)
+                                re_sum += u[al].real() * kv[al].real() + u[al].imag() * kv[al].imag();
+                        }
+                        sigc_comp_cos[sidx(itk, ib, itau)] -= inv_nq * inv_ns * re_sum;
+                    }
+
+                    // Sin part
+#pragma omp parallel for schedule(static)
+                    for (int ib = 0; ib < ntb; ++ib)
+                    {
+                        const std::complex<double>* uk = pk.u_quad.data() + static_cast<std::size_t>(ib) * nquad;
+                        for (int s = 0; s < ns; ++s)
+                        {
+                            const std::complex<double>* dys = pp.dy_sin_quad[itau].data() + static_cast<std::size_t>(s) * nquad;
+                            std::complex<double>* dst = M_buf.data() + static_cast<std::size_t>(ib * ns + s) * nquad;
+                            for (int q = 0; q < nquad; ++q) dst[q] = phase_G[q] * std::conj(uk[q]) * dys[q];
+                        }
+                    }
+                    zgemm_(&transT, &transN, &nch, &tot_cols, &nquad, &one,
+                           WPhi_q.data(), &nquad, M_buf.data(), &nquad, &zero, U_buf.data(), &nch);
+                    for (int ib = 0; ib < ntb; ++ib)
+                    {
+                        double im_sum = 0.0;
+                        for (int s = 0; s < ns; ++s)
+                        {
+                            const std::complex<double>* u = U_buf.data() + static_cast<std::size_t>(ib * ns + s) * nch;
+                            const std::complex<double>* kv = KV.data() + static_cast<std::size_t>(ib * ns + s) * nch;
+                            for (int al = 0; al < nch; ++al)
+                                im_sum += u[al].real() * kv[al].imag() - u[al].imag() * kv[al].real();
+                        }
+                        sigc_comp_sin[sidx(itk, ib, itau)] -= inv_nq * inv_ns * im_sum;
+                    }
+                }
+            }
+        }
+        const double tq_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tq0).count();
+        std::fprintf(stderr, "[FE-GW] q %d/%d contracted %d k-points in %.2f s\n", iq + 1, nk, ntk, tq_s);
+        std::fflush(stderr);
+    }
+    result.contract_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_con0).count();
+
+    // Stage 3: Transform tau -> iw and write text outputs
+    mkdir(input.out_dir.c_str(), 0755);
+    std::ofstream f_det(input.out_dir + "/sigc_fe_gw_det.txt");
+    std::ofstream f_cmp(input.out_dir + "/sigc_fe_gw_comp.txt");
+    std::ofstream f_ful(input.out_dir + "/sigc_fe_gw_full.txt");
+    f_det << std::setprecision(15);
+    f_cmp << std::setprecision(15);
+    f_ful << std::setprecision(15);
+    f_det << "# ik ib ifreq omega_ha Re_Ha Im_Ha\n";
+    f_cmp << "# ik ib ifreq omega_ha Re_Ha Im_Ha\n";
+    f_ful << "# ik ib ifreq omega_ha Re_Ha Im_Ha\n";
+
+    for (int itk = 0; itk < ntk; ++itk)
+    {
+        const int ik = target_ks[itk];
+        for (int ib = 0; ib < ntb; ++ib)
+        {
+            for (int iw = 0; iw < nfreq; ++iw)
+            {
+                double det_re = 0.0, det_im = 0.0, cmp_re = 0.0, cmp_im = 0.0;
+                for (int itau = 0; itau < nfreq; ++itau)
+                {
+                    const double c = tfg.cos_t2f[static_cast<std::size_t>(iw) * nfreq + itau];
+                    const double s = tfg.sin_t2f[static_cast<std::size_t>(iw) * nfreq + itau];
+                    const double d_pos = sigc_det_pos[sidx(itk, ib, itau)];
+                    const double d_neg = sigc_det_neg[sidx(itk, ib, itau)];
+                    det_re += 0.5 * (d_pos + d_neg) * c;
+                    det_im += 0.5 * (d_pos - d_neg) * s;
+                    cmp_re += sigc_comp_cos[sidx(itk, ib, itau)] * c;
+                    cmp_im += sigc_comp_sin[sidx(itk, ib, itau)] * s;
+                }
+                f_det << ik << ' ' << ib << ' ' << iw << ' ' << tfg.omega_ha[iw] << ' ' << det_re << ' ' << det_im << '\n';
+                f_cmp << ik << ' ' << ib << ' ' << iw << ' ' << tfg.omega_ha[iw] << ' ' << cmp_re << ' ' << cmp_im << '\n';
+                f_ful << ik << ' ' << ib << ' ' << iw << ' ' << tfg.omega_ha[iw] << ' ' << (det_re + cmp_re) << ' ' << (det_im + cmp_im) << '\n';
+            }
+        }
+    }
+    std::fprintf(stderr, "[FE-GW] COMPLETE solve_s=%.2f contract_s=%.2f out_dir=%s\n",
+                 result.solve_seconds, result.contract_seconds, input.out_dir.c_str());
+    std::fflush(stderr);
+    return result;
+}
+
+} // namespace fe
+} // namespace ModuleRI
