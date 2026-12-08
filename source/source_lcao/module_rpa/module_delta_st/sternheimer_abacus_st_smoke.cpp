@@ -1537,7 +1537,15 @@ SternheimerPeriodicABFGridData build_abfs_full_coulomb_bloch_grid_channels(
                                elapsed_seconds_since(chi0_start_time),
                                "channels=" + std::to_string(result.potentials.size()),
                                runtime);
-    if (sternheimer_grid_coulomb_diagnostic_enabled(static_cast<int>(result.potentials.size())))
+    const bool strict2d_gamma_matched = (runtime.input.exx_ewald_dimension == 2
+                                         && env_is_true("ABACUS_STERNHEIMER_PERIODIC_STRICT2D")
+                                         && std::abs(qpoint[0]) <= 1.0e-10
+                                         && std::abs(qpoint[1]) <= 1.0e-10
+                                         && std::abs(qpoint[2]) <= 1.0e-10);
+    if (sternheimer_grid_coulomb_diagnostic_enabled(static_cast<int>(result.potentials.size()))
+        || strict2d_gamma_matched
+        || env_is_true("ABACUS_STERNHEIMER_WRITE_MATCHED_COULOMB")
+        || env_is_true("ABACUS_STERNHEIMER_MATCHED_COULOMB_ONLY"))
     {
         result.densities = result.potentials;
     }
@@ -4872,6 +4880,113 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                                                                target.values,
                                                                grid_data.volume_element)
                   .relative_error;
+    }
+    const bool auto_strict2d_gamma_matched = (gamma_qpoint
+                                              && runtime.input.exx_ewald_dimension == 2
+                                              && env_is_true("ABACUS_STERNHEIMER_PERIODIC_STRICT2D"));
+    if ((auto_strict2d_gamma_matched
+         || env_is_true("ABACUS_STERNHEIMER_WRITE_MATCHED_COULOMB")
+         || env_is_true("ABACUS_STERNHEIMER_MATCHED_COULOMB_ONLY"))
+        && !periodic_abfs.densities.empty())
+    {
+        if (runtime.rank == 0)
+        {
+            const std::size_t ng = grid_data.grid.size();
+            const std::size_t nc = periodic_abfs.potentials.size();
+            std::vector<std::complex<double>> dens_cm(ng * nc), pot_cm(ng * nc);
+            std::vector<std::complex<double>> q_mono(nc, std::complex<double>(0.0, 0.0));
+            for (std::size_t j = 0; j < nc; ++j)
+            {
+                std::complex<double> qsum(0.0, 0.0);
+                for (std::size_t r = 0; r < ng; ++r)
+                {
+                    const auto dval = periodic_abfs.densities[j].potential_r[r];
+                    dens_cm[r + ng * j] = dval;
+                    pot_cm[r + ng * j] = periodic_abfs.potentials[j].potential_r[r];
+                    qsum += dval;
+                }
+                q_mono[j] = qsum * grid_data.volume_element;
+            }
+            auto vmat = sternheimer_abf_coulomb_panel(dens_cm, pot_cm, ng, nc, nc, grid_data.volume_element);
+            for (std::size_t i = 0; i < nc; ++i)
+            {
+                vmat[i + nc * i] = std::complex<double>(vmat[i + nc * i].real(), 0.0);
+                for (std::size_t j = i + 1; j < nc; ++j)
+                {
+                    const auto avg = 0.5 * (vmat[i + nc * j] + std::conj(vmat[j + nc * i]));
+                    vmat[i + nc * j] = avg;
+                    vmat[j + nc * i] = std::conj(avg);
+                }
+            }
+            if (auto_strict2d_gamma_matched)
+            {
+                const double lz_bohr = ucell.a3.norm() * ucell.lat0;
+                const double vol_bohr3 = grid_data.volume_element * static_cast<double>(ng);
+                const double area_bohr2 = vol_bohr3 / lz_bohr;
+                double c0_mult = 2.0;
+                if (const char* env_mult = std::getenv("ABACUS_STERNHEIMER_GAMMA_C0_MULT"))
+                {
+                    const double parsed = std::atof(env_mult);
+                    if (parsed > 0.0) c0_mult = parsed;
+                }
+                const double c0_over_area = (c0_mult * ModuleBase::PI * lz_bohr) / area_bohr2;
+                for (std::size_t i = 0; i < nc; ++i)
+                {
+                    for (std::size_t j = 0; j < nc; ++j)
+                    {
+                        vmat[i + nc * j] += c0_over_area * std::conj(q_mono[i]) * q_mono[j];
+                    }
+                }
+                std::cerr << "[MATCHED-COULOMB] Auto strict2D Gamma regularized with C0=" << c0_mult
+                          << "*pi*Lz (Lz=" << lz_bohr << " Bohr, Area=" << area_bohr2
+                          << " Bohr^2, C0/Area=" << c0_over_area << ")\n";
+            }
+            const auto anaux = atom_auxiliary_sizes(periodic_abfs.potentials, ucell.nat);
+            const int natoms = static_cast<int>(anaux.size());
+            std::vector<int> aoff(natoms + 1, 0);
+            for (int a = 0; a < natoms; ++a) aoff[a + 1] = aoff[a] + anaux[a];
+            std::vector<std::pair<int, int>> pairs;
+            for (int a = 0; a < natoms; ++a)
+                for (int b = a; b < natoms; ++b)
+                    pairs.emplace_back(a, b);
+            const std::int32_t marker = -20129433;
+            const std::int32_t iq32 = static_cast<std::int32_t>(response_plan.iq);
+            const std::int32_t naux32 = static_cast<std::int32_t>(nc);
+            const std::int32_t vflag32 = 1;
+            const std::int32_t nat32 = static_cast<std::int32_t>(natoms);
+            const std::int32_t nblk32 = static_cast<std::int32_t>(pairs.size());
+            std::int64_t next_off = 6 * static_cast<std::int64_t>(sizeof(std::int32_t))
+                                    + natoms * static_cast<std::int64_t>(sizeof(std::int32_t))
+                                    + static_cast<std::int64_t>(pairs.size()) * (sizeof(std::int32_t) + sizeof(std::int64_t));
+            std::vector<std::int64_t> offsets;
+            offsets.reserve(pairs.size());
+            for (const auto& pr : pairs)
+            {
+                offsets.push_back(next_off);
+                next_off += static_cast<std::int64_t>(anaux[pr.first]) * static_cast<std::int64_t>(anaux[pr.second])
+                            * static_cast<std::int64_t>(sizeof(std::complex<double>));
+            }
+            const std::string out_path = runtime.input.rpa_outdir + "v1_sternheimer_coulomb_iq_"
+                                         + std::to_string(response_plan.iq) + "_rank0.dat";
+            std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+            auto ws = [&](const auto& v) { ofs.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+            ws(marker); ws(iq32); ws(naux32); ws(vflag32); ws(nat32); ws(nblk32);
+            for (int a = 0; a < natoms; ++a) { std::int32_t na_i = anaux[a]; ws(na_i); }
+            for (std::size_t p = 0; p < pairs.size(); ++p) { std::int32_t pid = static_cast<std::int32_t>(p); ws(pid); ws(offsets[p]); }
+            for (const auto& pr : pairs)
+            {
+                const int ia = pr.first, ja = pr.second;
+                for (int r = 0; r < anaux[ia]; ++r)
+                    for (int c = 0; c < anaux[ja]; ++c)
+                        ws(vmat[(aoff[ia] + r) + nc * (aoff[ja] + c)]);
+            }
+            ofs.close();
+            std::cerr << "[MATCHED-COULOMB] Wrote " << out_path << " (naux=" << nc << ", nblocks=" << nblk32 << ")\n";
+        }
+        if (env_is_true("ABACUS_STERNHEIMER_MATCHED_COULOMB_ONLY"))
+        {
+            return;
+        }
     }
     const std::vector<SternheimerABFBlochGridChannel>& channels = periodic_abfs.potentials;
     append_chi0_progress_event("channels_ready",
