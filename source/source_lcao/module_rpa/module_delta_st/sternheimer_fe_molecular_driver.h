@@ -140,6 +140,7 @@ struct SternheimerFEPeriodicInput
     int order = 4;
     // Out-of-plane (a3) geometric grading around slab center (<=0 -> uniform).
     double graded_z_half_width = 0.0;
+    double graded_z_center = -1.0;
     // In-plane (a1, a2) atom-aware equidistribution strength (<=0 -> uniform).
     double grade_xy_strength = 0.0;
     double grade_xy_sigma = 0.12;

@@ -1,3 +1,6 @@
+#include <cstring>
+#include <chrono>
+#include <cstdio>
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_molecular_driver.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_chi0.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_delta.h"
@@ -909,7 +912,11 @@ SternheimerFEMolecularResult run_sternheimer_fe_periodic(const SternheimerFEPeri
     if (input.graded_z_half_width > 0.0)
     {
         double z_center = 0.5;
-        if (!az.empty())
+        if (input.graded_z_center > 0.0 && input.graded_z_center < 1.0)
+        {
+            z_center = input.graded_z_center;
+        }
+        else if (!az.empty())
         {
             double z_sum = 0.0;
             for (double zf: az) { z_sum += zf; }
@@ -960,8 +967,6 @@ SternheimerFEMolecularResult run_sternheimer_fe_periodic(const SternheimerFEPeri
                                          input.atoms.empty() ? nullptr : &input.atoms,
                                          input.quadrature_points);
 
-    // Strip exp(-i q.r) from each perturbation channel ONCE and interpolate the
-    // strictly cell-periodic envelope V_tilde_alpha^q onto FE quadrature points.
     const int nchannel = input.num_channels;
     std::vector<std::vector<std::complex<double>>> vtilde_quad(
         static_cast<std::size_t>(nchannel),
@@ -1016,14 +1021,59 @@ SternheimerFEMolecularResult run_sternheimer_fe_periodic(const SternheimerFEPeri
         }
     };
 
+    const bool is_gamma_q = (std::abs(input.qpoint_reduced[0]) < 1e-9
+                             && std::abs(input.qpoint_reduced[1]) < 1e-9
+                             && std::abs(input.qpoint_reduced[2]) < 1e-9);
+    const char* trs_env = std::getenv("ABACUS_STERNHEIMER_FE_TRS_GAMMA");
+    const bool use_trs_gamma = is_gamma_q && (trs_env == nullptr || std::strcmp(trs_env, "0") != 0);
+    auto wrap_k = [](double v) {
+        double w = v - std::floor(v + 1e-9);
+        if (w >= 1.0 - 1e-9 || w < 1e-9) { w = 0.0; }
+        return w;
+    };
+    std::vector<int> pair_trs_mult(input.kq_pairs.size(), 1);
+    if (use_trs_gamma)
+    {
+        std::vector<bool> visited(input.kq_pairs.size(), false);
+        for (std::size_t i = 0; i < input.kq_pairs.size(); ++i)
+        {
+            if (visited[i]) { pair_trs_mult[i] = 0; continue; }
+            visited[i] = true;
+            const auto& ki = input.kq_pairs[i].source_k_reduced;
+            const double mk0 = wrap_k(-ki[0]);
+            const double mk1 = wrap_k(-ki[1]);
+            const double mk2 = wrap_k(-ki[2]);
+            for (std::size_t j = i + 1; j < input.kq_pairs.size(); ++j)
+            {
+                if (visited[j]) { continue; }
+                const auto& kj = input.kq_pairs[j].source_k_reduced;
+                if (std::abs(wrap_k(kj[0]) - mk0) < 1e-6
+                    && std::abs(wrap_k(kj[1]) - mk1) < 1e-6
+                    && std::abs(wrap_k(kj[2]) - mk2) < 1e-6)
+                {
+                    visited[j] = true;
+                    pair_trs_mult[i] = 2;
+                    pair_trs_mult[j] = 0;
+                    break;
+                }
+            }
+        }
+    }
+
+    int prof_max_pairs = static_cast<int>(input.kq_pairs.size());
+    if (const char* pmp = std::getenv("ABACUS_STERNHEIMER_FE_PROFILE_MAX_PAIRS")) { const int v = std::atoi(pmp); if (v > 0 && v < prof_max_pairs) prof_max_pairs = v; }
+    int pairs_done = 0;
     for (std::size_t pair_idx = 0; pair_idx < input.kq_pairs.size(); ++pair_idx)
     {
+        if (pair_trs_mult[pair_idx] == 0) { continue; }
+        if (pairs_done >= prof_max_pairs) { break; }
+        ++pairs_done;
         const auto& pair = input.kq_pairs[pair_idx];
+        const auto t_pair_start = std::chrono::steady_clock::now();
         double target_k_cart[3];
         reduced_to_cart(pair.target_k_reduced, target_k_cart);
         hamiltonian.rebuild_nonlocal_for_k(target_k_cart);
 
-        // Project target occupied states (cell-periodic at target_k) into FE space.
         std::vector<std::vector<std::complex<double>>> target_occ_fe(pair.target_occupied.size());
 #pragma omp parallel
         {
@@ -1045,8 +1095,6 @@ SternheimerFEMolecularResult run_sternheimer_fe_periodic(const SternheimerFEPeri
         }
         orthonormalize_sternheimer_fe_block(system, target_occ_fe);
 
-        // Project target retained virtual states into FE space, orthonormalize against
-        // target_occ_fe, and Ritz-rotate at target_k_cart.
         std::vector<std::vector<std::complex<double>>> target_ret_fe(pair.target_retained.size());
 #pragma omp parallel
         {
@@ -1168,17 +1216,23 @@ SternheimerFEMolecularResult run_sternheimer_fe_periodic(const SternheimerFEPeri
         total_result.max_iterations = std::max(total_result.max_iterations, pair_res.max_iterations);
         total_result.max_relative_residual = std::max(total_result.max_relative_residual, pair_res.max_relative_residual);
 
+        const int trs_m = pair_trs_mult[pair_idx];
         for (std::size_t f = 0; f < nfreq; ++f)
         {
             for (int r = 0; r < nchannel; ++r)
             {
                 for (int c = 0; c < nchannel; ++c)
                 {
+                    const auto val = pair_res.chi0[f][static_cast<std::size_t>(r)][static_cast<std::size_t>(c)];
                     total_result.chi0[f][static_cast<std::size_t>(r)][static_cast<std::size_t>(c)]
-                        += pair_res.chi0[f][static_cast<std::size_t>(r)][static_cast<std::size_t>(c)];
+                        += (trs_m == 2) ? (val + std::conj(val)) : val;
                 }
             }
         }
+        const double pair_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pair_start).count();
+        std::fprintf(stderr, "[FE-PERIODIC] pair %zu/%zu mult=%d max_iter=%d max_res=%.2e elapsed_s=%.2f%c",
+                     pair_idx + 1, input.kq_pairs.size(), trs_m, pair_res.max_iterations, pair_res.max_relative_residual, pair_s, 10);
+        std::fflush(stderr);
     }
 
     return total_result;

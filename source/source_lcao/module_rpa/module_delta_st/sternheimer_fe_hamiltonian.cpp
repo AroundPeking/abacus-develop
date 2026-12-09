@@ -702,7 +702,7 @@ void SternheimerFEHamiltonian::add_nonlocal(const std::vector<Complex>& x, std::
     for (const AtomNonlocal& atom: nonlocal_atoms_)
     {
         const int nchannel = static_cast<int>(atom.rows.size());
-        std::vector<Complex> projected(static_cast<std::size_t>(nchannel), Complex(0.0, 0.0));
+        Complex proj_stack[64]; std::vector<Complex> proj_heap; Complex* projected = (nchannel <= 64) ? proj_stack : (proj_heap.assign(static_cast<std::size_t>(nchannel), Complex(0.0, 0.0)), proj_heap.data());
         if (!nonlocal_is_complex_)
         {
             for (int c = 0; c < nchannel; ++c)
@@ -730,7 +730,7 @@ void SternheimerFEHamiltonian::add_nonlocal(const std::vector<Complex>& x, std::
             }
         }
         // Combine through the channel-resolved D matrix, then scatter.
-        std::vector<Complex> combined(static_cast<std::size_t>(nchannel), Complex(0.0, 0.0));
+        Complex comb_stack[64]; std::vector<Complex> comb_heap; Complex* combined = (nchannel <= 64) ? comb_stack : (comb_heap.assign(static_cast<std::size_t>(nchannel), Complex(0.0, 0.0)), comb_heap.data());
         for (int c2 = 0; c2 < nchannel; ++c2)
         {
             Complex sum(0.0, 0.0);

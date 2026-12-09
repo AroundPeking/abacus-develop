@@ -56,10 +56,20 @@ struct SternheimerFEDeltaPrepared
     std::vector<std::vector<double>> block_real;
     std::vector<std::vector<double>> block_s_real;
     std::vector<std::vector<double>> residuals_real;
-
-    // 3D separable tensor-product Fast Diagonalization Method (FDM) kinetic+mass
-    // preconditioner built once per k-point from the three 1D non-uniform FE
-    // generalized eigenproblems H_d(k_d) Q_d = M_d Q_d Lambda_d.
+    // Contiguous column-major flat buffers for MKL BLAS-2/BLAS-3 projections.
+    int ndof = 0;
+    std::vector<std::complex<double>> block_flat;
+    std::vector<std::complex<double>> block_s_flat;
+    std::vector<std::complex<double>> residuals_flat;
+    std::vector<double> block_real_flat;
+    std::vector<double> block_s_real_flat;
+    std::vector<double> residuals_real_flat;
+    std::vector<std::complex<float>> block_flat_f;
+    std::vector<std::complex<float>> block_s_flat_f;
+    std::vector<std::complex<float>> residuals_flat_f;
+    std::vector<float> block_real_flat_f;
+    std::vector<float> block_s_real_flat_f;
+    std::vector<float> residuals_real_flat_f;
     struct FDMData
     {
         bool ready = false;
@@ -68,8 +78,8 @@ struct SternheimerFEDeltaPrepared
         double half_g[3] = {0.0, 0.0, 0.0};
         double mean_vloc = 0.0;
         std::vector<double> lambda[3];
-        std::vector<std::complex<double>> q[3];     // q[d][i * n[d] + m] = Q_d(i, m)
-        std::vector<std::complex<double>> q_adj[3]; // q_adj[d][m * n[d] + i] = conj(Q_d(i, m))
+        std::vector<std::complex<double>> q[3];
+        std::vector<std::complex<double>> q_adj[3];
     };
     FDMData fdm;
 };
@@ -127,7 +137,8 @@ SternheimerFESolveResult solve_sternheimer_fe_delta_prepared(
     const std::vector<std::complex<double>>& source,
     const SternheimerFESolveOptions& options,
     const std::vector<std::complex<double>>* v_override = nullptr,
-    const std::vector<std::complex<double>>* initial_guess = nullptr);
+    const std::vector<std::complex<double>>* initial_guess = nullptr,
+    const double* epsilon_occupied_override = nullptr);
 
 // Delta-Sternheimer solve with the retained virtual block eliminated.
 SternheimerFESolveResult solve_sternheimer_fe_delta(const SternheimerFEHamiltonian& hamiltonian,
@@ -148,6 +159,46 @@ std::vector<std::complex<double>> solve_sternheimer_fe_full_projected(const Ster
                                                                      const std::vector<std::vector<std::complex<double>>>& occupied,
                                                                      const std::vector<std::complex<double>>& source,
                                                                      const SternheimerFESolveOptions& options);
+
+
+struct SternheimerFEBatchSolveResult
+{
+    std::vector<std::complex<double>> solution_flat;
+    std::vector<std::complex<double>> external_flat;
+    std::vector<std::complex<double>> coefficients_flat;
+    int max_iterations = 0;
+    double max_relative_residual = 0.0;
+    bool all_converged = true;
+};
+
+
+struct SternheimerFEBatchWorkspace
+{
+    std::vector<double> x_ri, y_ri;
+    std::vector<float> x_rf, y_rf, c_rf;
+    std::vector<std::complex<float>> x_cf, y_cf, c_cf;
+    std::vector<std::complex<double>> coeff_buf, px_batch, sh_batch;
+    std::vector<std::complex<double>> x_col, y_col, fdm_in_col, fdm_out_col, fdm_b1, fdm_b2;
+    std::vector<std::complex<double>> v_mat, adjusted, rhs, X, R, P, work1, work2;
+    std::vector<std::vector<std::complex<double>>> V;
+    std::vector<std::vector<std::complex<double>>> H, G, CS0, CS1;
+    // Timing accumulators (seconds)
+    double t_proj = 0.0, t_ham = 0.0, t_res = 0.0, t_fdm = 0.0, t_krylov = 0.0, t_setup = 0.0;
+    long long n_apply_cols = 0, n_fdm_cols = 0, n_solves = 0, total_iters = 0;
+};
+
+SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
+    const SternheimerFEHamiltonian& hamiltonian,
+    const double k[3],
+    const SternheimerFEDeltaPrepared& prepared,
+    double omega,
+    int nbatch,
+    const std::complex<double>* sources_flat,
+    const SternheimerFESolveOptions& options,
+    const std::complex<double>* v_override_flat = nullptr,
+    const std::complex<double>* initial_guess_flat = nullptr,
+    const double* epsilon_occupied_override = nullptr,
+    SternheimerFEBatchWorkspace* workspace = nullptr);
 
 } // namespace fe
 } // namespace ModuleRI
