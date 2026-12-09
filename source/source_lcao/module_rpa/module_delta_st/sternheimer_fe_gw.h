@@ -81,7 +81,8 @@ SternheimerFEGWGreenResult solve_fe_gw_greens_function_imagfreq(
     int nsamples,
     const std::vector<std::complex<double>>& z_samples_flat,
     const SternheimerFESolveOptions& options,
-    SternheimerFEBatchWorkspace* workspace = nullptr);
+    SternheimerFEBatchWorkspace* workspace = nullptr,
+    bool decouple_complement = false);
 
 // Evaluate matrix elements <phi_L | G(p, +-i omega_m) | phi_R> = b_L^dagger G_FE b_R
 // where b_L = S phi_L (ndof x nL, col-major) and b_R = S phi_R (ndof x nR, col-major).

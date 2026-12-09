@@ -138,7 +138,8 @@ SternheimerFEGWGreenResult solve_fe_gw_greens_function_imagfreq(
     int nsamples,
     const std::vector<Complex>& z_samples_flat,
     const SternheimerFESolveOptions& options,
-    SternheimerFEBatchWorkspace* workspace)
+    SternheimerFEBatchWorkspace* workspace,
+    bool decouple_complement)
 {
     const int ndof = hamiltonian.ndof();
     const int nctrl = static_cast<int>(control.vectors.size());
@@ -157,10 +158,13 @@ SternheimerFEGWGreenResult solve_fe_gw_greens_function_imagfreq(
     result.z_samples_flat = z_samples_flat;
     result.delta_y_neg_flat.resize(frequencies_ha.size());
 
-    // Prepare Schur-complement Delta solver with occupied = {} and retained = control
-    const std::vector<std::vector<Complex>> empty_occ;
-    const SternheimerFEDeltaPrepared prepared = prepare_sternheimer_fe_delta(
-        hamiltonian, k, mu_ha, empty_occ, control.vectors, control.energies_ha);
+    // Prepare Delta solver: either pure projected complement Q_comp (decouple_complement=true)
+    // or unprojected Schur-complement with control variate subtraction (decouple_complement=false).
+    const std::vector<std::vector<Complex>> empty_vecs;
+    const std::vector<double> empty_e;
+    const SternheimerFEDeltaPrepared prepared = decouple_complement
+        ? prepare_sternheimer_fe_delta(hamiltonian, k, mu_ha, control.vectors, empty_vecs, empty_e)
+        : prepare_sternheimer_fe_delta(hamiltonian, k, mu_ha, empty_vecs, control.vectors, control.energies_ha);
 
     // Precompute F_flat (ndof x nctrl) and F^dagger Z (nctrl x nsamples)
     std::vector<Complex> f_flat(static_cast<std::size_t>(ndof) * nctrl);
@@ -201,8 +205,8 @@ SternheimerFEGWGreenResult solve_fe_gw_greens_function_imagfreq(
         dy.resize(static_cast<std::size_t>(ndof) * nsamples);
         for (std::size_t idx = 0; idx < dy.size(); ++idx) dy[idx] = -batch.solution_flat[idx];
 
-        // Subtract exact deterministic control variate: dy -= F * diag(1/(mu - i omega - eps_a)) * (F^dagger Z)
-        if (nctrl > 0)
+        // Subtract exact deterministic control variate only when not using pure projected complement
+        if (!decouple_complement && nctrl > 0)
         {
             for (int s = 0; s < nsamples; ++s)
                 for (int a = 0; a < nctrl; ++a)
@@ -679,23 +683,55 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
             }
         }
 
+        const bool use_ritz_det = (std::getenv("ABACUS_STERNHEIMER_FE_GW_USE_RITZ_DET") != nullptr
+                                   && std::atoi(std::getenv("ABACUS_STERNHEIMER_FE_GW_USE_RITZ_DET")) != 0);
         const SternheimerFEGWRitzControl ctrl = build_fe_gw_ritz_control_space(hamiltonian, p_cart, wf_fe);
-        pd.nctrl = static_cast<int>(ctrl.vectors.size());
-        pd.f_energies_ha = ctrl.energies_ha;
+        if (ip == 0)
+        {
+            int n_ks_occ = 0, n_ritz_flip = 0;
+            double max_occ_shift_ev = 0.0;
+            const int ncheck = std::min(static_cast<int>(eig_ry.size()), static_cast<int>(ctrl.energies_ha.size()));
+            for (int ib = 0; ib < ncheck; ++ib)
+            {
+                const double e_ks = 0.5 * eig_ry[ib];
+                if (e_ks < tfg.mu_ha)
+                {
+                    ++n_ks_occ;
+                    if (ctrl.energies_ha[ib] > tfg.mu_ha) ++n_ritz_flip;
+                    max_occ_shift_ev = std::max(max_occ_shift_ev, std::abs(ctrl.energies_ha[ib] - e_ks) * 27.211386245988);
+                }
+            }
+            std::fprintf(stderr,
+                         "[FE-GW] mode=%s ip=0 ks_occ=%d ritz_flipped_above_mu=%d max_occ_ritz_shift=%.3f eV\n",
+                         use_ritz_det ? "ritz_coupled" : "ks_det_decoupled_Q",
+                         n_ks_occ, n_ritz_flip, max_occ_shift_ev);
+            std::fflush(stderr);
+        }
 
-        // Evaluate Ritz control vectors at quadrature points
-        std::vector<std::complex<double>> f_nodal(static_cast<std::size_t>(ndof) * pd.nctrl);
-        for (int a = 0; a < pd.nctrl; ++a)
-            std::copy(ctrl.vectors[a].begin(), ctrl.vectors[a].end(),
-                      f_nodal.begin() + static_cast<std::size_t>(a) * ndof);
-        pd.f_quad.resize(static_cast<std::size_t>(nquad) * pd.nctrl);
-        gw_eval_fe_block_at_quad(quad_cache, pd.nctrl, f_nodal.data(), pd.f_quad.data());
+        if (use_ritz_det)
+        {
+            pd.nctrl = static_cast<int>(ctrl.vectors.size());
+            pd.f_energies_ha = ctrl.energies_ha;
+            std::vector<std::complex<double>> f_nodal(static_cast<std::size_t>(ndof) * pd.nctrl);
+            for (int a = 0; a < pd.nctrl; ++a)
+                std::copy(ctrl.vectors[a].begin(), ctrl.vectors[a].end(),
+                          f_nodal.begin() + static_cast<std::size_t>(a) * ndof);
+            pd.f_quad.resize(static_cast<std::size_t>(nquad) * pd.nctrl);
+            gw_eval_fe_block_at_quad(quad_cache, pd.nctrl, f_nodal.data(), pd.f_quad.data());
+        }
+        else
+        {
+            pd.nctrl = nbands;
+            pd.f_energies_ha.resize(nbands);
+            for (int ib = 0; ib < nbands; ++ib) pd.f_energies_ha[ib] = 0.5 * eig_ry[ib];
+            pd.f_quad = pd.u_quad;
+        }
 
         // Draw seeded Z4 dual random vectors & solve at 16 positive frequencies
         const std::vector<std::complex<double>> z_flat = make_fe_gw_z4_dual_samples(
             ndof, ns, input.sample_begin, input.seed, static_cast<std::uint64_t>(ip + 1));
         const SternheimerFEGWGreenResult gres = solve_fe_gw_greens_function_imagfreq(
-            hamiltonian, p_cart, tfg.mu_ha, ctrl, tfg.omega_ha, ns, z_flat, solve_opts, &workspace);
+            hamiltonian, p_cart, tfg.mu_ha, ctrl, tfg.omega_ha, ns, z_flat, solve_opts, &workspace, !use_ritz_det);
 
         result.max_iterations = std::max(result.max_iterations, gres.max_iterations);
         result.max_relative_residual = std::max(result.max_relative_residual, gres.max_relative_residual);
