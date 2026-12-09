@@ -13,6 +13,13 @@
 #include <new>
 #include <stdexcept>
 
+extern "C" {
+void zgemm_(const char* transa, const char* transb, const int* m, const int* n, const int* k,
+            const std::complex<double>* alpha, const std::complex<double>* a, const int* lda,
+            const std::complex<double>* b, const int* ldb, const std::complex<double>* beta,
+            std::complex<double>* c, const int* ldc);
+}
+
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -796,20 +803,48 @@ std::vector<std::complex<double>> sternheimer_grid_projected_matrix(
     }
     const std::size_t size = densities.size();
     std::vector<std::complex<double>> matrix(size * size, std::complex<double>(0.0, 0.0));
+    if (size == 0)
+    {
+        return matrix;
+    }
+    const std::size_t ngrid = densities[0].potential_r.size();
+    for (std::size_t idx = 0; idx != size; ++idx)
+    {
+        if (densities[idx].potential_r.size() != ngrid || potentials[idx].potential_r.size() != ngrid)
+        {
+            throw std::invalid_argument("Sternheimer grid projection vector sizes differ.");
+        }
+    }
+    // Pack densities and potentials column-major (ngrid x size) and evaluate
+    // volume_element * D^H * P with BLAS zgemm_ instead of a triple loop over
+    // naux x naux x ngrid (cuts 64-q V_grid projection overhead sharply).
+    std::vector<std::complex<double>> d_mat(ngrid * size);
+    std::vector<std::complex<double>> p_mat(ngrid * size);
+#pragma omp parallel for schedule(static)
+    for (std::size_t idx = 0; idx < size; ++idx)
+    {
+        std::copy(densities[idx].potential_r.begin(),
+                  densities[idx].potential_r.end(),
+                  d_mat.begin() + idx * ngrid);
+        std::copy(potentials[idx].potential_r.begin(),
+                  potentials[idx].potential_r.end(),
+                  p_mat.begin() + idx * ngrid);
+    }
+    std::vector<std::complex<double>> col_major(size * size);
+    const int n_i = static_cast<int>(size);
+    const int k_i = static_cast<int>(ngrid);
+    const std::complex<double> alpha(volume_element, 0.0);
+    const std::complex<double> beta(0.0, 0.0);
+    const char transC = 'C';
+    const char transN = 'N';
+    zgemm_(&transC, &transN, &n_i, &n_i, &k_i, &alpha, d_mat.data(), &k_i,
+           p_mat.data(), &k_i, &beta, col_major.data(), &n_i);
+    // Scatter column-major Fortran output into caller-expected row-major [row * size + col].
     for (std::size_t row = 0; row != size; ++row)
     {
         for (std::size_t col = 0; col != size; ++col)
         {
-            if (densities[row].potential_r.size() != potentials[col].potential_r.size())
-            {
-                throw std::invalid_argument("Sternheimer grid projection vector sizes differ.");
-            }
-            std::complex<double> value(0.0, 0.0);
-            for (std::size_t ir = 0; ir != densities[row].potential_r.size(); ++ir)
-            {
-                value += std::conj(densities[row].potential_r[ir]) * potentials[col].potential_r[ir];
-            }
-            matrix[row * size + col] = volume_element * value;
+            matrix[row * size + col] = col_major[col * size + row];
         }
     }
     return matrix;

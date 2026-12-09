@@ -5273,9 +5273,34 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
             };
             const SternheimerABFSInput fe_gw_abfs_input
                 = build_abfs_density_input(ucell, pca_threshold, runtime, periodic_abfs_orbitals);
+            // Compute the q=0 Massidda G=0 singularity factor per q-point rather than
+            // reusing response_plan.qpoint's gamma_inverse_k2 (which is 0 whenever
+            // sternheimer_q_index != 1 and otherwise erases the q=0 Head+Wing body).
+            auto compute_qpoint_gamma_inverse_k2 = [&](int iq) -> double {
+                const auto& q_red = gw_input.kpoints_reduced[static_cast<std::size_t>(iq)];
+                const bool q_is_gamma = std::all_of(
+                    q_red.begin(), q_red.end(), [](const double coord) { return std::abs(coord) <= 1.0e-10; });
+                if (!q_is_gamma)
+                {
+                    return 0.0;
+                }
+                const bool is_2d = sternheimer_periodic_gamma_uses_2d_massidda(
+                    q_red, runtime.input.exx_ewald_dimension);
+                const double q_massidda_chi = is_2d
+                                                  ? Singular_Value::cal_massidda_2d(ucell, response_kmesh, 1.0, 5, 1.0e-4)
+                                                  : Singular_Value::cal_massidda(ucell, response_kmesh, 2, 1.0, 5, 1.0e-4);
+                return sternheimer_periodic_gamma_inverse_k2(
+                    q_red, runtime.input.exx_singularity_correction, q_massidda_chi);
+            };
             gw_input.qpoint_channels_provider = [&](int iq,
                                                     std::vector<std::vector<std::complex<double>>>& chan_r) {
-                const auto q_red = gw_input.kpoints_reduced[static_cast<std::size_t>(iq)];
+                const auto& q_red = gw_input.kpoints_reduced[static_cast<std::size_t>(iq)];
+                const double q_gamma_inverse_k2 = compute_qpoint_gamma_inverse_k2(iq);
+                if (q_gamma_inverse_k2 > 0.0 && runtime.rank == 0)
+                {
+                    std::cerr << "[FE-GW] iq=" << iq
+                              << " applying Gamma inverse_k2=" << q_gamma_inverse_k2 << std::endl;
+                }
                 std::vector<SternheimerABFBlochGridChannel> pots = limit_sternheimer_abf_channels_per_atom(
                     sample_sternheimer_abf_bloch_grid_channels(fe_gw_abfs_input.radials_by_type,
                                                                fe_gw_abfs_input.atom_types,
@@ -5284,10 +5309,27 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                                                                q_red,
                                                                -1),
                     max_channels);
-                solve_sternheimer_abf_periodic_full_coulomb_in_place(pots, grid_data.grid, q_red, gamma_inverse_k2);
+                solve_sternheimer_abf_periodic_full_coulomb_in_place(pots, grid_data.grid, q_red, q_gamma_inverse_k2);
                 chan_r.resize(pots.size());
                 for (std::size_t a = 0; a < pots.size(); ++a)
                     chan_r[a] = std::move(pots[a].potential_r);
+            };
+            // Provide the matching grid-FFT Coulomb projection V_grid(q) for raw W_q_*.bin
+            // inversion so both sides of WPhi_q and K_T use the same discrete Poisson gauge.
+            gw_input.qpoint_coulomb_matrix_provider = [&](int iq, std::vector<std::complex<double>>& vgrid_row) {
+                const auto& q_red = gw_input.kpoints_reduced[static_cast<std::size_t>(iq)];
+                const double q_gamma_inverse_k2 = compute_qpoint_gamma_inverse_k2(iq);
+                const std::vector<SternheimerABFBlochGridChannel> dens = limit_sternheimer_abf_channels_per_atom(
+                    sample_sternheimer_abf_bloch_grid_channels(fe_gw_abfs_input.radials_by_type,
+                                                               fe_gw_abfs_input.atom_types,
+                                                               fe_gw_abfs_input.atom_positions,
+                                                               grid_data.grid,
+                                                               q_red,
+                                                               -1),
+                    max_channels);
+                std::vector<SternheimerABFBlochGridChannel> pots = dens;
+                solve_sternheimer_abf_periodic_full_coulomb_in_place(pots, grid_data.grid, q_red, q_gamma_inverse_k2);
+                vgrid_row = sternheimer_grid_projected_matrix(dens, pots, grid_data.volume_element);
             };
             ModuleRI::fe::run_sternheimer_fe_gw_periodic(gw_input);
             return;

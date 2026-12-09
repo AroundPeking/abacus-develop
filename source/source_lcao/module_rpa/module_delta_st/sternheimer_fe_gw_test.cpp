@@ -1,7 +1,11 @@
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_assembly.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_gw.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_hamiltonian.h"
+#include "source_lcao/module_rpa/module_delta_st/sternheimer_abfs_perturbation.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_mesh.h"
+#include <fstream>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <cmath>
 #include <complex>
@@ -238,6 +242,256 @@ int main()
         std::fprintf(stderr, "FAILED validation thresholds!\n");
         return 1;
     }
+    // TEST E: Verify BLAS zgemm_ grid projection and complex-q raw W_q + V_grid^{-1} conjugate match
+    {
+        const int mch = 4;
+        const int ngrid_t = 12;
+        const double dv = 0.25;
+        std::vector<ModuleRI::SternheimerABFBlochGridChannel> dens(static_cast<std::size_t>(mch));
+        std::vector<ModuleRI::SternheimerABFBlochGridChannel> pots(static_cast<std::size_t>(mch));
+        for (int a = 0; a < mch; ++a)
+        {
+            dens[static_cast<std::size_t>(a)].potential_r.resize(static_cast<std::size_t>(ngrid_t));
+            pots[static_cast<std::size_t>(a)].potential_r.resize(static_cast<std::size_t>(ngrid_t));
+            for (int ir = 0; ir < ngrid_t; ++ir)
+            {
+                dens[static_cast<std::size_t>(a)].potential_r[static_cast<std::size_t>(ir)]
+                    = std::complex<double>(std::sin(0.3 * (a + 1) * (ir + 1)), std::cos(0.2 * (a + 2) * (ir + 1)));
+                pots[static_cast<std::size_t>(a)].potential_r[static_cast<std::size_t>(ir)]
+                    = std::complex<double>(std::cos(0.17 * (a + 1) * (ir + 2)), -std::sin(0.41 * (a + 1) * (ir + 1)));
+            }
+        }
+        const std::vector<std::complex<double>> got_proj = ModuleRI::sternheimer_grid_projected_matrix(dens, pots, dv);
+        double proj_err = 0.0;
+        for (int r = 0; r < mch; ++r)
+        {
+            for (int c = 0; c < mch; ++c)
+            {
+                std::complex<double> ref_val(0.0, 0.0);
+                for (int ir = 0; ir < ngrid_t; ++ir)
+                {
+                    ref_val += std::conj(dens[static_cast<std::size_t>(r)].potential_r[static_cast<std::size_t>(ir)])
+                               * pots[static_cast<std::size_t>(c)].potential_r[static_cast<std::size_t>(ir)];
+                }
+                ref_val *= dv;
+                const double diff_rc = std::abs(got_proj[static_cast<std::size_t>(r) * mch + c] - ref_val);
+                proj_err = std::max(proj_err, diff_rc);
+            }
+        }
+        std::printf("[Test E1] zgemm grid projection max_err = %.3e\n", proj_err);
+        if (proj_err > 1e-13)
+        {
+            return 1;
+        }
+
+        // Compare raw W_q + V_grid^{-1} vs pre-inverted row-major K_q on a 4-kpt complex-q periodic mesh
+        const long pid_val = static_cast<long>(getpid());
+        const std::string tag = std::to_string(pid_val);
+        const std::string tmp_root = "/tmp/fe_gw_test_e_" + tag;
+        const std::string dir_k = tmp_root + "/wc_k";
+        const std::string dir_w = tmp_root + "/wc_w";
+        const std::string out_k = tmp_root + "/out_k";
+        const std::string out_w = tmp_root + "/out_w";
+        const std::string tf_path = tmp_root + "/tfgrid.txt";
+        mkdir(tmp_root.c_str(), 0755);
+        mkdir(dir_k.c_str(), 0755);
+        mkdir(dir_w.c_str(), 0755);
+        mkdir(out_k.c_str(), 0755);
+        mkdir(out_w.c_str(), 0755);
+        {
+            std::ofstream tf(tf_path.c_str());
+            tf << "2 -0.05\n";
+            tf << "0.10 0.50\n";
+            tf << "0.20 1.20\n";
+            tf << "0.60 0.40\n0.30 0.70\n";
+            tf << "0.50 0.20\n0.10 0.60\n";
+            tf << "0.65 0.35\n0.25 0.75\n";
+            tf << "0.55 0.15\n0.05 0.65\n";
+        }
+        // Complex Hermitian 2x2 V_grid(q) with strong complex off-diagonal for q=(0.25,0,0) and (0.75,0,0)
+        std::vector<std::vector<std::complex<double>>> v_mats(4, std::vector<std::complex<double>>(4));
+        std::vector<std::vector<std::complex<double>>> w_mats(4, std::vector<std::complex<double>>(4));
+        std::vector<std::vector<std::complex<double>>> k_mats(4, std::vector<std::complex<double>>(4));
+        for (int iq = 0; iq < 4; ++iq)
+        {
+            const double sign_q = (iq == 1) ? 1.0 : ((iq == 3) ? -1.0 : 0.0);
+            const std::complex<double> v00(4.0, 0.0);
+            const std::complex<double> v11(2.5, 0.0);
+            const std::complex<double> v01(0.4, 1.3 * sign_q);
+            const std::complex<double> v10(0.4, -1.3 * sign_q);
+            v_mats[static_cast<std::size_t>(iq)] = {v00, v01, v10, v11};
+            const std::complex<double> k00(-0.18, 0.0);
+            const std::complex<double> k11(-0.12, 0.0);
+            const std::complex<double> k01(-0.04, 0.09 * sign_q);
+            const std::complex<double> k10(-0.04, -0.09 * sign_q);
+            k_mats[static_cast<std::size_t>(iq)] = {k00, k01, k10, k11};
+            // W = V * K * V (Hermitian, in row-major order)
+            std::vector<std::complex<double>> kv(4, std::complex<double>(0.0, 0.0));
+            std::vector<std::complex<double>> vkv(4, std::complex<double>(0.0, 0.0));
+            for (int r = 0; r < 2; ++r)
+            {
+                for (int c = 0; c < 2; ++c)
+                {
+                    for (int m = 0; m < 2; ++m)
+                    {
+                        kv[static_cast<std::size_t>(r) * 2 + c]
+                            += k_mats[static_cast<std::size_t>(iq)][static_cast<std::size_t>(r) * 2 + m]
+                               * v_mats[static_cast<std::size_t>(iq)][static_cast<std::size_t>(m) * 2 + c];
+                    }
+                }
+            }
+            for (int r = 0; r < 2; ++r)
+            {
+                for (int c = 0; c < 2; ++c)
+                {
+                    for (int m = 0; m < 2; ++m)
+                    {
+                        vkv[static_cast<std::size_t>(r) * 2 + c]
+                            += v_mats[static_cast<std::size_t>(iq)][static_cast<std::size_t>(r) * 2 + m]
+                               * kv[static_cast<std::size_t>(m) * 2 + c];
+                    }
+                }
+            }
+            w_mats[static_cast<std::size_t>(iq)] = vkv;
+            for (int itau = 0; itau < 2; ++itau)
+            {
+                const std::string fk = dir_k + "/K_q_" + std::to_string(iq) + "_itau_" + std::to_string(itau) + ".bin";
+                const std::string fw = dir_w + "/W_q_" + std::to_string(iq) + "_itau_" + std::to_string(itau) + ".bin";
+                std::ofstream ok(fk.c_str(), std::ios::binary);
+                ok.write(reinterpret_cast<const char*>(k_mats[static_cast<std::size_t>(iq)].data()), 4 * sizeof(std::complex<double>));
+                std::ofstream ow(fw.c_str(), std::ios::binary);
+                ow.write(reinterpret_cast<const char*>(w_mats[static_cast<std::size_t>(iq)].data()), 4 * sizeof(std::complex<double>));
+            }
+        }
+        SternheimerFEGWPeriodicInput in_k;
+        in_k.local_potential.dims[0] = 4;
+        in_k.local_potential.dims[1] = 4;
+        in_k.local_potential.dims[2] = 4;
+        for (int d = 0; d < 3; ++d)
+        {
+            for (int e = 0; e < 3; ++e)
+            {
+                in_k.local_potential.cell[d][e] = (d == e) ? 5.0 : 0.0;
+            }
+        }
+        in_k.local_potential.values.assign(64, -0.3);
+        in_k.local_potential.z_fastest = true;
+        in_k.n1 = 2;
+        in_k.n2 = 2;
+        in_k.nz = 2;
+        in_k.order = 2;
+        in_k.quadrature_points = 2;
+        in_k.solver_tolerance = 1e-8;
+        in_k.solver_max_iterations = 200;
+        in_k.num_channels = 2;
+        in_k.nsamples = 2;
+        in_k.max_target_bands = 2;
+        in_k.tfgrid_path = tf_path;
+        in_k.target_k_indices = {0};
+        in_k.kpoints_reduced = {{0.0, 0.0, 0.0}, {0.25, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.75, 0.0, 0.0}};
+        in_k.kpoint_wavefunctions_provider = [](int ik, std::vector<std::vector<std::complex<double>>>& psi_k, std::vector<double>& eig_ry) {
+            psi_k.assign(2, std::vector<std::complex<double>>(64));
+            eig_ry = {-0.3, 0.4};
+            for (int ix = 0; ix < 4; ++ix)
+            {
+                for (int iy = 0; iy < 4; ++iy)
+                {
+                    for (int iz = 0; iz < 4; ++iz)
+                    {
+                        const int idx = (ix * 4 + iy) * 4 + iz;
+                        const double x = 0.25 * ix;
+                        const double ph = 6.283185307179586 * (0.25 * ik * x);
+                        const std::complex<double> bk(std::cos(ph), std::sin(ph));
+                        psi_k[0][static_cast<std::size_t>(idx)] = bk * std::complex<double>(0.2 + 0.1 * std::cos(6.2831853 * x), 0.0);
+                        psi_k[1][static_cast<std::size_t>(idx)] = bk * std::complex<double>(0.15 * std::sin(6.2831853 * x), 0.05 * iz);
+                    }
+                }
+            }
+        };
+        in_k.qpoint_channels_provider = [](int iq, std::vector<std::vector<std::complex<double>>>& chan_r) {
+            chan_r.assign(2, std::vector<std::complex<double>>(64));
+            for (int ix = 0; ix < 4; ++ix)
+            {
+                for (int iy = 0; iy < 4; ++iy)
+                {
+                    for (int iz = 0; iz < 4; ++iz)
+                    {
+                        const int idx = (ix * 4 + iy) * 4 + iz;
+                        const double ph = 6.283185307179586 * (0.25 * iq * 0.25 * ix);
+                        const std::complex<double> bq(std::cos(ph), std::sin(ph));
+                        chan_r[0][static_cast<std::size_t>(idx)] = bq * std::complex<double>(0.4 + 0.1 * ix, 0.0);
+                        chan_r[1][static_cast<std::size_t>(idx)] = bq * std::complex<double>(0.2, 0.1 * (iy - iz));
+                    }
+                }
+            }
+        };
+        in_k.wc_dir = dir_k;
+        in_k.out_dir = out_k;
+        run_sternheimer_fe_gw_periodic(in_k);
+
+        SternheimerFEGWPeriodicInput in_w = in_k;
+        in_w.wc_dir = dir_w;
+        in_w.out_dir = out_w;
+        in_w.qpoint_coulomb_matrix_provider = [&v_mats](int iq, std::vector<std::complex<double>>& vgrid_row) {
+            vgrid_row = v_mats[static_cast<std::size_t>(iq)];
+        };
+        run_sternheimer_fe_gw_periodic(in_w);
+
+        auto read_det_vals = [](const std::string& path) {
+            std::vector<double> vals;
+            std::ifstream ifs(path.c_str());
+            std::string line;
+            while (std::getline(ifs, line))
+            {
+                if (line.empty() || line[0] == '#') continue;
+                int a, b, c;
+                double w, re, im;
+                if (std::sscanf(line.c_str(), "%d %d %d %lf %lf %lf", &a, &b, &c, &w, &re, &im) == 6)
+                {
+                    vals.push_back(re);
+                    vals.push_back(im);
+                }
+            }
+            return vals;
+        };
+        const std::vector<double> vk = read_det_vals(out_k + "/sigc_fe_gw_det.txt");
+        const std::vector<double> vw = read_det_vals(out_w + "/sigc_fe_gw_det.txt");
+        double gw_diff = 0.0;
+        for (std::size_t i = 0; i < vk.size(); ++i)
+        {
+            gw_diff = std::max(gw_diff, std::abs(vk[i] - vw[i]));
+        }
+        std::printf("[Test E2] complex-q W_q+Vgrid^{-1} vs row-major K_q max_err = %.3e (nvals=%zu)\n", gw_diff, vk.size());
+        // Cleanup scratch files cleanly without shell rm
+        for (int iq = 0; iq < 4; ++iq)
+        {
+            for (int itau = 0; itau < 2; ++itau)
+            {
+                const std::string fk = dir_k + "/K_q_" + std::to_string(iq) + "_itau_" + std::to_string(itau) + ".bin";
+                const std::string fw = dir_w + "/W_q_" + std::to_string(iq) + "_itau_" + std::to_string(itau) + ".bin";
+                std::remove(fk.c_str());
+                std::remove(fw.c_str());
+            }
+        }
+        const std::string sk1 = out_k + "/sigc_fe_gw_det.txt";
+        const std::string sk2 = out_k + "/sigc_fe_gw_comp.txt";
+        const std::string sk3 = out_k + "/sigc_fe_gw_full.txt";
+        const std::string sw1 = out_w + "/sigc_fe_gw_det.txt";
+        const std::string sw2 = out_w + "/sigc_fe_gw_comp.txt";
+        const std::string sw3 = out_w + "/sigc_fe_gw_full.txt";
+        std::remove(sk1.c_str()); std::remove(sk2.c_str()); std::remove(sk3.c_str());
+        std::remove(sw1.c_str()); std::remove(sw2.c_str()); std::remove(sw3.c_str());
+        std::remove(tf_path.c_str());
+        rmdir(dir_k.c_str()); rmdir(dir_w.c_str());
+        rmdir(out_k.c_str()); rmdir(out_w.c_str());
+        rmdir(tmp_root.c_str());
+        if (vk.empty() || vw.size() != vk.size() || gw_diff > 1e-11)
+        {
+            std::fprintf(stderr, "FAILED Test E2 complex-q W_q/Vgrid^{-1} match!\n");
+            return 1;
+        }
+    }
+
     std::printf("ALL FE-GW UNIT TESTS PASSED!\n");
     return 0;
 }

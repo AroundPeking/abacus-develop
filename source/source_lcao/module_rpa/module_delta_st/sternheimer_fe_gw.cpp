@@ -404,6 +404,126 @@ struct GWMinimaxTFGrid
     std::vector<double> sin_t2f; // row=ifreq, col=itau
 };
 
+// Build the FE-GW contraction kernel K_T(tau) = (V_grid^{-1} W_q(tau) V_grid^{-1})^*
+// from raw LibRPA screened-Coulomb matrices W_q_*.bin and the ABACUS grid-FFT
+// Coulomb projection V_grid(q).
+// Why this is needed instead of using Ewald V_f^{-1}:
+// 1. At q=0, Ewald V_f can carry spurious negative eigenvalues (e.g. -2.67 in Si,
+//    larger in Cu/Ag/Zn halides) and differs from the FFT Poisson chan_r
+//    on the G=0 sector, causing a ~23.5% Head+Wing overestimate when mixed.
+// 2. Stage 2 evaluates X = WPhi_q^T * M_f (unconjugated WPhi_q), which lies in
+//    the range of V_grid^*(q), and contracts X^H * K_T * X via Fortran
+//    column-major zgemm_. Legacy row-major K_q_*.bin files implicitly supplied
+//    K^T = K^* when passed to Fortran zgemm_; taking std::conj here preserves
+//    that exact convention for general complex q != -q mod G (otherwise near-null
+//    1e-5 V_grid modes do not cancel against V^* and explode sigc to ~1e4 Ha).
+void build_kt_from_raw_w_and_vgrid(int iq,
+                                     int nch,
+                                     double rtol,
+                                     const std::vector<std::complex<double>>& vgrid_row,
+                                     const std::vector<std::vector<std::complex<double>>>& w_rows,
+                                     std::vector<std::vector<std::complex<double>>>& k_cols)
+{
+    const std::size_t nch_sz = static_cast<std::size_t>(nch);
+    const std::size_t mat_sz = nch_sz * nch_sz;
+    if (vgrid_row.size() != mat_sz)
+    {
+        throw std::runtime_error("FE-GW: inconsistent V_grid matrix size.");
+    }
+    // Load Hermitian V_grid into Fortran column-major buffer and symmetrize.
+    std::vector<std::complex<double>> a(mat_sz);
+    for (int col = 0; col < nch; ++col)
+    {
+        for (int row = 0; row < nch; ++row)
+        {
+            const std::complex<double> v1 = vgrid_row[static_cast<std::size_t>(row) * nch_sz + col];
+            const std::complex<double> v2 = vgrid_row[static_cast<std::size_t>(col) * nch_sz + row];
+            a[static_cast<std::size_t>(col) * nch_sz + row] = 0.5 * (v1 + std::conj(v2));
+        }
+    }
+    std::vector<double> evals(nch_sz, 0.0);
+    const int rwork_len = std::max(1, 3 * nch - 2);
+    std::vector<double> rwork(static_cast<std::size_t>(rwork_len), 0.0);
+    std::complex<double> work_query(0.0, 0.0);
+    int lwork = -1;
+    int info = 0;
+    const char jobz = 'V';
+    const char uplo = 'U';
+    zheev_(&jobz, &uplo, &nch, a.data(), &nch, evals.data(), &work_query, &lwork, rwork.data(), &info);
+    if (info != 0)
+    {
+        throw std::runtime_error("FE-GW: zheev_ workspace query failed on V_grid.");
+    }
+    const int work_req = static_cast<int>(std::ceil(work_query.real()));
+    lwork = std::max(1, work_req);
+    std::vector<std::complex<double>> work(static_cast<std::size_t>(lwork));
+    zheev_(&jobz, &uplo, &nch, a.data(), &nch, evals.data(), work.data(), &lwork, rwork.data(), &info);
+    if (info != 0)
+    {
+        throw std::runtime_error("FE-GW: zheev_ failed on V_grid.");
+    }
+    const double lam_max = evals[nch - 1];
+    const double thr = rtol * lam_max;
+    int n_kept = 0;
+    double min_kept = lam_max;
+    std::vector<std::complex<double>> u_scaled(mat_sz, std::complex<double>(0.0, 0.0));
+    for (int j = 0; j < nch; ++j)
+    {
+        if (evals[j] > thr)
+        {
+            if (n_kept == 0)
+            {
+                min_kept = evals[j];
+            }
+            ++n_kept;
+            const double inv_s = 1.0 / std::sqrt(evals[j]);
+            for (int i = 0; i < nch; ++i)
+            {
+                u_scaled[static_cast<std::size_t>(j) * nch_sz + i] = inv_s * a[static_cast<std::size_t>(j) * nch_sz + i];
+            }
+        }
+    }
+
+    const std::complex<double> one(1.0, 0.0);
+    const std::complex<double> zero(0.0, 0.0);
+    const char transN = 'N';
+    const char transC = 'C';
+    std::vector<std::complex<double>> v_inv(mat_sz);
+    zgemm_(&transN, &transC, &nch, &nch, &nch, &one,
+           u_scaled.data(), &nch, u_scaled.data(), &nch, &zero, v_inv.data(), &nch);
+
+    std::vector<std::complex<double>> w_col(mat_sz);
+    std::vector<std::complex<double>> tmp(mat_sz);
+    for (std::size_t itau = 0; itau < w_rows.size(); ++itau)
+    {
+        for (int col = 0; col < nch; ++col)
+        {
+            for (int row = 0; row < nch; ++row)
+            {
+                const std::complex<double> w1 = w_rows[itau][static_cast<std::size_t>(row) * nch_sz + col];
+                const std::complex<double> w2 = w_rows[itau][static_cast<std::size_t>(col) * nch_sz + row];
+                w_col[static_cast<std::size_t>(col) * nch_sz + row] = 0.5 * (w1 + std::conj(w2));
+            }
+        }
+        zgemm_(&transN, &transN, &nch, &nch, &nch, &one,
+               w_col.data(), &nch, v_inv.data(), &nch, &zero, tmp.data(), &nch);
+        zgemm_(&transN, &transN, &nch, &nch, &nch, &one,
+               v_inv.data(), &nch, tmp.data(), &nch, &zero, k_cols[itau].data(), &nch);
+        // Conjugate so Fortran column-major zgemm_ sees K^T = K^*, matching row-major K_q_*.bin.
+        for (std::size_t idx = 0; idx < mat_sz; ++idx)
+        {
+            k_cols[itau][idx] = std::conj(k_cols[itau][idx]);
+        }
+    }
+    if (iq == 0)
+    {
+        std::fprintf(stderr,
+                     "[FE-GW] q=0 V_grid inverse: kept=%d/%d max_eig=%.6e min_kept=%.6e min_all=%.6e\n",
+                     n_kept, nch, lam_max, min_kept, evals[0]);
+        std::fflush(stderr);
+    }
+}
+
 GWMinimaxTFGrid load_gw_tfgrid(const std::string& path)
 {
     std::ifstream ifs(path);
@@ -639,22 +759,50 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
 
     for (int iq = 0; iq < nk; ++iq)
     {
-        // Check if K_q_<iq>_itau_0.bin exists
-        const std::string f0 = input.wc_dir + "/K_q_" + std::to_string(iq) + "_itau_0.bin";
-        std::ifstream test_f(f0, std::ios::binary);
-        if (!test_f)
+        // Prefer raw W_q_<iq>_itau_<itau>.bin (paired with exact V_grid^{-1}) if present; else legacy K_q_*.bin.
+        const std::string w0_path = input.wc_dir + "/W_q_" + std::to_string(iq) + "_itau_0.bin";
+        const std::string k0_path = input.wc_dir + "/K_q_" + std::to_string(iq) + "_itau_0.bin";
+        std::ifstream test_w(w0_path, std::ios::binary);
+        const bool use_raw_w = static_cast<bool>(test_w);
+        test_w.close();
+        const std::streamsize k_bytes = static_cast<std::streamsize>(sizeof(std::complex<double>) * nch * nch);
+        if (use_raw_w)
         {
-            std::fprintf(stderr, "[FE-GW] q %d/%d skipped (no %s)\n", iq + 1, nk, f0.c_str());
-            continue;
+            if (!input.qpoint_coulomb_matrix_provider)
+            {
+                throw std::runtime_error("FE-GW: raw W_q file present without qpoint_coulomb_matrix_provider.");
+            }
+            std::vector<std::vector<std::complex<double>>> w_rows(
+                static_cast<std::size_t>(nfreq),
+                std::vector<std::complex<double>>(static_cast<std::size_t>(nch) * nch));
+            for (int itau = 0; itau < nfreq; ++itau)
+            {
+                const std::string fn = input.wc_dir + "/W_q_" + std::to_string(iq) + "_itau_" + std::to_string(itau) + ".bin";
+                std::ifstream ifs(fn, std::ios::binary);
+                ifs.read(reinterpret_cast<char*>(w_rows[static_cast<std::size_t>(itau)].data()), k_bytes);
+                if (!ifs) { throw std::runtime_error("FE-GW: failed reading " + fn); }
+            }
+            std::vector<std::complex<double>> vgrid_row;
+            input.qpoint_coulomb_matrix_provider(iq, vgrid_row);
+            build_kt_from_raw_w_and_vgrid(iq, nch, 1.0e-8, vgrid_row, w_rows, K_T);
         }
-        test_f.close();
-        for (int itau = 0; itau < nfreq; ++itau)
+        else
         {
-            const std::string fn = input.wc_dir + "/K_q_" + std::to_string(iq) + "_itau_" + std::to_string(itau) + ".bin";
-            std::ifstream ifs(fn, std::ios::binary);
-            ifs.read(reinterpret_cast<char*>(K_T[itau].data()),
-                     static_cast<std::streamsize>(sizeof(std::complex<double>) * nch * nch));
-            if (!ifs) { throw std::runtime_error("FE-GW: failed reading " + fn); }
+            std::ifstream test_k(k0_path, std::ios::binary);
+            if (!test_k)
+            {
+                std::fprintf(stderr, "[FE-GW] q %d/%d skipped (no %s or %s)\n",
+                             iq + 1, nk, w0_path.c_str(), k0_path.c_str());
+                continue;
+            }
+            test_k.close();
+            for (int itau = 0; itau < nfreq; ++itau)
+            {
+                const std::string fn = input.wc_dir + "/K_q_" + std::to_string(iq) + "_itau_" + std::to_string(itau) + ".bin";
+                std::ifstream ifs(fn, std::ios::binary);
+                ifs.read(reinterpret_cast<char*>(K_T[static_cast<std::size_t>(itau)].data()), k_bytes);
+                if (!ifs) { throw std::runtime_error("FE-GW: failed reading " + fn); }
+            }
         }
 
         const auto tq0 = std::chrono::steady_clock::now();

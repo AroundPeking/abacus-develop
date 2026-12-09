@@ -137,6 +137,14 @@ struct SternheimerFEGWPeriodicInput
 
     std::function<void(int, std::vector<std::vector<std::complex<double>>>&)>
         qpoint_channels_provider;
+
+    // Optional per-q grid-FFT Coulomb projection matrix V_grid(q)_{alpha,beta}
+    // using the exact same Bloch ABF sampling and periodic Poisson solver as
+    // qpoint_channels_provider. Required when wc_dir holds raw W_q_*.bin files
+    // (including q=0 Head+Wing) so K_T = V_grid^{-1} W_q V_grid^{-1} matches
+    // the discrete FFT potential gauge of chan_r and stays positive-definite.
+    std::function<void(int, std::vector<std::complex<double>>&)>
+        qpoint_coulomb_matrix_provider;
 };
 
 struct SternheimerFEGWPeriodicResult
