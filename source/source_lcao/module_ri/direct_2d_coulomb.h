@@ -175,6 +175,16 @@ Result build_gram_matrix(const std::vector<BasisFunction>& basis,
                                double lz_bohr,
                                double alpha);
 
+void add_gamma_zero_line_exact(Result& result,
+                               const std::vector<BasisFunction>& basis,
+                               double omega,
+                               double lz_bohr,
+                               double tpiba,
+                               double ecut_ry,
+                               double alpha,
+                               double chi,
+                               int kz_order);
+
 std::vector<std::size_t> atom_global_indices(
     const std::vector<int>& atom_types,
     const std::vector<std::vector<std::size_t>>& type_traversal_to_local);

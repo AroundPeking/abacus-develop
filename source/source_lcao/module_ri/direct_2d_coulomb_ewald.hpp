@@ -176,17 +176,14 @@ void Ewald_Vq<Tdata>::output_direct_2d_coulomb(const UnitCell& ucell,
         }
         auto points = Direct2dCoulomb::expand_mixed_fourier_points(
             regular_lines, ucell.tpiba, kz_order);
-        if (is_gamma)
-        {
-            const auto gamma_plane = Direct2dCoulomb::gamma_plane_quadrature(
-                ucell.G, ucell.tpiba, this->nmp, gamma_order, chi);
-            auto gamma_points = Direct2dCoulomb::expand_gamma_zero_line(
-                gamma_plane, ucell.tpiba, ecut_ry, kz_order);
-            points.insert(points.end(), gamma_points.begin(), gamma_points.end());
-        }
         const double lz_bohr = ucell.a3.norm() * ucell.lat0;
         result = Direct2dCoulomb::build_gram_matrix(
             basis, points, ucell.omega, lz_bohr, alpha);
+        if (is_gamma)
+        {
+            Direct2dCoulomb::add_gamma_zero_line_exact(
+                result, basis, ucell.omega, lz_bohr, ucell.tpiba, ecut_ry, alpha, chi, kz_order);
+        }
         std::ostringstream stem;
         stem << "direct_2d_coulomb_iq" << iq;
         Direct2dCoulomb::write_reader_v1(

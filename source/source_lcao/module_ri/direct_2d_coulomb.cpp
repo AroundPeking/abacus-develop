@@ -754,6 +754,141 @@ Result build_gram_matrix(const std::vector<BasisFunction>& basis,
     return result;
 }
 
+void add_gamma_zero_line_exact(Result& result,
+                               const std::vector<BasisFunction>& basis,
+                               const double omega,
+                               const double lz_bohr,
+                               const double tpiba,
+                               const double ecut_ry,
+                               const double alpha,
+                               const double chi,
+                               const int kz_order)
+{
+    const auto start = std::chrono::steady_clock::now();
+    const std::size_t dimension = basis.size();
+    if (dimension == 0 || result.matrix.dimension != dimension
+        || result.matrix.values.size() != dimension * dimension)
+    {
+        throw std::invalid_argument(
+            "Direct mixed-2D exact Gamma G_parallel=0 line requires a matching dense matrix.");
+    }
+    if (!std::isfinite(omega) || omega <= 0.0 || !std::isfinite(lz_bohr) || lz_bohr <= 0.0
+        || !std::isfinite(tpiba) || tpiba <= 0.0 || !std::isfinite(ecut_ry) || ecut_ry <= 0.0
+        || !std::isfinite(alpha) || alpha <= 0.0 || !std::isfinite(chi) || chi <= 0.0
+        || kz_order <= 0)
+    {
+        throw std::invalid_argument(
+            "Direct mixed-2D exact Gamma G_parallel=0 line received invalid parameters.");
+    }
+
+    // 1. Exact q_parallel -> 0 singular monopole term: alpha * 2*pi*Lz*chi * rho0* rho0^T
+    const ReciprocalPoint gamma_zero{{0, 0, 0}, ModuleBase::Vector3<double>(0.0, 0.0, 0.0), 0.0};
+    const auto rho0_raw = fourier_coefficients(basis, gamma_zero, omega);
+    std::vector<std::complex<double>> rho0(dimension, {0.0, 0.0});
+    for (std::size_t ib = 0; ib < dimension; ++ib)
+    {
+        rho0[basis[ib].global_index] = rho0_raw[ib];
+    }
+
+    const double singular_prefactor = alpha * ModuleBase::TWO_PI * lz_bohr * chi;
+    for (std::size_t row = 0; row < dimension; ++row)
+    {
+        const auto r0_conj = std::conj(rho0[row]);
+        if (r0_conj == std::complex<double>(0.0, 0.0))
+        {
+            continue;
+        }
+        for (std::size_t col = row; col < dimension; ++col)
+        {
+            result.matrix(row, col) += singular_prefactor * r0_conj * rho0[col];
+        }
+    }
+
+    // 2. Exact regular G_parallel = 0, kz != 0 line integral at exact q_parallel = 0:
+    //    alpha * 2*Lz * int_0^{kz_max} (dkz / kz^2) *
+    //        [ rho*(0,+kz) rho(0,+kz) + rho*(0,-kz) rho(0,-kz) - 2 rho0* rho0 ]
+    //    Pairing +kz and -kz cancels the odd O(1/kz) term identically, keeping the
+    //    integrand smooth at kz -> 0 and strictly zero for all m != 0 (preserving C3).
+    const double kz_max = std::sqrt(ecut_ry);
+    const int sub_order = std::max(kz_order, 64);
+    std::vector<std::pair<double, double>> intervals;
+    if (kz_max <= 1.0)
+    {
+        intervals.push_back({0.0, kz_max});
+    }
+    else if (kz_max <= 4.0)
+    {
+        intervals.push_back({0.0, 1.0});
+        intervals.push_back({1.0, kz_max});
+    }
+    else
+    {
+        intervals.push_back({0.0, 1.0});
+        intervals.push_back({1.0, 4.0});
+        intervals.push_back({4.0, kz_max});
+    }
+
+    std::vector<QuadratureNode> kz_nodes;
+    for (const auto& interval: intervals)
+    {
+        auto nodes = gauss_legendre_interval(sub_order, interval.first, interval.second);
+        kz_nodes.insert(kz_nodes.end(), nodes.begin(), nodes.end());
+    }
+
+    std::vector<std::complex<double>> rho_pos(dimension, {0.0, 0.0});
+    std::vector<std::complex<double>> rho_neg(dimension, {0.0, 0.0});
+    for (const auto& node: kz_nodes)
+    {
+        const double kz = node.coordinate_bohr;
+        const double w_kz = alpha * 2.0 * lz_bohr * node.weight_bohr / (kz * kz);
+        const ReciprocalPoint pt_pos{
+            {0, 0, 0}, ModuleBase::Vector3<double>(0.0, 0.0, kz / tpiba), kz};
+        const ReciprocalPoint pt_neg{
+            {0, 0, 0}, ModuleBase::Vector3<double>(0.0, 0.0, -kz / tpiba), kz};
+        const auto pos_raw = fourier_coefficients(basis, pt_pos, omega);
+        const auto neg_raw = fourier_coefficients(basis, pt_neg, omega);
+        for (std::size_t ib = 0; ib < dimension; ++ib)
+        {
+            const std::size_t gidx = basis[ib].global_index;
+            rho_pos[gidx] = pos_raw[ib];
+            rho_neg[gidx] = neg_raw[ib];
+        }
+        for (std::size_t row = 0; row < dimension; ++row)
+        {
+            const auto rp_r = std::conj(rho_pos[row]);
+            const auto rn_r = std::conj(rho_neg[row]);
+            const auto r0_r = std::conj(rho0[row]);
+            if (rp_r == std::complex<double>(0.0, 0.0)
+                && rn_r == std::complex<double>(0.0, 0.0)
+                && r0_r == std::complex<double>(0.0, 0.0))
+            {
+                continue;
+            }
+            for (std::size_t col = row; col < dimension; ++col)
+            {
+                result.matrix(row, col)
+                    += w_kz * (rp_r * rho_pos[col] + rn_r * rho_neg[col] - 2.0 * r0_r * rho0[col]);
+            }
+        }
+    }
+
+    result.hermitian_residual = 0.0;
+    for (std::size_t row = 0; row < dimension; ++row)
+    {
+        result.matrix(row, row) = {result.matrix(row, row).real(), 0.0};
+        for (std::size_t col = row + 1; col < dimension; ++col)
+        {
+            result.matrix(col, row) = std::conj(result.matrix(row, col));
+            result.hermitian_residual
+                = std::max(result.hermitian_residual,
+                           std::abs(result.matrix(row, col) - std::conj(result.matrix(col, row))));
+        }
+    }
+    result.regular_g_count += 2 * kz_nodes.size();
+    result.elapsed_seconds
+        += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
 std::vector<std::size_t> atom_global_indices(
     const std::vector<int>& atom_types,
     const std::vector<std::vector<std::size_t>>& type_traversal_to_local)
