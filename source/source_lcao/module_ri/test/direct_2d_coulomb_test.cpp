@@ -170,6 +170,70 @@ int main()
         require(formatted.find("naux = 807") != std::string::npos,
                 "metadata omits auxiliary dimension");
 
+        // Verify q-point selection across symmetry=1 (kstars), symmetry=0 (TR-only IBZ),
+        // symmetry=-1 (full BZ), and fallback-only full mesh.
+        const std::vector<ModuleBase::Vector3<double>> full_kvec_d = {
+            {0.0, 0.0, 0.0},
+            {0.25, 0.0, 0.0},
+            {0.5, 0.0, 0.0},
+            {-0.25, 0.0, 0.0},
+        };
+        std::vector<ModuleBase::Vector3<double>> full_kvec_c;
+        for (const auto& kd: full_kvec_d)
+        {
+            full_kvec_c.push_back(kd * reciprocal);
+        }
+
+        // Case 1: symmetry=1 (non-empty kstars)
+        const std::vector<std::map<int, ModuleBase::Vector3<double>>> kstars = {
+            {{0, {0.0, 0.0, 0.0}}},
+            {{0, {0.25, 0.0, 0.0}}, {1, {-0.25, 0.0, 0.0}}},
+        };
+        const auto q_sym1 = Direct2dCoulomb::select_output_q_points(
+            reciprocal, kstars, full_kvec_d, full_kvec_c, full_kvec_c, 2, 4);
+        require(q_sym1.size() == 2, "symmetry=1 must output only kstars IBZ points");
+        require(q_sym1[0].reader_iq == 0 && q_sym1[1].reader_iq == 1,
+                "symmetry=1 reader_iq ordering is wrong");
+        require((q_sym1[1].q_direct - ModuleBase::Vector3<double>(0.25, 0.0, 0.0)).norm() < 1.0e-14,
+                "symmetry=1 IBZ representative mismatch");
+
+        // Case 2: symmetry=0 (time-reversal IBZ, empty kstars, including nspin=2 doubled kvec_d/c)
+        const std::vector<ModuleBase::Vector3<double>> tr_kvec_d_nspin2 = {
+            {0.0, 0.0, 0.0},
+            {0.25, 0.0, 0.0},
+            {0.5, 0.0, 0.0},
+            {0.0, 0.0, 0.0},
+            {0.25, 0.0, 0.0},
+            {0.5, 0.0, 0.0},
+        };
+        std::vector<ModuleBase::Vector3<double>> tr_kvec_c_nspin2;
+        for (const auto& kd: tr_kvec_d_nspin2)
+        {
+            tr_kvec_c_nspin2.push_back(kd * reciprocal);
+        }
+        const auto q_sym0 = Direct2dCoulomb::select_output_q_points(
+            reciprocal, {}, tr_kvec_d_nspin2, tr_kvec_c_nspin2, full_kvec_c, 3, 4);
+        require(q_sym0.size() == 3,
+                "symmetry=0 (TR IBZ) must output only reduced nks_active points, not full BZ");
+        require(q_sym0[2].reader_iq == 2 && q_sym0[2].full_iq == -1,
+                "symmetry=0 IBZ index metadata is wrong");
+        require((q_sym0[2].q_direct - ModuleBase::Vector3<double>(0.5, 0.0, 0.0)).norm() < 1.0e-14,
+                "symmetry=0 IBZ q_direct mismatch");
+
+        // Case 3: symmetry=-1 (full BZ, nks_active == nks_full)
+        const auto q_full = Direct2dCoulomb::select_output_q_points(
+            reciprocal, {}, full_kvec_d, full_kvec_c, full_kvec_c, 4, 4);
+        require(q_full.size() == 4 && q_full[3].full_iq == 3,
+                "symmetry=-1 must output all full-BZ points");
+
+        // Case 4: fallback when kvec_d/kvec_c are empty (nks_active == 0)
+        const auto q_fallback = Direct2dCoulomb::select_output_q_points(
+            reciprocal, {}, {}, {}, full_kvec_c, 0, 4);
+        require(q_fallback.size() == 4
+                    && (q_fallback[3].q_direct - ModuleBase::Vector3<double>(-0.25, 0.0, 0.0)).norm()
+                           < 1.0e-14,
+                "full-BZ fallback failed");
+
         std::cout << "direct strict-2D Coulomb tests passed" << std::endl;
     }
     catch (const std::exception& error)

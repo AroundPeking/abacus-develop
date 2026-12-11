@@ -7,6 +7,7 @@
 #include <array>
 #include <complex>
 #include <cstddef>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -184,6 +185,23 @@ void add_gamma_zero_line_exact(Result& result,
                                double alpha,
                                double chi,
                                int kz_order);
+
+struct OutputQPoint
+{
+    int reader_iq = 0;
+    int full_iq = -1;
+    ModuleBase::Vector3<double> q_direct;
+    ModuleBase::Vector3<double> q_cart;
+};
+
+std::vector<OutputQPoint> select_output_q_points(
+    const ModuleBase::Matrix3& reciprocal,
+    const std::vector<std::map<int, ModuleBase::Vector3<double>>>& kstars,
+    const std::vector<ModuleBase::Vector3<double>>& kvec_d,
+    const std::vector<ModuleBase::Vector3<double>>& kvec_c,
+    const std::vector<ModuleBase::Vector3<double>>& kvec_c_full,
+    int nks_active,
+    int nks_full);
 
 std::vector<std::size_t> atom_global_indices(
     const std::vector<int>& atom_types,

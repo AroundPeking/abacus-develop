@@ -105,46 +105,21 @@ void Ewald_Vq<Tdata>::output_direct_3d_coulomb(const UnitCell& ucell,
     MPI_Comm_rank(this->mpi_comm, &mpi_rank);
     MPI_Comm_size(this->mpi_comm, &mpi_size);
 
-    struct DirectQOutput
+    const int spin_mult = this->p_kv->get_spin_mult() == 2 ? 2 : 1;
+    const int nks_active = this->p_kv->get_nks() / spin_mult;
+    const auto q_outputs = Direct2dCoulomb::select_output_q_points(
+        ucell.G,
+        this->p_kv->kstars,
+        this->p_kv->kvec_d,
+        this->p_kv->kvec_c,
+        this->p_kv->kvec_c_full,
+        nks_active,
+        this->nks0);
+    if (mpi_rank == 0 && static_cast<int>(q_outputs.size()) < this->nks0)
     {
-        int reader_iq = 0;
-        int full_iq = -1;
-        ModuleBase::Vector3<double> q_direct;
-        ModuleBase::Vector3<double> q_cart;
-    };
-    std::vector<DirectQOutput> q_outputs;
-    if (!this->p_kv->kstars.empty())
-    {
-        q_outputs.reserve(this->p_kv->kstars.size());
-        for (std::size_t ibz = 0; ibz < this->p_kv->kstars.size(); ++ibz)
-        {
-            const auto identity = this->p_kv->kstars[ibz].find(0);
-            if (identity == this->p_kv->kstars[ibz].end())
-            {
-                throw std::runtime_error(
-                    "Direct reciprocal Coulomb could not find the identity member of an IBZ q-star.");
-            }
-            const auto q_direct = identity->second;
-            q_outputs.push_back({static_cast<int>(ibz), -1, q_direct, q_direct * ucell.G});
-        }
-        if (mpi_rank == 0)
-        {
-            std::cout << "Direct reciprocal Coulomb writes " << q_outputs.size()
-                      << " IBZ q representatives in reader-v1 star order instead of the "
-                      << this->nks0 << "-point full-q diagnostic order." << std::endl;
-        }
-    }
-    else
-    {
-        q_outputs.reserve(static_cast<std::size_t>(this->nks0));
-        for (int iq = 0; iq < this->nks0; ++iq)
-        {
-            const auto q_cart = this->p_kv->kvec_c_full[iq];
-            q_outputs.push_back({iq,
-                                 iq,
-                                 Direct2dCoulomb::cartesian_to_direct(ucell.G, q_cart),
-                                 q_cart});
-        }
+        std::cout << "Direct reciprocal Coulomb writes " << q_outputs.size()
+                  << " symmetry-reduced IBZ q points in reader-v1 bz_sampling order instead of the "
+                  << this->nks0 << "-point full-q mesh." << std::endl;
     }
 
     for (std::size_t requested = 0; requested < q_outputs.size(); ++requested)

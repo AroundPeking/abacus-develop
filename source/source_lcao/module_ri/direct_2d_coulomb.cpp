@@ -889,6 +889,80 @@ void add_gamma_zero_line_exact(Result& result,
         += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
+std::vector<OutputQPoint> select_output_q_points(
+    const ModuleBase::Matrix3& reciprocal,
+    const std::vector<std::map<int, ModuleBase::Vector3<double>>>& kstars,
+    const std::vector<ModuleBase::Vector3<double>>& kvec_d,
+    const std::vector<ModuleBase::Vector3<double>>& kvec_c,
+    const std::vector<ModuleBase::Vector3<double>>& kvec_c_full,
+    const int nks_active,
+    const int nks_full)
+{
+    if (nks_full <= 0)
+    {
+        throw std::invalid_argument("Direct Coulomb q-point selection requires positive nks_full.");
+    }
+
+    std::vector<OutputQPoint> q_outputs;
+    if (!kstars.empty())
+    {
+        q_outputs.reserve(kstars.size());
+        for (std::size_t ibz = 0; ibz < kstars.size(); ++ibz)
+        {
+            const auto identity = kstars[ibz].find(0);
+            if (identity == kstars[ibz].end())
+            {
+                throw std::runtime_error(
+                    "Direct Coulomb could not find the identity member of an IBZ q-star.");
+            }
+            const auto q_direct = identity->second;
+            q_outputs.push_back({static_cast<int>(ibz), -1, q_direct, q_direct * reciprocal});
+        }
+        return q_outputs;
+    }
+
+    if (nks_active > 0 && nks_active < nks_full)
+    {
+        if (static_cast<int>(kvec_d.size()) < nks_active
+            || static_cast<int>(kvec_c.size()) < nks_active)
+        {
+            throw std::runtime_error(
+                "Direct Coulomb symmetry-reduced output requires populated kvec_d and kvec_c.");
+        }
+        q_outputs.reserve(static_cast<std::size_t>(nks_active));
+        for (int iq = 0; iq < nks_active; ++iq)
+        {
+            q_outputs.push_back({iq, -1, kvec_d[iq], kvec_c[iq]});
+        }
+        return q_outputs;
+    }
+
+    if (nks_active == nks_full
+        && static_cast<int>(kvec_d.size()) >= nks_active
+        && static_cast<int>(kvec_c.size()) >= nks_active)
+    {
+        q_outputs.reserve(static_cast<std::size_t>(nks_active));
+        for (int iq = 0; iq < nks_active; ++iq)
+        {
+            q_outputs.push_back({iq, iq, kvec_d[iq], kvec_c[iq]});
+        }
+        return q_outputs;
+    }
+
+    if (static_cast<int>(kvec_c_full.size()) != nks_full)
+    {
+        throw std::runtime_error(
+            "Direct Coulomb fallback requires a complete full-q Cartesian mesh.");
+    }
+    q_outputs.reserve(static_cast<std::size_t>(nks_full));
+    for (int iq = 0; iq < nks_full; ++iq)
+    {
+        const auto q_cart = kvec_c_full[iq];
+        q_outputs.push_back({iq, iq, cartesian_to_direct(reciprocal, q_cart), q_cart});
+    }
+    return q_outputs;
+}
+
 std::vector<std::size_t> atom_global_indices(
     const std::vector<int>& atom_types,
     const std::vector<std::vector<std::size_t>>& type_traversal_to_local)
