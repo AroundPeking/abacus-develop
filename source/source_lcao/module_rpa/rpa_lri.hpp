@@ -25,7 +25,8 @@
 #include "source_cell/module_symmetry/symm_rot_spin.h"
 
 #include "rpa_lri.h"
-#include "rpa_overlap.h"
+#include "rpa_overlap_writer.h"
+#include "module_librpa_io/librpa_binary.h"
 #include "source_lcao/module_rpa/module_librpa_io/librpa_2d_coulomb_head.h"
 #include "source_lcao/module_rpa/module_librpa_io/librpa_bz_sampling.h"
 #include "source_lcao/module_rpa/module_librpa_io/librpa_stru_symmetry.h"
@@ -45,7 +46,6 @@ namespace RpaLriDetail
 {
 constexpr int LIBRPA_COULOMB_V1_MARKER = -20129433;
 constexpr int LIBRPA_LRICOEF_V1_MARKER = -10267453;
-constexpr int LIBRPA_SHRINK_SINVS_V1_MARKER = -30241621;
 constexpr int LIBRPA_KS_EIGENVECTOR_V1_MARKER = -12345679;
 constexpr int LIBRPA_KS_EIGENVECTOR_V1_KIND_COMPLEX_DOUBLE = 28;
 constexpr int LIBRPA_COULOMB_V1_COMPLEX_FLAG = 1;
@@ -94,30 +94,6 @@ inline std::size_t coulomb_atom_pair_index(const std::size_t I, const std::size_
         throw std::runtime_error("LibRPA v1 Coulomb output expects upper-triangular atom pairs.");
     }
     return I * natoms - I * (I - 1) / 2 + (J - I);
-}
-
-inline void checked_write(std::ofstream& ofs, const void* data, const std::size_t bytes, const std::string& filename)
-{
-    const char* ptr = reinterpret_cast<const char*>(data);
-    std::size_t bytes_left = bytes;
-    const std::size_t max_chunk = static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max());
-    while (bytes_left > 0)
-    {
-        const std::size_t chunk = std::min(bytes_left, max_chunk);
-        ofs.write(ptr, static_cast<std::streamsize>(chunk));
-        if (!ofs.good())
-        {
-            throw std::runtime_error("Failed to write " + filename);
-        }
-        ptr += chunk;
-        bytes_left -= chunk;
-    }
-}
-
-template <typename Value>
-inline void write_scalar(std::ofstream& ofs, const Value& value, const std::string& filename)
-{
-    checked_write(ofs, &value, sizeof(Value), filename);
 }
 
 inline unsigned long long checked_mul_u64(const unsigned long long lhs,
@@ -1996,154 +1972,7 @@ void RPA_LRI<T, Tdata>::out_abfs_overlap(const UnitCell& ucell,
 {
     ModuleBase::TITLE("RPA_LRI", "out_abfs_overlap");
     ModuleBase::timer::start("RPA_LRI", "out_abfs_overlap");
-    const double threshold = 1e-15;
-    const auto format = std::scientific;
-    int prec = 15;
-
-    int all_mu_s = 0;
-    int all_mu = 0;
-    std::vector<int> mu_s_shift(ucell.nat);
-    std::vector<int> mu_shift(ucell.nat);
-    for (int I = 0; I != ucell.nat; I++)
-    {
-        mu_s_shift[I] = all_mu_s;
-        mu_shift[I] = all_mu;
-        all_mu_s += index_abfs_s[ucell.iat2it[I]].count_size;
-        all_mu += index_abfs[ucell.iat2it[I]].count_size;
-    }
-    const int nks_tot = this->runtime.input.nspin == 2 ? (int)p_kv->get_nks() / 2 : p_kv->get_nks();
-    std::stringstream ss;
-    ss << filename << (this->runtime.rank + 1) << ".txt";
-
-    std::ofstream ofs;
-    ofs.open(this->runtime.input.rpa_outdir + ss.str().c_str(), std::ios::out);
-
-    ofs << nks_tot << std::endl;
-
-    // Fourier of ss(R->k), s(R->k)
-    std::map<TA, std::map<TAq, RI::Tensor<std::complex<double>>>> olp_q_ss;
-    std::map<TA, std::map<TAq, RI::Tensor<std::complex<double>>>> olp_q_s;
-    const auto unique_q = ModuleRI::distinct_overlap_indices(p_kv->kvec_c, nks_tot);
-    for (const int ik : unique_q)
-    {
-        for (auto& Ip: overlap_abfs_abfs)
-        {
-            auto I = Ip.first;
-            for (auto& JPp: Ip.second)
-            {
-                auto J = JPp.first.first;
-                auto R = JPp.first.second;
-                auto q = RI_Util::Vector3_to_array3(p_kv->kvec_c[ik]);
-                RI::Tensor<std::complex<double>> tmp_olp_ss
-                    = RI::Global_Func::convert<std::complex<double>>(JPp.second);
-                RI::Tensor<std::complex<double>> tmp_olp_s
-                    = RI::Global_Func::convert<std::complex<double>>(overlap_abfs_abf[I][{J, R}]);
-                if (olp_q_ss[I][{J, q}].empty())
-                {
-                    olp_q_ss[I][{J, q}] = RI::Tensor<std::complex<double>>({tmp_olp_ss.shape[0], tmp_olp_ss.shape[1]});
-                    olp_q_s[I][{J, q}] = RI::Tensor<std::complex<double>>({tmp_olp_s.shape[0], tmp_olp_s.shape[1]});
-                }
-                const double arg = 1 * (p_kv->kvec_c[ik] * (RI_Util::array3_to_Vector3(R) * ucell.latvec))
-                                   * ModuleBase::TWO_PI; // latvec
-                const std::complex<double> kphase = std::complex<double>(cos(arg), sin(arg));
-
-                olp_q_ss[I][{J, q}] = olp_q_ss[I][{J, q}] + tmp_olp_ss * kphase;
-                olp_q_s[I][{J, q}] = olp_q_s[I][{J, q}] + tmp_olp_s * kphase;
-            }
-        }
-    }
-    // for multi-mpi
-    for (int I = 0; I != ucell.nat; I++)
-    {
-        for (int J = 0; J != ucell.nat; J++)
-        {
-            for (const int ik : unique_q)
-            {
-                auto q = RI_Util::Vector3_to_array3(p_kv->kvec_c[ik]);
-                if (olp_q_ss[I][{J, q}].empty())
-                {
-                    auto mu = index_abfs_s[ucell.iat2it[I]].count_size;
-                    auto nu = index_abfs_s[ucell.iat2it[J]].count_size;
-                    olp_q_ss[I][{J, q}] = RI::Tensor<std::complex<double>>({mu, nu});
-                }
-                if (olp_q_s[I][{J, q}].empty())
-                {
-                    auto mu = index_abfs_s[ucell.iat2it[I]].count_size;
-                    auto nu = index_abfs[ucell.iat2it[J]].count_size;
-                    olp_q_s[I][{J, q}] = RI::Tensor<std::complex<double>>({mu, nu});
-                }
-                for (int ir = 0; ir < olp_q_ss[I][{J, q}].shape[0]; ir++)
-                {
-                    for (int ic = 0; ic < olp_q_ss[I][{J, q}].shape[1]; ic++)
-                    {
-                        Parallel_Reduce::reduce_all<std::complex<double>>(olp_q_ss[I][{J, q}](ir, ic));
-                    }
-                    for (int ic = 0; ic < olp_q_s[I][{J, q}].shape[1]; ic++)
-                    {
-                        Parallel_Reduce::reduce_all<std::complex<double>>(olp_q_s[I][{J, q}](ir, ic));
-                    }
-                }
-            }
-        }
-    }
-
-    // out_ri_tensor("olp_ss.txt", olp_q_ss, 0.);
-    // Inverse of overlap(q)
-    inverse_olp(ucell, olp_q_ss, index_abfs_s);
-    // out_ri_tensor("olp_ss_inv.txt", olp_q_ss, 0.);
-    // out_ri_tensor("olp_s.txt", olp_q_s, 0.);
-    for (auto& Ip: overlap_abfs_abf)
-    {
-        auto I = Ip.first;
-        size_t mu_num_s = index_abfs_s[ucell.iat2it[I]].count_size;
-        size_t mu_num = index_abfs[ucell.iat2it[I]].count_size;
-
-        for (int ik = 0; ik != nks_tot; ik++)
-        {
-            std::map<size_t, RI::Tensor<std::complex<double>>> sinvS;
-            for (auto& JPp: Ip.second)
-            {
-                auto J = JPp.first.first;
-                auto R = JPp.first.second;
-                if (sinvS[J].empty())
-                {
-                    sinvS[J] = RI::Tensor<std::complex<double>>(
-                        {overlap_abfs_abfs[I][{J, R}].shape[0], overlap_abfs_abf[I][{J, R}].shape[1]});
-                }
-            }
-            for (const auto& pair: sinvS)
-            {
-                auto J = pair.first;
-                auto q = RI_Util::Vector3_to_array3(p_kv->kvec_c[ik]);
-                for (int K = 0; K != ucell.nat; K++)
-                {
-                    sinvS[J] += olp_q_ss.at(I).at({K, q}) * olp_q_s.at(K).at({J, q});
-                }
-            }
-            for (auto& iJU: sinvS)
-            {
-                auto iJ = iJU.first;
-                auto& vq_J = iJU.second;
-                size_t nu_num = index_abfs[ucell.iat2it[iJ]].count_size;
-                ofs << all_mu_s << "   " << all_mu << "   " << mu_s_shift[I] + 1 << "   " << mu_s_shift[I] + mu_num_s
-                    << "  " << mu_shift[iJ] + 1 << "   " << mu_shift[iJ] + nu_num << std::endl;
-                ofs << ik + 1 << "  " << p_kv->wk[ik] / 2.0 * this->runtime.input.nspin << std::endl;
-                for (int i = 0; i != vq_J.data->size(); i++)
-                {
-                    // ofs << std::setw(25) << std::fixed << std::setprecision(15) << (*vq_J.data)[i].real()
-                    //     << std::setw(25) << std::fixed << std::setprecision(15) << (*vq_J.data)[i].imag() <<
-                    //     std::endl;
-                    // if (fabs((*vq_J.data)[i].real()) > threshold || fabs((*vq_J.data)[i].imag()) > threshold)
-                    ofs << std::showpoint << format << std::setprecision(prec) << (*vq_J.data)[i].real() << " "
-                        << std::showpoint << format << std::setprecision(prec) << (*vq_J.data)[i].imag() << "\n";
-                    // else
-                    //     ofs << std::showpoint << format << std::setprecision(prec) << 0.0 << " " << std::showpoint
-                    //         << format << std::setprecision(prec) << 0.0 << "\n";
-                }
-            }
-        }
-    }
-    ofs.close();
+    export_overlap(ucell, overlap_abfs_abfs, overlap_abfs_abf, filename, index_abfs_s, index_abfs, false);
     ModuleBase::timer::end("RPA_LRI", "out_abfs_overlap");
 }
 
@@ -2470,150 +2299,50 @@ void RPA_LRI<T, Tdata>::out_abfs_overlap_v1(const UnitCell& ucell,
 {
     ModuleBase::TITLE("RPA_LRI", "out_abfs_overlap_v1");
     ModuleBase::timer::tick("RPA_LRI", "out_abfs_overlap_v1");
-
-    struct SinvSRecord
-    {
-        std::int32_t iq = 0;
-        std::int32_t nrow_total = 0;
-        std::int32_t ncol_total = 0;
-        std::int32_t begin_row = 0;
-        std::int32_t end_row = 0;
-        std::int32_t begin_col = 0;
-        std::int32_t end_col = 0;
-        double q_weight = 0.0;
-        std::int64_t offset = 0;
-        std::vector<std::complex<double>> payload;
-    };
-
-    std::vector<std::size_t> small_sizes(ucell.nat);
-    std::vector<std::size_t> full_sizes(ucell.nat);
-    int all_mu_s = 0;
-    int all_mu = 0;
-    std::vector<int> mu_s_shift(ucell.nat);
-    std::vector<int> mu_shift(ucell.nat);
-    for (int I = 0; I != ucell.nat; I++)
-    {
-        mu_s_shift[I] = all_mu_s;
-        mu_shift[I] = all_mu;
-        small_sizes[I] = index_abfs_s[ucell.iat2it[I]].count_size;
-        full_sizes[I] = index_abfs[ucell.iat2it[I]].count_size;
-        all_mu_s += small_sizes[I];
-        all_mu += full_sizes[I];
-    }
-    const int nks_tot = this->runtime.input.nspin == 2 ? (int)p_kv->get_nks() / 2 : p_kv->get_nks();
-
-    std::map<TA, std::map<TAq, RI::Tensor<std::complex<double>>>> olp_q_ss;
-    std::map<TA, std::map<TAq, RI::Tensor<std::complex<double>>>> olp_q_s;
-    ModuleRI::assemble_overlaps(overlap_abfs_abfs, overlap_abfs_abf, small_sizes, full_sizes,
-                                ucell.latvec, p_kv->kvec_c, nks_tot, this->runtime.nproc, olp_q_ss, olp_q_s);
-
-    if (this->runtime.input.out_librpa_abf_overlap)
-    {
-        out_abfs_overlap_raw_v1(ucell, overlap_abfs_abfs, index_abfs_s);
-    }
-
-    inverse_olp(ucell, olp_q_ss, index_abfs_s);
-
-    // Reserve the original (I, ik, J) record order before parallel products.
-    // Each writer owns one payload and sums the K blocks in the original order.
-    std::vector<SinvSRecord> records;
-    const auto& inverse = olp_q_ss;
-    const auto& cross = olp_q_s;
-    for (const auto& row : overlap_abfs_abf)
-    {
-        const int i = row.first;
-        const int rows = small_sizes[i];
-        std::vector<int> columns;
-        std::size_t max_cols = 0;
-        for (const auto& block : row.second)
-        {
-            const int j = block.first.first;
-            if (columns.empty() || columns.back() != j)
-            {
-                columns.push_back(j);
-                max_cols = std::max(max_cols, full_sizes[j]);
-            }
-        }
-        const std::size_t start = records.size();
-        const std::size_t count = nks_tot * columns.size();
-        records.resize(start + count);
-        const std::size_t scratch = rows * max_cols * sizeof(std::complex<double>);
-        ModuleRI::run_overlap_tasks(count, scratch, [&](std::size_t task)
-        {
-            const int ik = task / columns.size();
-            const int j = columns[task % columns.size()];
-            const auto q = RI_Util::Vector3_to_array3(p_kv->kvec_c[ik]);
-            const int cols = full_sizes[j];
-            auto& record = records[start + task];
-            record.iq = ik + 1;
-            record.nrow_total = all_mu_s;
-            record.ncol_total = all_mu;
-            record.begin_row = mu_s_shift[i] + 1;
-            record.end_row = mu_s_shift[i] + rows;
-            record.begin_col = mu_shift[j] + 1;
-            record.end_col = mu_shift[j] + cols;
-            record.q_weight = p_kv->wk[ik] / 2.0 * this->runtime.input.nspin;
-            const std::size_t size = static_cast<std::size_t>(rows) * cols;
-            record.payload.resize(size);
-            for (int k = 0; k < ucell.nat; ++k)
-            {
-                const auto product = inverse.at(i).at({k, q}) * cross.at(k).at({j, q});
-                if (product.shape[0] != rows || product.shape[1] != cols)
-                {
-                    throw std::runtime_error("LibRPA v1 shrink_sinvS encountered an inconsistent block shape.");
-                }
-                const auto* data = product.ptr();
-                for (std::size_t p = 0; p < size; ++p)
-                {
-                    record.payload[p] += data[p];
-                }
-            }
-        });
-    }
-
-    const std::int64_t record_bytes = 7 * static_cast<std::int64_t>(sizeof(std::int32_t))
-        + static_cast<std::int64_t>(sizeof(double)) + static_cast<std::int64_t>(sizeof(std::int64_t));
-    std::int64_t offset = 2 * static_cast<std::int64_t>(sizeof(std::int32_t))
-        + static_cast<std::int64_t>(records.size()) * record_bytes;
-    for (auto& record: records)
-    {
-        record.offset = offset;
-        offset += static_cast<std::int64_t>(record.payload.size() * sizeof(std::complex<double>));
-    }
-
-    std::stringstream ss;
-    ss << filename << this->runtime.rank << ".txt";
-    const std::string out_name = this->runtime.input.rpa_outdir + ss.str();
-    std::ofstream ofs(out_name.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
-    if (!ofs.good())
-    {
-        throw std::runtime_error("Failed to open " + out_name);
-    }
-
-    const std::int32_t marker = RpaLriDetail::LIBRPA_SHRINK_SINVS_V1_MARKER;
-    const std::int32_t nrecords = static_cast<std::int32_t>(records.size());
-    RpaLriDetail::write_scalar(ofs, marker, out_name);
-    RpaLriDetail::write_scalar(ofs, nrecords, out_name);
-    for (const auto& record: records)
-    {
-        RpaLriDetail::write_scalar(ofs, record.iq, out_name);
-        RpaLriDetail::write_scalar(ofs, record.nrow_total, out_name);
-        RpaLriDetail::write_scalar(ofs, record.ncol_total, out_name);
-        RpaLriDetail::write_scalar(ofs, record.begin_row, out_name);
-        RpaLriDetail::write_scalar(ofs, record.end_row, out_name);
-        RpaLriDetail::write_scalar(ofs, record.begin_col, out_name);
-        RpaLriDetail::write_scalar(ofs, record.end_col, out_name);
-        RpaLriDetail::write_scalar(ofs, record.q_weight, out_name);
-        RpaLriDetail::write_scalar(ofs, record.offset, out_name);
-    }
-    for (const auto& record: records)
-    {
-        RpaLriDetail::checked_write(ofs, record.payload.data(),
-                                    record.payload.size() * sizeof(std::complex<double>),
-                                    out_name);
-    }
-    ofs.close();
+    export_overlap(ucell, overlap_abfs_abfs, overlap_abfs_abf, filename, index_abfs_s, index_abfs, true);
     ModuleBase::timer::tick("RPA_LRI", "out_abfs_overlap_v1");
+}
+
+template <typename T, typename Tdata>
+void RPA_LRI<T, Tdata>::export_overlap(const UnitCell& ucell,
+                                       const ModuleRI::RealSpaceOverlaps<Tdata>& ss,
+                                       const ModuleRI::RealSpaceOverlaps<Tdata>& sf,
+                                       const std::string& filename,
+                                       const ModuleBase::Element_Basis_Index::IndexLNM& index_abfs_s,
+                                       const ModuleBase::Element_Basis_Index::IndexLNM& index_abfs,
+                                       bool v1)
+{
+    const int nproc = this->runtime.nproc;
+    std::vector<std::size_t> small;
+    std::vector<std::size_t> full;
+    ModuleRI::run_local_overlap_step(nproc, [&]()
+    {
+        for (int i = 0; i < ucell.nat; ++i)
+        {
+            small.push_back(index_abfs_s[ucell.iat2it[i]].count_size);
+            full.push_back(index_abfs[ucell.iat2it[i]].count_size);
+        }
+    });
+
+    const ModuleRI::OverlapOutput output{small, full, p_kv->kvec_c, p_kv->wk,
+                                         p_kv->get_nks(), this->runtime.input.nspin, this->runtime.rank};
+    ModuleRI::ReciprocalOverlaps ss_q;
+    ModuleRI::ReciprocalOverlaps sf_q;
+    const int count = output.point_count();
+    ModuleRI::assemble_overlaps(ss, sf, small, full, ucell.latvec, output.points, count, nproc, ss_q, sf_q);
+    if (v1 && this->runtime.input.out_librpa_abf_overlap)
+    {
+        out_abfs_overlap_raw_v1(ucell, ss, index_abfs_s);
+    }
+
+    // No collectives during the inverse, product or per-rank file writes.
+    ModuleRI::run_local_overlap_step(nproc, [&]()
+    {
+        inverse_olp(ucell, ss_q, index_abfs_s);
+        const std::string prefix = this->runtime.input.rpa_outdir + filename;
+        const auto format = v1 ? ModuleRI::OverlapFormat::V1 : ModuleRI::OverlapFormat::Legacy;
+        ModuleRI::write_overlap_projection(ss_q, sf_q, sf, output, prefix, format);
+    });
 }
 
 template <typename T, typename Tdata>

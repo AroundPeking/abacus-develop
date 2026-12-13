@@ -5,6 +5,7 @@ endif()
 add_library(rpa OBJECT
   rpa_abfs_preorthogonalization.cpp
   rpa_overlap.cpp
+  rpa_overlap_writer.cpp
 )
 target_include_directories(rpa
   PRIVATE
