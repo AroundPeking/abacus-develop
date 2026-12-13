@@ -13,6 +13,13 @@ target_include_directories(rpa
     ${ABACUS_SOURCE_DIR}/source_lcao/module_rpa/module_librpa_io
 )
 target_link_libraries(rpa PRIVATE ri)
+if(ENABLE_RPA_ELPA_GPU)
+  # Keep HIP host headers and compiler flags local to the projection backend.
+  find_package(hip REQUIRED CONFIG)
+  find_package(hipblas REQUIRED CONFIG)
+  target_sources(rpa PRIVATE rpa_gamma_elpa.cpp)
+  target_link_libraries(rpa PRIVATE hip::host roc::hipblas ELPA::ELPA)
+endif()
 
 add_subdirectory(module_delta_st)
 add_subdirectory(module_librpa_io)

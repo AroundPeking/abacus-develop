@@ -40,6 +40,7 @@ set(_abacus_feature_definitions
   $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
   $<$<BOOL:${ENABLE_LCAO}>:__LCAO>
   $<$<BOOL:${ENABLE_ELPA}>:__ELPA>
+  $<$<BOOL:${ENABLE_RPA_ELPA_GPU}>:__RPA_ELPA_GPU>
   $<$<BOOL:${ENABLE_FFT_TWO_CENTER}>:__FFT_TWO_CENTER>
   $<$<BOOL:${ENABLE_PEXSI}>:__PEXSI>
   $<$<BOOL:${DEBUG_INFO}>:__DEBUG>
