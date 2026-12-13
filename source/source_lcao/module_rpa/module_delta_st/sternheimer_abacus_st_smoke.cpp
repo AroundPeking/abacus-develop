@@ -6,6 +6,8 @@
 #include "source_basis/module_pw/pw_basis.h"
 #include "source_basis/module_pw/pw_basis_k.h"
 #include "source_cell/unitcell.h"
+#include "source_cell/module_symmetry/symmetry.h"
+#include "source_cell/module_symmetry/symm_rotation_k.h"
 #include "source_estate/elecstate.h"
 #include "source_estate/module_pot/potential_new.h"
 #include "source_hamilt/module_xc/exx_info.h"
@@ -74,7 +76,9 @@
 #include <memory>
 #include <limits>
 #include <mutex>
+#include <queue>
 #include <sstream>
+#include <tuple>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -5378,11 +5382,312 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
         {
             prof_max_pairs_sample = std::atoi(env_mp);
         }
+
+        // Fixed-q little-group symmetry reduction for periodic FE chi0 (default-on).
+        // Works even when INPUT has symmetry=-1 by analyzing crystal symmetry locally,
+        // and self-verifies every candidate unitary/anti-unitary operation U(g, q)
+        // directly against the sampled grid Gram matrix G = <V_a(q) | V_b(q)>.
+        struct FELittleGroupOp
+        {
+            int isym = -1;
+            bool trs = false;
+            std::vector<int> k_perm;
+            std::vector<std::complex<double>> U;
+        };
+        bool fe_use_little_group = true;
+        if (const char* env_lg = std::getenv("ABACUS_STERNHEIMER_FE_LITTLE_GROUP"))
+        {
+            const std::string val = lower_string(env_lg);
+            if (val == "0" || val == "false" || val == "off" || val == "no")
+            {
+                fe_use_little_group = false;
+            }
+        }
+        std::vector<FELittleGroupOp> fe_lg_ops;
+        std::vector<int> fe_pair_orbit_weight(response_plan.kq_pairs.size(), 1);
+        if (fe_use_little_group && !use_symmetry_partial_response && !use_supercell_translation_sum
+            && prof_max_pairs_sample <= 0 && owned_pair_indices.size() == response_plan.kq_pairs.size()
+            && response_plan.kq_pairs.size() > 1)
+        {
+            ModuleSymmetry::Symmetry local_symm;
+            const ModuleSymmetry::Symmetry* symm_ptr = &ucell.symm;
+            if (ucell.symm.nrotk <= 1)
+            {
+                const int saved_symm_flag = ModuleSymmetry::Symmetry::symm_flag;
+                ModuleSymmetry::Symmetry::symm_flag = 1;
+                std::ofstream ofs_null;
+                const int cal_symm_repr[2] = {0, 0};
+                local_symm.analy_sys(ucell.lat, ucell.st, ucell.atoms, ofs_null, 1.0e-6,
+                                     runtime.input.nspin, "scf", cal_symm_repr);
+                ModuleSymmetry::Symmetry::symm_flag = saved_symm_flag;
+                if (local_symm.nrotk > 1)
+                {
+                    symm_ptr = &local_symm;
+                }
+            }
+            const ModuleSymmetry::Symmetry& symm = *symm_ptr;
+            if (symm.nrotk > 1)
+            {
+                const std::array<int, 3> fe_n_axes = {fe_n1, fe_n2, fe_nz};
+                const std::array<double, 3> fe_g_axes = {fe_grade_xy, fe_grade_xy,
+                                                         (fe_grade_z > 0.0 ? fe_grade_z : fe_graded_z_hw)};
+                auto op_preserves_fe_mesh = [&](const ModuleBase::Matrix3& gm,
+                                                const ModuleBase::Vector3<double>& gt) -> bool {
+                    const double m[3][3] = {{gm.e11, gm.e12, gm.e13},
+                                            {gm.e21, gm.e22, gm.e23},
+                                            {gm.e31, gm.e32, gm.e33}};
+                    const double t[3] = {gt.x, gt.y, gt.z};
+                    for (int r = 0; r < 3; ++r)
+                    {
+                        int nz_col = -1;
+                        for (int c = 0; c < 3; ++c)
+                        {
+                            const double av = std::abs(m[r][c]);
+                            if (av > 1.0e-6)
+                            {
+                                if (std::abs(av - 1.0) > 1.0e-6 || nz_col >= 0) return false;
+                                nz_col = c;
+                            }
+                        }
+                        if (nz_col < 0) return false;
+                        if (fe_n_axes[static_cast<std::size_t>(r)] != fe_n_axes[static_cast<std::size_t>(nz_col)]) return false;
+                        if (std::abs(fe_g_axes[static_cast<std::size_t>(r)] - fe_g_axes[static_cast<std::size_t>(nz_col)]) > 1.0e-12) return false;
+                        // Fractional translation must map FE element boundaries onto themselves
+                        const double t_mod = t[r] - std::round(t[r]);
+                        if (fe_g_axes[static_cast<std::size_t>(r)] > 0.0)
+                        {
+                            if (std::abs(t_mod) > 1.0e-6) return false;
+                        }
+                        else
+                        {
+                            const double tn = t[r] * static_cast<double>(fe_n_axes[static_cast<std::size_t>(r)]);
+                            if (std::abs(tn - std::round(tn)) > 1.0e-6) return false;
+                        }
+                    }
+                    return true;
+                };
+
+                int lmax_abf = 0;
+                std::map<std::tuple<int, int, int, int>, int> ch_lookup;
+                for (int c = 0; c < num_channels; ++c)
+                {
+                    const auto& ch = channels[static_cast<std::size_t>(c)];
+                    lmax_abf = std::max(lmax_abf, ch.angular_momentum);
+                    ch_lookup[{ch.atom_index, ch.angular_momentum, ch.radial_index, ch.magnetic_index}] = c;
+                }
+                std::vector<ModuleBase::Matrix3> gmatc(static_cast<std::size_t>(symm.nrotk));
+                const ModuleBase::Matrix3 latvec_inv = ucell.latvec.Inverse();
+                for (int isym = 0; isym < symm.nrotk; ++isym)
+                {
+                    gmatc[static_cast<std::size_t>(isym)] = latvec_inv * symm.gmatrix[isym] * ucell.latvec;
+                }
+                ModuleSymmetry::Symmetry_rotation_k symm_rot;
+                symm_rot.cal_rotmat_Slm(gmatc.data(), lmax_abf, symm.nrotk);
+
+                // Compute grid Gram matrix G_{ab} = sum_r conj(V_a(r)) * V_b(r) for runtime self-verification
+                const std::size_t ng_grid = channels[0].potential_r.size();
+                const std::size_t nc = static_cast<std::size_t>(num_channels);
+                std::vector<std::complex<double>> V_mat(nc * ng_grid);
+                for (std::size_t a = 0; a < nc; ++a)
+                {
+                    std::memcpy(V_mat.data() + a * ng_grid, channels[a].potential_r.data(),
+                                ng_grid * sizeof(std::complex<double>));
+                }
+                std::vector<std::complex<double>> G_mat(nc * nc, std::complex<double>(0.0, 0.0));
+                const std::complex<double> z_one(1.0, 0.0), z_zero(0.0, 0.0);
+                cblas_zgemm(CblasRowMajor, CblasNoTrans, CblasConjTrans,
+                            num_channels, num_channels, static_cast<int>(ng_grid),
+                            &z_one, V_mat.data(), static_cast<int>(ng_grid),
+                            V_mat.data(), static_cast<int>(ng_grid),
+                            &z_zero, G_mat.data(), num_channels);
+                V_mat.clear();
+                V_mat.shrink_to_fit();
+                double G_frob2 = 0.0;
+                for (auto& v : G_mat)
+                {
+                    v = std::conj(v);
+                    G_frob2 += std::norm(v);
+                }
+                const double G_norm = std::sqrt(G_frob2);
+                std::vector<std::complex<double>> G_conj(nc * nc);
+                for (std::size_t idx = 0; idx < nc * nc; ++idx) G_conj[idx] = std::conj(G_mat[idx]);
+
+                const double ktol = 1.0e-5;
+                auto canonical_k = [&](ModuleBase::Vector3<double> pt) {
+                    pt.x = std::fmod(pt.x + 100.5 - 0.5 * ktol, 1.0) - 0.5 + 0.5 * ktol;
+                    pt.y = std::fmod(pt.y + 100.5 - 0.5 * ktol, 1.0) - 0.5 + 0.5 * ktol;
+                    pt.z = std::fmod(pt.z + 100.5 - 0.5 * ktol, 1.0) - 0.5 + 0.5 * ktol;
+                    if (std::abs(pt.x) < ktol) pt.x = 0.0;
+                    if (std::abs(pt.y) < ktol) pt.y = 0.0;
+                    if (std::abs(pt.z) < ktol) pt.z = 0.0;
+                    return pt;
+                };
+                auto same_k = [&](const ModuleBase::Vector3<double>& a, const ModuleBase::Vector3<double>& b) {
+                    return std::abs(a.x - b.x) < ktol && std::abs(a.y - b.y) < ktol && std::abs(a.z - b.z) < ktol;
+                };
+                const std::size_t npairs = response_plan.kq_pairs.size();
+                std::vector<ModuleBase::Vector3<double>> pair_kpts(npairs);
+                for (std::size_t ip = 0; ip < npairs; ++ip)
+                {
+                    const auto& srec = response_kpoints[static_cast<std::size_t>(response_plan.record_index_by_global_k[static_cast<std::size_t>(response_plan.kq_pairs[ip].source_index)])];
+                    const auto sk = sternheimer_lcao_grid_kpoint(srec);
+                    pair_kpts[ip] = canonical_k({sk[0], sk[1], sk[2]});
+                }
+                const ModuleBase::Vector3<double> q_raw(
+                    response_plan.qpoint[0], response_plan.qpoint[1], response_plan.qpoint[2]);
+
+                std::vector<std::complex<double>> U_buf(nc * nc), T_buf(nc * nc), G_rot(nc * nc);
+                double max_accepted_gram_err = 0.0;
+                int n_unitary = 0, n_trs = 0;
+                for (const bool trs : {false, true})
+                {
+                    for (int isym = 0; isym < symm.nrotk; ++isym)
+                    {
+                        if (!op_preserves_fe_mesh(symm.gmatrix[isym], symm.gtrans[isym])) continue;
+                        // Require exact zero reciprocal fold (G_0 = 0) so the cell-periodic FE space V_h is strictly invariant
+                        ModuleBase::Vector3<double> q_rot = q_raw * symm.kgmatrix[isym];
+                        if (trs) q_rot = q_rot * -1.0;
+                        if (!same_k(q_rot, q_raw)) continue;
+
+                        // Check k-grid permutation
+                        std::vector<int> k_perm(npairs, -1);
+                        std::vector<bool> used(npairs, false);
+                        bool perm_ok = true;
+                        for (std::size_t ip = 0; ip < npairs; ++ip)
+                        {
+                            ModuleBase::Vector3<double> kt = pair_kpts[ip] * symm.kgmatrix[isym];
+                            if (trs) kt = kt * -1.0;
+                            kt = canonical_k(kt);
+                            int hit = -1;
+                            for (std::size_t jp = 0; jp < npairs; ++jp)
+                            {
+                                if (same_k(kt, pair_kpts[jp])) { hit = static_cast<int>(jp); break; }
+                            }
+                            if (hit < 0 || used[static_cast<std::size_t>(hit)]) { perm_ok = false; break; }
+                            used[static_cast<std::size_t>(hit)] = true;
+                            k_perm[ip] = hit;
+                        }
+                        if (!perm_ok) continue;
+
+                        // Build U(isym, q) in ABF basis
+                        std::fill(U_buf.begin(), U_buf.end(), std::complex<double>(0.0, 0.0));
+                        bool U_ok = true;
+                        for (int col = 0; col < num_channels; ++col)
+                        {
+                            const auto& ch = channels[static_cast<std::size_t>(col)];
+                            const int iat1 = ch.atom_index;
+                            const int iat2 = symm.get_rotated_atom(isym, iat1);
+                            if (iat2 < 0 || iat2 >= ucell.nat) { U_ok = false; break; }
+                            const int it1 = ucell.iat2it[iat1], ia1 = ucell.iat2ia[iat1];
+                            const int it2 = ucell.iat2it[iat2], ia2 = ucell.iat2ia[iat2];
+                            const ModuleBase::Vector3<double> O_ret = symm_rot.get_return_lattice(
+                                symm, symm.gmatrix[isym], symm.gtrans[isym],
+                                ucell.atoms[it1].taud[ia1], ucell.atoms[it2].taud[ia2]);
+                            const double arg = -2.0 * ModuleBase::PI
+                                               * (response_plan.qpoint[0] * O_ret.x
+                                                  + response_plan.qpoint[1] * O_ret.y
+                                                  + response_plan.qpoint[2] * O_ret.z);
+                            const std::complex<double> phase(std::cos(arg), std::sin(arg));
+                            const int l = ch.angular_momentum;
+                            const int nm = 2 * l + 1;
+                            const auto& Tl = symm_rot.rotmat_Slm[static_cast<std::size_t>(isym)][static_cast<std::size_t>(l)];
+                            for (int m2 = 0; m2 < nm; ++m2)
+                            {
+                                auto it_row = ch_lookup.find({iat2, l, ch.radial_index, m2});
+                                if (it_row == ch_lookup.end()) { U_ok = false; break; }
+                                U_buf[static_cast<std::size_t>(it_row->second) * nc + static_cast<std::size_t>(col)]
+                                    = phase * Tl(m2, ch.magnetic_index);
+                            }
+                            if (!U_ok) break;
+                        }
+                        if (!U_ok) continue;
+
+                        // Runtime self-check: || U * G_in * U^H - G ||_F / ||G||_F < 1e-4
+                        const auto& G_in = trs ? G_conj : G_mat;
+                        cblas_zgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                                    num_channels, num_channels, num_channels,
+                                    &z_one, U_buf.data(), num_channels,
+                                    G_in.data(), num_channels,
+                                    &z_zero, T_buf.data(), num_channels);
+                        cblas_zgemm(CblasRowMajor, CblasNoTrans, CblasConjTrans,
+                                    num_channels, num_channels, num_channels,
+                                    &z_one, T_buf.data(), num_channels,
+                                    U_buf.data(), num_channels,
+                                    &z_zero, G_rot.data(), num_channels);
+                        double d2 = 0.0;
+                        for (std::size_t idx = 0; idx < nc * nc; ++idx) d2 += std::norm(G_rot[idx] - G_mat[idx]);
+                        const double rel_err = (G_norm > 0.0) ? (std::sqrt(d2) / G_norm) : 0.0;
+                        if (!std::isfinite(rel_err) || rel_err > 1.0e-4) continue;
+
+                        max_accepted_gram_err = std::max(max_accepted_gram_err, rel_err);
+                        FELittleGroupOp op;
+                        op.isym = isym;
+                        op.trs = trs;
+                        op.k_perm = std::move(k_perm);
+                        op.U = U_buf;
+                        fe_lg_ops.push_back(std::move(op));
+                        if (trs) ++n_trs; else ++n_unitary;
+                    }
+                }
+
+                // Build orbits if |G_q*| > 1
+                if (fe_lg_ops.size() > 1)
+                {
+                    std::vector<bool> visited(npairs, false);
+                    std::fill(fe_pair_orbit_weight.begin(), fe_pair_orbit_weight.end(), 0);
+                    std::size_t n_orbits = 0;
+                    for (std::size_t ip = 0; ip < npairs; ++ip)
+                    {
+                        if (visited[ip]) continue;
+                        std::queue<std::size_t> q_bfs;
+                        q_bfs.push(ip);
+                        visited[ip] = true;
+                        int orb_size = 0;
+                        while (!q_bfs.empty())
+                        {
+                            const std::size_t cur = q_bfs.front();
+                            q_bfs.pop();
+                            ++orb_size;
+                            for (const auto& op : fe_lg_ops)
+                            {
+                                const std::size_t nxt = static_cast<std::size_t>(op.k_perm[cur]);
+                                if (!visited[nxt])
+                                {
+                                    visited[nxt] = true;
+                                    q_bfs.push(nxt);
+                                }
+                            }
+                        }
+                        fe_pair_orbit_weight[ip] = orb_size;
+                        ++n_orbits;
+                    }
+                    if (runtime.rank == 0)
+                    {
+                        std::cerr << "[FE-LITTLE-GROUP] q=(" << response_plan.qpoint[0] << ","
+                                  << response_plan.qpoint[1] << "," << response_plan.qpoint[2]
+                                  << ") nrotk=" << symm.nrotk << " |G_q*|=" << fe_lg_ops.size()
+                                  << " (unitary=" << n_unitary << ", trs=" << n_trs
+                                  << ") pairs: " << npairs << " -> " << n_orbits
+                                  << " (" << std::fixed << std::setprecision(2)
+                                  << (static_cast<double>(npairs) / static_cast<double>(n_orbits))
+                                  << "x, max_gram_err=" << std::scientific << std::setprecision(2)
+                                  << max_accepted_gram_err << ")\n";
+                    }
+                }
+                else
+                {
+                    fe_lg_ops.clear();
+                }
+            }
+        }
+
         int sampled_pair_count = 0;
         for (const std::size_t pair_index: owned_pair_indices)
         {
+            if (fe_pair_orbit_weight[pair_index] <= 0) continue;
             if (prof_max_pairs_sample > 0 && sampled_pair_count >= prof_max_pairs_sample) break;
             ++sampled_pair_count;
+            const double orbit_w = static_cast<double>(fe_pair_orbit_weight[pair_index]);
             const SternheimerKQPair& pair = response_plan.kq_pairs[pair_index];
             const auto& source_record = response_kpoints[static_cast<std::size_t>(response_plan.record_index_by_global_k[static_cast<std::size_t>(pair.source_index)])];
             const auto& target_record = response_kpoints[static_cast<std::size_t>(response_plan.record_index_by_global_k[static_cast<std::size_t>(pair.target_index)])];
@@ -5404,7 +5709,7 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
             const int source_band_count = sternheimer_periodic_band_count(static_cast<int>(source.states.wavefunctions.size()), max_bands);
             for (int ib = 0; ib != source_band_count; ++ib)
             {
-                const double occ = response_matrix_scale * sternheimer_lcao_weighted_occupation(source_record, ib);
+                const double occ = orbit_w * response_matrix_scale * sternheimer_lcao_weighted_occupation(source_record, ib);
                 fe_pair.source_occupied.push_back(source.states.wavefunctions[static_cast<std::size_t>(ib)]);
                 fe_pair.source_energies_ry.push_back(source.states.eigenvalues[static_cast<std::size_t>(ib)]);
                 fe_pair.source_occupations.push_back(occ);
@@ -5432,18 +5737,63 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
             solved_equations += static_cast<int>(p.source_occupied.size())
                                 * std::max(0, fe_input.channel_end - fe_input.channel_begin) * nfreq;
         }
+        const std::size_t nc_sym = static_cast<std::size_t>(num_channels);
+        std::vector<std::complex<double>> X_raw, X_conj, X_tmp, X_sym;
+        if (fe_lg_ops.size() > 1)
+        {
+            X_raw.resize(nc_sym * nc_sym);
+            X_conj.resize(nc_sym * nc_sym);
+            X_tmp.resize(nc_sym * nc_sym);
+            X_sym.resize(nc_sym * nc_sym);
+        }
         for (int ifrequency = 0; ifrequency != nfreq; ++ifrequency)
         {
             const bool is_owner = use_kpoint_mpi ? (runtime.rank == 0)
                                                  : (frequency_owners[static_cast<std::size_t>(ifrequency)] == runtime.rank && local_channel_replica == 0);
             if (!is_owner) { continue; }
             auto& branch = chi0_branches[static_cast<std::size_t>(ifrequency)];
-            for (std::size_t row = 0; row != static_cast<std::size_t>(num_channels); ++row)
+            if (fe_lg_ops.size() > 1)
             {
-                for (std::size_t col = 0; col != static_cast<std::size_t>(num_channels); ++col)
+                for (std::size_t row = 0; row != nc_sym; ++row)
                 {
-                    branch[row * static_cast<std::size_t>(num_channels) + col]
-                        += 0.5 * fe_result.chi0[static_cast<std::size_t>(ifrequency)][row][col];
+                    for (std::size_t col = 0; col != nc_sym; ++col)
+                    {
+                        const auto val = fe_result.chi0[static_cast<std::size_t>(ifrequency)][row][col];
+                        X_raw[row * nc_sym + col] = val;
+                        X_conj[row * nc_sym + col] = std::conj(val);
+                    }
+                }
+                std::fill(X_sym.begin(), X_sym.end(), std::complex<double>(0.0, 0.0));
+                const std::complex<double> z_one(1.0, 0.0), z_zero(0.0, 0.0);
+                const std::complex<double> z_inv_g(1.0 / static_cast<double>(fe_lg_ops.size()), 0.0);
+                for (const auto& op : fe_lg_ops)
+                {
+                    const auto& X_in = op.trs ? X_conj : X_raw;
+                    cblas_zgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                                num_channels, num_channels, num_channels,
+                                &z_one, op.U.data(), num_channels,
+                                X_in.data(), num_channels,
+                                &z_zero, X_tmp.data(), num_channels);
+                    cblas_zgemm(CblasRowMajor, CblasNoTrans, CblasConjTrans,
+                                num_channels, num_channels, num_channels,
+                                &z_inv_g, X_tmp.data(), num_channels,
+                                op.U.data(), num_channels,
+                                &z_one, X_sym.data(), num_channels);
+                }
+                for (std::size_t idx = 0; idx < nc_sym * nc_sym; ++idx)
+                {
+                    branch[idx] += 0.5 * X_sym[idx];
+                }
+            }
+            else
+            {
+                for (std::size_t row = 0; row != nc_sym; ++row)
+                {
+                    for (std::size_t col = 0; col != nc_sym; ++col)
+                    {
+                        branch[row * nc_sym + col]
+                            += 0.5 * fe_result.chi0[static_cast<std::size_t>(ifrequency)][row][col];
+                    }
                 }
             }
         }
