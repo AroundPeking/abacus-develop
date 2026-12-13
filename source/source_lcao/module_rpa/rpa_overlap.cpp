@@ -95,8 +95,7 @@ struct GammaOverlapPair
 template <typename T>
 void accumulate_gamma_overlap(const std::vector<GammaOverlapPair<T>>& pairs)
 {
-#pragma omp parallel for schedule(dynamic)
-    for (std::size_t p = 0; p < pairs.size(); ++p)
+    run_overlap_tasks(pairs.size(), 0, [&](std::size_t p)
     {
         const auto& pair = pairs[p];
         *pair.ss = OverlapTensor({pair.rows, pair.small_cols});
@@ -120,7 +119,7 @@ void accumulate_gamma_overlap(const std::vector<GammaOverlapPair<T>>& pairs)
             add(*pair.ss, term.ss);
             add(*pair.s, term.s);
         }
-    }
+    });
 }
 
 struct OverlapBlock
@@ -151,21 +150,58 @@ std::vector<int> distinct_overlap_indices(const std::vector<ModuleBase::Vector3<
     return indices;
 }
 
+void check_overlap_error(int nproc, const std::exception_ptr& error)
+{
+    int failures = error ? 1 : 0;
+    if (nproc > 1)
+    {
+        Parallel_Reduce::reduce_all(failures);
+    }
+    if (error)
+    {
+        std::rethrow_exception(error);
+    }
+    if (failures)
+    {
+        throw std::runtime_error("Auxiliary overlap computation failed on another MPI rank.");
+    }
+}
+
 template <typename Tdata>
-void assemble_overlaps(const RealSpaceOverlaps<Tdata>& local_ss,
-                       const RealSpaceOverlaps<Tdata>& local_sf,
-                       const std::vector<std::size_t>& small_sizes,
-                       const std::vector<std::size_t>& full_sizes,
-                       const ModuleBase::Matrix3& lattice,
-                       const std::vector<ModuleBase::Vector3<double>>& points,
-                       int count,
-                       int nproc,
-                       ReciprocalOverlaps& ss_q,
-                       ReciprocalOverlaps& sf_q)
+static void assemble_local(const RealSpaceOverlaps<Tdata>& local_ss,
+                           const RealSpaceOverlaps<Tdata>& local_sf,
+                           const std::vector<std::size_t>& small_sizes,
+                           const std::vector<std::size_t>& full_sizes,
+                           const ModuleBase::Matrix3& lattice,
+                           const std::vector<ModuleBase::Vector3<double>>& points,
+                           int count,
+                           std::vector<OverlapTensor*>& reductions,
+                           ReciprocalOverlaps& ss_q,
+                           ReciprocalOverlaps& sf_q)
 {
     if (small_sizes.size() != full_sizes.size())
     {
         throw std::invalid_argument("Inconsistent atom counts for auxiliary overlaps.");
+    }
+    // Validate both directions before taking raw pointers. Empty owners are valid.
+    const auto valid_atom = [&](int i) { return i >= 0 && static_cast<std::size_t>(i) < small_sizes.size(); };
+    if (local_ss.size() != local_sf.size())
+    {
+        throw std::invalid_argument("Inconsistent real-space overlap rows.");
+    }
+    for (const auto& row : local_ss)
+    {
+        if (!valid_atom(row.first) || row.second.size() != local_sf.at(row.first).size())
+        {
+            throw std::invalid_argument("Inconsistent real-space overlap row.");
+        }
+        for (const auto& item : row.second)
+        {
+            if (!valid_atom(item.first.first))
+            {
+                throw std::invalid_argument("Invalid real-space overlap column.");
+            }
+        }
     }
     ss_q.clear();
     sf_q.clear();
@@ -197,7 +233,9 @@ void assemble_overlaps(const RealSpaceOverlaps<Tdata>& local_ss,
                 {
                     const auto& ss = jt->second;
                     const auto& s = local_sf.at(I).at(jt->first);
-                    if (ss.shape[0] != mu || ss.shape[1] != ns || s.shape[0] != mu || s.shape[1] != nl)
+                    if (ss.shape.size() != 2 || s.shape.size() != 2 || ss.shape[0] != mu || ss.shape[1] != ns
+                        || s.shape[0] != mu || s.shape[1] != nl || !ss.data || !s.data
+                        || ss.data->size() != mu * ns || s.data->size() != mu * nl)
                     {
                         throw std::runtime_error("Inconsistent real-space overlap shape.");
                     }
@@ -211,6 +249,8 @@ void assemble_overlaps(const RealSpaceOverlaps<Tdata>& local_ss,
             {
                 // Bound the queued metadata independently of supercell size.
                 pending.push_back({mu, ns, nl, &ss_q[I][{J, gamma}], &sf_q[I][{J, gamma}], std::move(terms)});
+                reductions.push_back(pending.back().ss);
+                reductions.push_back(pending.back().s);
                 if (pending.size() == 256)
                 {
                     accumulate_gamma_overlap(pending);
@@ -248,11 +288,12 @@ void assemble_overlaps(const RealSpaceOverlaps<Tdata>& local_ss,
                     const auto q = key(points[unique_q[ik]]);
                     ss.push_back(&ss_q[I][{J, q}]);
                     s.push_back(&sf_q[I][{J, q}]);
+                    reductions.push_back(ss.back());
+                    reductions.push_back(s.back());
                 }
                 const int nq = static_cast<int>(ss.size());
                 std::vector<std::complex<double>> phases(terms.size() * nq);
-#pragma omp parallel for schedule(static) if (nq > 1 && mu * (ns + nl) * nq >= 4096)
-                for (int k = 0; k < nq; ++k)
+                const auto initialize = [&](std::size_t k)
                 {
                     *ss[k] = OverlapTensor({mu, ns});
                     *s[k] = OverlapTensor({mu, nl});
@@ -260,6 +301,17 @@ void assemble_overlaps(const RealSpaceOverlaps<Tdata>& local_ss,
                     {
                         const double arg = (points[unique_q[begin + k]] * terms[r].displacement) * ModuleBase::TWO_PI;
                         phases[r * nq + k] = {cos(arg), sin(arg)};
+                    }
+                };
+                if (mu * (ns + nl) * nq >= 4096)
+                {
+                    run_overlap_tasks(nq, 0, initialize);
+                }
+                else
+                {
+                    for (int k = 0; k < nq; ++k)
+                    {
+                        initialize(k);
                     }
                 }
                 if (!terms.empty())
@@ -276,22 +328,32 @@ void assemble_overlaps(const RealSpaceOverlaps<Tdata>& local_ss,
     {
         accumulate_gamma_overlap(pending);
     }
+}
 
-    // Parallel_Reduce uses MPI_COMM_WORLD. All ranks, including empty
-    // owners, call it in the same order, outside the OpenMP regions.
+template <typename Tdata>
+void assemble_overlaps(const RealSpaceOverlaps<Tdata>& local_ss,
+                       const RealSpaceOverlaps<Tdata>& local_sf,
+                       const std::vector<std::size_t>& small_sizes,
+                       const std::vector<std::size_t>& full_sizes,
+                       const ModuleBase::Matrix3& lattice,
+                       const std::vector<ModuleBase::Vector3<double>>& points,
+                       int count,
+                       int nproc,
+                       ReciprocalOverlaps& ss_q,
+                       ReciprocalOverlaps& sf_q)
+{
+    // Finish all allocations and map lookups before the single status
+    // reduction. Map nodes stay valid through the subsequent ordered sums.
+    std::vector<OverlapTensor*> reductions;
+    run_local_overlap_step(nproc, [&]()
+    {
+        assemble_local(local_ss, local_sf, small_sizes, full_sizes, lattice, points, count, reductions, ss_q, sf_q);
+    });
     if (nproc > 1)
     {
-        for (int I = 0; I < nat; ++I)
+        for (auto* block : reductions)
         {
-            for (int J = 0; J < nat; ++J)
-            {
-                for (const int ik : unique_q)
-                {
-                    const auto q = key(points[ik]);
-                    reduce_overlap(ss_q.at(I).at({J, q}));
-                    reduce_overlap(sf_q.at(I).at({J, q}));
-                }
-            }
+            reduce_overlap(*block);
         }
     }
 }
@@ -340,11 +402,36 @@ void run_overlap_tasks(std::size_t count, std::size_t scratch_bytes, const std::
         return;
     }
 
-    // Reuse the RPA dispatcher for thread-local BLAS guards and exception propagation.
+    // The runtime may supply fewer workers, even just one. Worksharing
+    // uses the actual team. Only the calling thread rethrows after the join.
     const int team = static_cast<int>(workers);
-    const SternheimerWeakQLayout layout{team, 1, team};
-    run_sternheimer_weak_q_tasks(count, layout, [](int) { return 0; },
-                                 [&](std::int64_t i, int&, int) { task(i); });
+    std::exception_ptr failure;
+#pragma omp parallel num_threads(team)
+    {
+        sternheimer_weak_q_detail::InnerThreadsGuard inner_threads(1);
+#pragma omp for schedule(dynamic, 1)
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            try
+            {
+                task(i);
+            }
+            catch (...)
+            {
+#pragma omp critical(rpa_overlap_failure)
+                {
+                    if (!failure)
+                    {
+                        failure = std::current_exception();
+                    }
+                }
+            }
+        }
+    }
+    if (failure)
+    {
+        std::rethrow_exception(failure);
+    }
 }
 
 void invert_overlaps(ReciprocalOverlaps& ss_q, const std::vector<int>& offsets, double cutoff)
@@ -370,7 +457,8 @@ void invert_overlaps(ReciprocalOverlaps& ss_q, const std::vector<int>& offsets, 
             }
             const int rows = offsets.at(i + 1) - offsets.at(i);
             const int cols = offsets.at(j + 1) - offsets.at(j);
-            if (col.second.shape[0] != rows || col.second.shape[1] != cols)
+            if (col.second.shape.size() != 2 || col.second.shape[0] != rows || col.second.shape[1] != cols
+                || !col.second.data || col.second.data->size() != static_cast<std::size_t>(rows) * cols)
             {
                 throw std::runtime_error("Invalid auxiliary overlap block shape.");
             }

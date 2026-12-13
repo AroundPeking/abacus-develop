@@ -4,7 +4,9 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cmath>
+#include <new>
 #include <stdexcept>
 
 namespace
@@ -166,5 +168,77 @@ TEST(RpaOverlap, PropagatesWorkerExceptionsAndHandlesEmptyRanges)
             throw std::runtime_error("worker failure");
         }
     }), std::runtime_error);
+}
+
+TEST(RpaOverlap, ExecutesEachTaskOnceWithRestrictedTeam)
+{
+    std::atomic<int> visits[13]{};
+    ModuleRI::run_overlap_tasks(13, 64, [&](std::size_t i) { ++visits[i]; });
+    for (const auto& count : visits)
+    {
+        EXPECT_EQ(count.load(), 1);
+    }
+    EXPECT_THROW(ModuleRI::run_overlap_tasks(8, 0, [](std::size_t i) {
+        if (i == 2 || i == 5)
+        {
+            throw std::bad_alloc();
+        }
+    }), std::bad_alloc);
+}
+
+TEST(RpaOverlap, AgreesOnLocalErrorsBeforeReducingBlocks)
+{
+    const MPICommGroup world(MPI_COMM_WORLD);
+    const std::vector<Point> points = {{0, 0, 0}, {0.5, 0, 0}};
+    const ModuleBase::Matrix3 lattice;
+    RealSpaceOverlaps<double> ss;
+    RealSpaceOverlaps<double> sf;
+    ReciprocalOverlaps ss_q;
+    ReciprocalOverlaps sf_q;
+    const auto key = std::make_pair(0, std::array<int, 3>{});
+    const auto run = [&]() {
+        ModuleRI::assemble_overlaps(ss, sf, {1}, {1}, lattice, points, 2, world.gsize, ss_q, sf_q);
+    };
+    if (world.grank == 0)
+    {
+        ss[0][key] = RI::Tensor<double>({1, 2});
+        sf[0][key] = RI::Tensor<double>({1, 1});
+    }
+    EXPECT_THROW(run(), std::runtime_error);
+    if (world.grank == 0)
+    {
+        ss[0][key] = RI::Tensor<double>({1, 1});
+        sf[0].clear();
+        sf[0][{0, {1, 0, 0}}] = RI::Tensor<double>({1, 1});
+    }
+    EXPECT_THROW(run(), std::exception);
+    const auto worker_failure = [&]() {
+        ModuleRI::run_local_overlap_step(world.gsize, [&]() {
+            ModuleRI::run_overlap_tasks(8, 0, [&](std::size_t i) {
+                if (world.grank == world.gsize - 1 && i == 3)
+                {
+                    throw std::bad_alloc();
+                }
+            });
+        });
+    };
+    if (world.grank == world.gsize - 1)
+    {
+        EXPECT_THROW(worker_failure(), std::bad_alloc);
+    }
+    else
+    {
+        EXPECT_THROW(worker_failure(), std::runtime_error);
+    }
+    // Every rank must still be able to enter the next valid operation.
+    if (world.grank == 0)
+    {
+        sf[0].clear();
+        sf[0][key] = RI::Tensor<double>({1, 1});
+        sf[0][key](0, 0) = 7.0;
+    }
+    run();
+    const OverlapQ gamma{};
+    EXPECT_EQ(sf_q.at(0).at({0, gamma})(0, 0), Complex(7.0, 0.0));
 }
 } // namespace

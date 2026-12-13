@@ -29,5 +29,12 @@ endif()
 add_test(NAME MODULE_RPA_overlap_mpi
   COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 3 ${MPIEXEC_PREFLAGS}
           $<TARGET_FILE:MODULE_RPA_overlap_test> ${MPIEXEC_POSTFLAGS}
-          --gtest_filter=RpaOverlap.RepeatedCoordinatesHaveRankIndependentProjection)
-set_tests_properties(MODULE_RPA_overlap_mpi PROPERTIES PROCESSORS 3)
+          --gtest_filter=RpaOverlap.RepeatedCoordinatesHaveRankIndependentProjection:RpaOverlap.AgreesOnLocalErrorsBeforeReducingBlocks)
+set_tests_properties(MODULE_RPA_overlap_mpi PROPERTIES PROCESSORS 3 TIMEOUT 90)
+
+if(ENABLE_OPENMP)
+  add_test(NAME MODULE_RPA_overlap_serialized
+    COMMAND $<TARGET_FILE:MODULE_RPA_overlap_test>)
+  set_tests_properties(MODULE_RPA_overlap_serialized PROPERTIES
+    ENVIRONMENT "OMP_NUM_THREADS=4;OMP_MAX_ACTIVE_LEVELS=0" TIMEOUT 90)
+endif()

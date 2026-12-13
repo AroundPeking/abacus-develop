@@ -7,6 +7,7 @@
 #include <array>
 #include <complex>
 #include <cstddef>
+#include <exception>
 #include <functional>
 #include <map>
 #include <utility>
@@ -24,6 +25,25 @@ using RealSpaceOverlaps = std::map<int, std::map<std::pair<int, std::array<int, 
 using OverlapQ = std::array<double, 3>;
 using OverlapTensor = RI::Tensor<std::complex<double>>;
 using ReciprocalOverlaps = std::map<int, std::map<std::pair<int, OverlapQ>, OverlapTensor>>;
+
+// All ranks run local work, then agree on failure before the next collective.
+// The callable itself must not contain collectives.
+void check_overlap_error(int nproc, const std::exception_ptr& error);
+
+template <typename Work>
+void run_local_overlap_step(int nproc, const Work& work)
+{
+    std::exception_ptr error;
+    try
+    {
+        work();
+    }
+    catch (...)
+    {
+        error = std::current_exception();
+    }
+    check_overlap_error(nproc, error);
+}
 
 // Matrix keys use exact Cartesian coordinates. Keep the first input index
 // for computation, and keep all indices and weights for serialization.
