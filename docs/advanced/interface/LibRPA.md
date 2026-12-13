@@ -52,6 +52,23 @@ spatial block compatible with scalar and magnetic groups while giving a SOC-
 aware LibRPA reader the complete operation table. Readers that do not consume
 the optional spin block can stop after the spatial rows.
 
+## CPU parallelism for the shrunk auxiliary basis
+
+For a v1 export with a shrunk basis, ABACUS Fourier transforms the small–small
+and small–full overlaps and writes the projection `S_ss(q)^+ S_sf(q)` to
+`v1_shrink_sinvS_<rank>.txt`. The pseudoinverse uses the existing relative
+eigenvalue cutoff. Repeated Cartesian coordinates share one transformed
+matrix and one inverse. Each input index retains its own record and weight.
+
+Set `OMP_NUM_THREADS` to the CPU cores assigned to each MPI rank. The transform
+splits work across q points and matrix tiles. At a single Gamma point, cells
+with at least four atoms distribute atom pairs across threads. Independent
+inversions run concurrently when their estimated workspaces fit the parallel
+budget. A single q point has only one inversion. For many q points, use
+single-threaded BLAS (for example, `MKL_NUM_THREADS=1` or
+`OPENBLAS_NUM_THREADS=1`) to avoid oversubscription. Each MPI rank still
+holds the complete reciprocal-space matrices.
+
 ## Optional auxiliary-overlap diagnostic
 
 To inspect the active, shrunk auxiliary basis, also set:
