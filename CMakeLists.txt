@@ -66,6 +66,7 @@ option(ENABLE_CNPY "Enable cnpy usage" OFF)
 
 # Options requiring MPI and LCAO
 cmake_dependent_option(ENABLE_ELPA "Enable ELPA eigensolver" ON "ENABLE_MPI" OFF)
+option(ENABLE_RPA_ELPA_GPU "Enable the single-rank AMD ELPA backend for LibRPA Gamma projections" OFF)
 cmake_dependent_option(ENABLE_LIBRI "Enable LibRI for hybrid functional"
                        OFF "ENABLE_LCAO;ENABLE_MPI" OFF)
 cmake_dependent_option(ENABLE_GREENX_MINIMAX
@@ -307,6 +308,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES Intel)
   # Force turn off ENABLE_ABACUS_LIBM on Intel Compiler
   message(WARNING "ENABLE_ABACUS_LIBM is not available with Intel compilers; switching it off")
   set(ENABLE_ABACUS_LIBM OFF)
+endif()
+
+if(ENABLE_RPA_ELPA_GPU AND (NOT ENABLE_MPI OR NOT ENABLE_ELPA OR NOT ENABLE_LIBRI OR NOT ENABLE_LCAO))
+  message(FATAL_ERROR "ENABLE_RPA_ELPA_GPU requires MPI, ELPA, LibRI and LCAO")
 endif()
 
 if(ENABLE_ELPA)

@@ -30,6 +30,9 @@
 #include "source_lcao/module_rpa/module_librpa_io/librpa_stru_symmetry.h"
 #include "source_lcao/module_rpa/module_librpa_io/librpa_stru_units.h"
 #include "rpa_abfs_preorthogonalization.h"
+#ifdef __RPA_ELPA_GPU
+#include "rpa_gamma_elpa.h"
+#endif
 #include "source_basis/module_ao/elem_basis_idx_orb.h"
 #include "source_lcao/module_lr/utils/spectrum_mo.hpp"
 #include "source_estate/elecstate_lcao.h"
@@ -2565,7 +2568,23 @@ void RPA_LRI<T, Tdata>::out_abfs_overlap_v1(const UnitCell& ucell,
         out_abfs_overlap_raw_v1(ucell, overlap_abfs_abfs, index_abfs_s);
     }
 
-    inverse_olp(ucell, olp_q_ss, index_abfs_s);
+    bool projected = false;
+#ifdef __RPA_ELPA_GPU
+    const char* request = std::getenv("ABACUS_RPA_GAMMA_GPU");
+    if (request && std::strcmp(request, "1") == 0)
+    {
+        projected = ModuleRI::project_gamma_elpa(
+            this->runtime.nproc, nks_tot, this->info.shrink_LU_inv_thr, olp_q_ss, olp_q_s);
+        if (projected)
+        {
+            this->runtime.log << "LibRPA Gamma overlap projected with ELPA and hipBLAS" << std::endl;
+        }
+    }
+#endif
+    if (!projected)
+    {
+        inverse_olp(ucell, olp_q_ss, index_abfs_s);
+    }
 
     std::vector<SinvSRecord> records;
     for (auto& Ip: overlap_abfs_abf)
@@ -2590,6 +2609,12 @@ void RPA_LRI<T, Tdata>::out_abfs_overlap_v1(const UnitCell& ucell,
             {
                 auto J = pair.first;
                 auto q = RI_Util::Vector3_to_array3(p_kv->kvec_c[ik]);
+                if (projected)
+                {
+                    // The backend placed the complete product in the cross-overlap blocks.
+                    sinvS[J] = olp_q_s.at(I).at({J, q});
+                    continue;
+                }
                 for (int K = 0; K != ucell.nat; K++)
                 {
                     sinvS[J] += olp_q_ss.at(I).at({K, q}) * olp_q_s.at(K).at({J, q});
