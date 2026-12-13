@@ -2673,6 +2673,31 @@ TEST_F(InputTest, Item_test_out_mat_vec)
         EXPECT_EQ(param.input.out_mat_r[0], 1);
         EXPECT_EQ(param.input.out_mat_r[1], 6);
     }
+    { // out_mat_sparse_threshold
+        auto it = find_label("out_mat_sparse_threshold", readinput.input_lists);
+        EXPECT_DOUBLE_EQ(param.input.out_mat_sparse_threshold, -1.0);
+        it->second.str_values = {"1e-12"};
+        it->second.read_value(it->second, param);
+        it->second.check_value(it->second, param);
+        EXPECT_DOUBLE_EQ(param.input.out_mat_sparse_threshold, 1e-12);
+
+        it->second.str_values = {"0.0"};
+        it->second.read_value(it->second, param);
+        it->second.check_value(it->second, param);
+        EXPECT_DOUBLE_EQ(param.input.out_mat_sparse_threshold, 0.0);
+
+        it->second.str_values = {"-1"};
+        it->second.read_value(it->second, param);
+        it->second.check_value(it->second, param);
+        EXPECT_DOUBLE_EQ(param.input.out_mat_sparse_threshold, -1.0);
+
+        for (const std::string& bad : {"-1e-12", "-2.0"})
+        {
+            it->second.str_values = {bad};
+            it->second.read_value(it->second, param);
+            EXPECT_EXIT(it->second.check_value(it->second, param), ::testing::ExitedWithCode(1), "");
+        }
+    }
     { // out_mat_xc2
         auto it = find_label("out_mat_xc2", readinput.input_lists);
         it->second.str_values = {"1"};

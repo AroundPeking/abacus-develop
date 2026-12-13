@@ -482,6 +482,7 @@ struct Input_para
     std::vector<int> out_mat_t = {0, 8};     ///< output T(R) matrix with precision
     bool out_element_info = false;           ///< output information of all elements
     std::vector<int> out_mat_r = {0, 8};     ///< output r(R) matrix with precision
+    double out_mat_sparse_threshold = -1.0;  ///< real-space CSR truncation threshold (< 0: auto)
     int out_wfc_lcao = 0;                    ///< output the wave functions in local basis.
     bool out_dipole = false;                 ///< output the dipole or not
     bool out_efield = false;                 ///< output the efield or not

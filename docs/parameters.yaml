@@ -3500,6 +3500,14 @@ parameters:
     default_value: False 8
     unit: Bohr
     availability: basis_type==lcao and gamma_only==0
+  - name: out_mat_sparse_threshold
+    category: Output information
+    type: Real
+    description: |
+      Truncation threshold below which real-space sparse matrix entries (H(R), S(R), r(R), T(R), dH/dR, and dS/dR) are omitted from CSR or binary output. When set to -1, ABACUS uses 1e-12 if rpa is enabled or if out_hsr / out_mat_r text precision is at least 12 digits, and 1e-10 otherwise. Any non-negative value explicitly sets the truncation threshold.
+    default_value: "-1.0"
+    unit: ""
+    availability: basis_type==lcao
   - name: out_mat_t
     category: Output information
     type: "Boolean \\[Integer\\](optional)"

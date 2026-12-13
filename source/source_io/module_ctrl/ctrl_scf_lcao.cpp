@@ -413,6 +413,12 @@ void ModuleIO::ctrl_scf_lcao(UnitCell& ucell,
                                        GlobalV::ofs_running);
 #endif
 
+    const double csr_sparse_threshold = ModuleIO::resolve_csr_sparse_threshold(
+        inp.out_mat_sparse_threshold,
+        inp.rpa,
+        inp.out_hsr[1],
+        inp.out_mat_r[1]);
+
     //------------------------------------------------------------------
     //! 7a) Output H(R) and S(R) matrices in CSR format
     //------------------------------------------------------------------
@@ -423,7 +429,8 @@ void ModuleIO::ctrl_scf_lcao(UnitCell& ucell,
         const hamilt::HContainer<TR>* sr = p_hamilt->getSR();
 
         ModuleIO::write_hsr(hr_vec, sr, &ucell, inp.out_hsr[0], precision, pv,
-                            out_app_flag, gamma_only, ucell.get_iat2iwt(), ucell.nat, istep);
+                            out_app_flag, gamma_only, ucell.get_iat2iwt(), ucell.nat, istep,
+                            csr_sparse_threshold);
     }
 
     //------------------------------------------------------------------
@@ -472,6 +479,7 @@ void ModuleIO::ctrl_scf_lcao(UnitCell& ucell,
     mat_sparse_options.ds_precision = inp.out_mat_ds[1];
     mat_sparse_options.t_precision = inp.out_mat_t[1];
     mat_sparse_options.r_precision = inp.out_mat_r[1];
+    mat_sparse_options.sparse_threshold = csr_sparse_threshold;
 
     if(!PARAM.globalv.gamma_only_local)
     ModuleIO::output_mat_sparse(mat_sparse_options,

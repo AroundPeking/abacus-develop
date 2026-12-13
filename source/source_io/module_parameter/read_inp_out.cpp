@@ -754,6 +754,30 @@ For binary output, each file uses the same basename as text output with a .dat s
         this->add_item(item);
     }
     {
+        Input_Item item("out_mat_sparse_threshold");
+        item.annotation = "truncation threshold for real-space sparse matrices (-1 for automatic selection)";
+        item.category = "Output information";
+        item.type = "Real";
+        item.description = "Truncation threshold below which real-space sparse matrix entries (H(R), S(R), r(R), "
+                           "T(R), dH/dR, and dS/dR) are omitted from CSR or binary output. "
+                           "When set to -1, ABACUS uses 1e-12 if rpa is enabled or if out_hsr / out_mat_r "
+                           "text precision is at least 12 digits, and 1e-10 otherwise. "
+                           "Any non-negative value explicitly sets the truncation threshold.";
+        item.default_value = "-1.0";
+        item.unit = "";
+        item.set_availability("basis_type==lcao");
+        read_sync_double(input.out_mat_sparse_threshold);
+        item.check_value = [](const Input_Item& item, const Parameter& para) {
+            const double threshold = para.input.out_mat_sparse_threshold;
+            if (!std::isfinite(threshold) || (threshold < 0.0 && threshold != -1.0))
+            {
+                ModuleBase::WARNING_QUIT("ReadInput",
+                                         item.label + " must be non-negative or -1 for automatic selection.");
+            }
+        };
+        this->add_item(item);
+    }
+    {
         Input_Item item("out_mat_t");
         item.annotation = "output T(R) matrix";
         item.category = "Output information";
