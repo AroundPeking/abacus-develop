@@ -9,3 +9,44 @@ AddTest(
           ../rpa_abfs_preorthogonalization.cpp
           ../../../source_basis/module_ao/orb_atomic_lm.cpp
 )
+
+AddTest(
+  TARGET MODULE_RPA_overlap_test
+  LIBS parameter base ${math_libs} device MPI::MPI_CXX
+  SOURCES test_rpa_overlap.cpp
+          test_rpa_overlap_writer.cpp
+          ../../../source_base/test/mpi_test_main.cpp
+          ../rpa_overlap.cpp
+          ../rpa_overlap_writer.cpp
+          ../../module_ri/abfs_construct_pca.cpp
+)
+# Only the production tensor eigensolver is needed from the PCA translation unit.
+if(APPLE)
+  target_link_options(MODULE_RPA_overlap_test PRIVATE -Wl,-dead_strip)
+elseif(UNIX)
+  target_compile_options(MODULE_RPA_overlap_test PRIVATE -ffunction-sections -fdata-sections)
+  target_link_options(MODULE_RPA_overlap_test PRIVATE -Wl,--gc-sections)
+endif()
+
+# CTest can run different rank counts concurrently. Keep output shards separate.
+foreach(ranks IN ITEMS 2 3 4)
+  set(name MODULE_RPA_overlap_mpi_${ranks})
+  if(ranks EQUAL 3)
+    set(name MODULE_RPA_overlap_mpi)
+  endif()
+  file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${name}")
+  add_test(NAME ${name}
+    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${ranks} ${MPIEXEC_PREFLAGS}
+            $<TARGET_FILE:MODULE_RPA_overlap_test> ${MPIEXEC_POSTFLAGS}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${name}")
+  set_tests_properties(${name} PROPERTIES PROCESSORS ${ranks} TIMEOUT 90)
+endforeach()
+
+if(ENABLE_OPENMP)
+  file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/serialized")
+  add_test(NAME MODULE_RPA_overlap_serialized
+    COMMAND $<TARGET_FILE:MODULE_RPA_overlap_test>
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/serialized")
+  set_tests_properties(MODULE_RPA_overlap_serialized PROPERTIES
+    ENVIRONMENT "OMP_NUM_THREADS=4;OMP_MAX_ACTIVE_LEVELS=0" TIMEOUT 90)
+endif()

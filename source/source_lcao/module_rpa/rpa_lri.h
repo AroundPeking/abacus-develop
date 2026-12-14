@@ -139,6 +139,13 @@ template <typename T, typename Tdata> class RPA_LRI
     Tdata Erpa;
 
   private:
+    void export_overlap(const UnitCell& ucell,
+                        const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& ss,
+                        const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& sf,
+                        const std::string& filename,
+                        const ModuleBase::Element_Basis_Index::IndexLNM& index_abfs_s,
+                        const ModuleBase::Element_Basis_Index::IndexLNM& index_abfs,
+                        bool v1);
     Conv_Coulomb_Pot_K::Coulomb_Method select_coulomb_basis_method_(Exx_LRI<double>* exx_lri) const;
     std::vector<int> collect_atom_naux_(const UnitCell& ucell, Exx_LRI<double>* exx_lri) const;
 
