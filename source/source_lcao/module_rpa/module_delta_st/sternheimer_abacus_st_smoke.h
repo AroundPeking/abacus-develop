@@ -221,6 +221,20 @@ inline bool sternheimer_supercell_translation_sector_enabled()
     return raw != nullptr && raw[0] != '\0';
 }
 
+inline bool sternheimer_fe_metal_comp_only_enabled()
+{
+    const char* raw = std::getenv("ABACUS_STERNHEIMER_FE_METAL_COMP_ONLY");
+    if (raw == nullptr)
+    {
+        return false;
+    }
+    std::string value(raw);
+    std::transform(value.begin(), value.end(), value.begin(), [](const unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return !(value.empty() || value == "0" || value == "false" || value == "off" || value == "no");
+}
+
 inline int sternheimer_lcao_virtual_state_gather_count(const int available_states,
                                                        const bool use_delta_sternheimer,
                                                        const std::string& virtual_source,
@@ -231,7 +245,8 @@ inline int sternheimer_lcao_virtual_state_gather_count(const int available_state
         throw std::invalid_argument("Sternheimer LCAO virtual-state gather count must be non-negative.");
     }
     if (sternheimer_lcao_sos_diagnostic_enabled()
-        || sternheimer_supercell_translation_sector_enabled())
+        || sternheimer_supercell_translation_sector_enabled()
+        || sternheimer_fe_metal_comp_only_enabled())
     {
         return available_states;
     }
@@ -808,7 +823,8 @@ inline std::vector<SternheimerABFBlochGridChannel> limit_sternheimer_abf_channel
 inline SternheimerPeriodicResponsePlan build_sternheimer_periodic_response_plan(
     const std::vector<SternheimerLCAOOccupiedKPoint>& records,
     const int q_index,
-    const bool single_gamma_supercell_translation = false)
+    const bool single_gamma_supercell_translation = false,
+    const bool allow_fractional_occupations = false)
 {
     if (records.empty())
     {
@@ -874,7 +890,15 @@ inline SternheimerPeriodicResponsePlan build_sternheimer_periodic_response_plan(
             }
             for (const double occupation: record.occupations)
             {
-                if (std::abs(occupation - 1.0) > tolerance)
+                if (allow_fractional_occupations)
+                {
+                    if (!std::isfinite(occupation) || occupation <= 0.0 || occupation > 1.0 + tolerance)
+                    {
+                        throw std::invalid_argument(
+                            "Metal Sternheimer response requires occupations in (0, 1].");
+                    }
+                }
+                else if (std::abs(occupation - 1.0) > tolerance)
                 {
                     throw std::invalid_argument(
                         "The first nspin=1 solid Sternheimer driver requires fully occupied insulating bands.");

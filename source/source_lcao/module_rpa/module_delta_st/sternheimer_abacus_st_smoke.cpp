@@ -4560,11 +4560,13 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
               ? sternheimer_find_kpoint_one_based(response_kpoints,
                                                    supercell_translation_sum.primitive_qpoint)
               : runtime.input.sternheimer_q_index;
+    const bool metal_comp_only = sternheimer_fe_metal_comp_only_enabled();
     const SternheimerPeriodicResponsePlan response_plan
         = build_sternheimer_periodic_response_plan(
             response_kpoints,
             response_q_index,
-            use_supercell_translation_sum && !full_supercell_response);
+            use_supercell_translation_sum && !full_supercell_response,
+            metal_comp_only);
     if (use_weak_q_unit && std::abs(response_plan.qpoint[2]) > 1e-12)
         throw std::invalid_argument("Weak q unit requires an in-plane q point.");
     if (runtime.input.sternheimer_q_index <= 0)
@@ -4815,15 +4817,22 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
         }
     }
     const std::string frequency_grid_file = runtime.input.sternheimer_frequency_grid_file;
-    const SternheimerRPA::TransitionEnergyWindow transition_window
-        = full_supercell_response
-              ? transition_window_from_recovered_kpoints(response_kpoints)
-              : transition_window_from_all_kpoints(elec_state, occupied_kpoints);
     const bool use_frequency_grid_file = !frequency_grid_file.empty();
+    if (metal_comp_only && !use_frequency_grid_file)
+    {
+        throw std::runtime_error(
+            "ABACUS_STERNHEIMER_FE_METAL_COMP_ONLY requires sternheimer_frequency_grid_file (e.g. SparseIR bosonic frequencies).");
+    }
+    const SternheimerRPA::TransitionEnergyWindow transition_window
+        = (metal_comp_only && use_frequency_grid_file)
+              ? SternheimerRPA::TransitionEnergyWindow{0.0, 0.0}
+              : (full_supercell_response
+                     ? transition_window_from_recovered_kpoints(response_kpoints)
+                     : transition_window_from_all_kpoints(elec_state, response_kpoints));
     const std::string frequency_grid_source = use_frequency_grid_file ? "file" : "greenx_minimax";
     const SternheimerRPA::FrequencyGrid frequency_grid
         = use_frequency_grid_file
-              ? SternheimerRPA::read_frequency_grid_file(frequency_grid_file, nfreq)
+              ? SternheimerRPA::read_frequency_grid_file(frequency_grid_file, nfreq, metal_comp_only)
               : SternheimerRPA::generate_greenx_minimax_frequency_grid(nfreq,
                                                                        transition_window.emin_ha,
                                                                        transition_window.emax_ha);
@@ -5578,7 +5587,7 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                 SternheimerSampledLCAOKPoint sampled = sample_sternheimer_lcao_kpoint(
                     ucell, grid_data.grid, orbitals, rec, 0, true,
                     delta_options.max_virtual_states, grid_data.volume_element,
-                    runtime.input.sternheimer_delta_norm_tol, false);
+                    runtime.input.sternheimer_delta_norm_tol, true);
                 psi_k = sampled.states.wavefunctions;
                 eig_ry = sampled.states.eigenvalues;
                 for (std::size_t ia = 0; ia < sampled.unoccupied_functions.size(); ++ia)
@@ -5729,7 +5738,7 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
         fe_input.channel_begin = static_cast<int>(static_cast<long long>(runtime.rank) * num_channels / fe_ranks);
         fe_input.channel_end = static_cast<int>(static_cast<long long>(runtime.rank + 1) * num_channels / fe_ranks);
 
-        const bool sample_unocc = use_delta_sternheimer;
+        const bool sample_unocc = use_delta_sternheimer || metal_comp_only;
         int prof_max_pairs_sample = -1;
         if (const char* env_mp = std::getenv("ABACUS_STERNHEIMER_FE_PROFILE_MAX_PAIRS"))
         {
@@ -6068,9 +6077,10 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                 const SternheimerKQPair& pair = response_plan.kq_pairs[pair_index];
                 const auto& source_record = spin_kpts[static_cast<std::size_t>(response_plan.record_index_by_global_k[static_cast<std::size_t>(pair.source_index)])];
                 const auto& target_record = spin_kpts[static_cast<std::size_t>(response_plan.record_index_by_global_k[static_cast<std::size_t>(pair.target_index)])];
+                const int target_max_virt = metal_comp_only ? 0 : delta_options.max_virtual_states;
             SternheimerSampledLCAOKPoint target = sample_sternheimer_lcao_kpoint(
                 ucell, grid_data.grid, orbitals, target_record, 0, sample_unocc,
-                delta_options.max_virtual_states, grid_data.volume_element, runtime.input.sternheimer_delta_norm_tol, false);
+                target_max_virt, grid_data.volume_element, runtime.input.sternheimer_delta_norm_tol, false);
             std::unique_ptr<SternheimerSampledLCAOKPoint> sampled_source;
             if (&source_record != &target_record)
             {
@@ -6092,10 +6102,29 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                 fe_pair.source_occupations.push_back(occ);
             }
             fe_pair.target_occupied = target.states.wavefunctions;
-            for (std::size_t ia = 0; ia != target.unoccupied_functions.size(); ++ia)
+            if (metal_comp_only)
             {
-                fe_pair.target_retained.push_back(target.unoccupied_functions[ia].values);
-                fe_pair.target_retained_energies_ry.push_back(target.unoccupied_states.eigenvalues[ia]);
+                // Metal complement-only mode: project out ALL N_local LCAO states at k+q
+                // so FE solves strictly on Q_comp = I - P_LCAO (uniform dimension, gapped even at omega=0).
+                fe_pair.target_occupied.reserve(target.states.wavefunctions.size() + target.unoccupied_functions.size());
+                for (std::size_t ia = 0; ia != target.unoccupied_functions.size(); ++ia)
+                {
+                    fe_pair.target_occupied.push_back(target.unoccupied_functions[ia].values);
+                }
+                if (runtime.rank == 0 && sampled_pair_count == 1)
+                {
+                    std::cerr << "[FE-METAL-COMP] pair 0: n_src_occ=" << fe_pair.source_occupied.size()
+                              << " n_proj_lcao=" << fe_pair.target_occupied.size()
+                              << " n_ret=0 nfreq=" << nfreq << "\n";
+                }
+            }
+            else
+            {
+                for (std::size_t ia = 0; ia != target.unoccupied_functions.size(); ++ia)
+                {
+                    fe_pair.target_retained.push_back(target.unoccupied_functions[ia].values);
+                    fe_pair.target_retained_energies_ry.push_back(target.unoccupied_states.eigenvalues[ia]);
+                }
             }
             target_projector_dimensions[pair_index] = static_cast<int>(fe_pair.target_occupied.size());
             target_delta_dimensions[pair_index] = static_cast<int>(fe_pair.target_retained.size());

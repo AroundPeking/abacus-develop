@@ -232,7 +232,9 @@ class SternheimerRPA
 
     static FrequencyGrid generate_greenx_minimax_frequency_grid(int nfreq, double emin_ha, double emax_ha);
 
-    static FrequencyGrid read_frequency_grid_file(const std::string& filename, int expected_size);
+    static FrequencyGrid read_frequency_grid_file(const std::string& filename,
+                                                  int expected_size,
+                                                  bool allow_zero_omega = false);
 
     static int frequency_owner_rank(int ifrequency_zero_based, int mpi_ranks, int rank_shift = 0);
 

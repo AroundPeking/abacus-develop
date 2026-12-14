@@ -405,13 +405,15 @@ void gw_eval_fe_block_at_quad(const SternheimerFEQuadratureCache& cache,
 struct GWMinimaxTFGrid
 {
     int nfreq = 0;
+    int ntau = 0;
     double mu_ha = 0.0;
+    double beta_ha = 0.0; // 0.0 => T=0 minimax; >0 => finite-T Matsubara (SparseIR)
     std::vector<double> omega_ha;
     std::vector<double> tau_ha;
-    std::vector<double> cos_f2t; // row=itau, col=ifreq
-    std::vector<double> sin_f2t; // row=itau, col=ifreq
-    std::vector<double> cos_t2f; // row=ifreq, col=itau
-    std::vector<double> sin_t2f; // row=ifreq, col=itau
+    std::vector<double> cos_f2t; // row=itau (ntau), col=ifreq (nfreq)
+    std::vector<double> sin_f2t; // row=itau (ntau), col=ifreq (nfreq)
+    std::vector<double> cos_t2f; // row=ifreq (nfreq), col=itau (ntau)
+    std::vector<double> sin_t2f; // row=ifreq (nfreq), col=itau (ntau)
 };
 
 // Build the FE-GW contraction kernel K_T(tau) = (V_grid^{-1} W_q(tau) V_grid^{-1})^*
@@ -543,16 +545,32 @@ GWMinimaxTFGrid load_gw_tfgrid(const std::string& path)
     std::ifstream ifs(path);
     if (!ifs) { throw std::runtime_error("FE-GW: failed to open tfgrid_path: " + path); }
     GWMinimaxTFGrid g;
-    ifs >> g.nfreq >> g.mu_ha;
-    if (g.nfreq <= 0) { throw std::runtime_error("FE-GW: invalid nfreq in tfgrid_path."); }
+    std::string first_token;
+    ifs >> first_token;
+    if (first_token == "MATSUBARA")
+    {
+        ifs >> g.nfreq >> g.ntau >> g.mu_ha >> g.beta_ha;
+        if (g.nfreq <= 0 || g.ntau <= 0 || !(g.beta_ha > 0.0))
+        {
+            throw std::runtime_error("FE-GW: invalid MATSUBARA header in tfgrid_path.");
+        }
+    }
+    else
+    {
+        g.nfreq = std::stoi(first_token);
+        g.ntau = g.nfreq;
+        ifs >> g.mu_ha;
+        g.beta_ha = 0.0;
+        if (g.nfreq <= 0) { throw std::runtime_error("FE-GW: invalid nfreq in tfgrid_path."); }
+    }
     g.omega_ha.resize(g.nfreq);
-    g.tau_ha.resize(g.nfreq);
-    g.cos_f2t.resize(static_cast<std::size_t>(g.nfreq) * g.nfreq);
-    g.sin_f2t.resize(static_cast<std::size_t>(g.nfreq) * g.nfreq);
-    g.cos_t2f.resize(static_cast<std::size_t>(g.nfreq) * g.nfreq);
-    g.sin_t2f.resize(static_cast<std::size_t>(g.nfreq) * g.nfreq);
+    g.tau_ha.resize(g.ntau);
+    g.cos_f2t.resize(static_cast<std::size_t>(g.ntau) * g.nfreq);
+    g.sin_f2t.resize(static_cast<std::size_t>(g.ntau) * g.nfreq);
+    g.cos_t2f.resize(static_cast<std::size_t>(g.nfreq) * g.ntau);
+    g.sin_t2f.resize(static_cast<std::size_t>(g.nfreq) * g.ntau);
     for (int i = 0; i < g.nfreq; ++i) ifs >> g.omega_ha[i];
-    for (int i = 0; i < g.nfreq; ++i) ifs >> g.tau_ha[i];
+    for (int i = 0; i < g.ntau; ++i) ifs >> g.tau_ha[i];
     for (std::size_t i = 0; i < g.cos_t2f.size(); ++i) ifs >> g.cos_t2f[i];
     for (std::size_t i = 0; i < g.sin_t2f.size(); ++i) ifs >> g.sin_t2f[i];
     for (std::size_t i = 0; i < g.cos_f2t.size(); ++i) ifs >> g.cos_f2t[i];
@@ -569,6 +587,7 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
     constexpr double kTwoPi = 6.283185307179586476925286766559;
     const GWMinimaxTFGrid tfg = load_gw_tfgrid(input.tfgrid_path);
     const int nfreq = tfg.nfreq;
+    const int ntau = tfg.ntau;
     const int nk = static_cast<int>(input.kpoints_reduced.size());
     const int nch = input.num_channels;
     const int ns = input.nsamples;
@@ -625,8 +644,8 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
         for (int i = 0; i < nk; ++i) target_ks[i] = i;
     }
 
-    std::fprintf(stderr, "[FE-GW] mesh=%dx%dx%d order=%d ndof=%d nquad=%d nk=%d nch=%d nfreq=%d Ns=%d mu=%.6f Ha\n",
-                 spec.n1, spec.n2, spec.nz, spec.order, ndof, nquad, nk, nch, nfreq, ns, tfg.mu_ha);
+    std::fprintf(stderr, "[FE-GW] mesh=%dx%dx%d order=%d ndof=%d nquad=%d nk=%d nch=%d nfreq=%d ntau=%d Ns=%d mu=%.6f Ha beta=%.2f\n",
+                 spec.n1, spec.n2, spec.nz, spec.order, ndof, nquad, nk, nch, nfreq, ntau, ns, tfg.mu_ha, tfg.beta_ha);
     std::fflush(stderr);
 
     // Stage 1: Solve FE Green's function at all nk p-points (16 positive frequencies only!)
@@ -759,11 +778,11 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
         gw_eval_fe_block_at_quad(quad_cache, ns, z_flat.data(), pd.z_quad.data());
 
         // Transform delta_y_neg(ifreq) -> dy_cos(itau) and dy_sin(itau) in FE nodal space, then eval at quad
-        pd.dy_cos_quad.resize(nfreq);
-        pd.dy_sin_quad.resize(nfreq);
+        pd.dy_cos_quad.resize(ntau);
+        pd.dy_sin_quad.resize(ntau);
         const std::size_t n_nodal_ns = static_cast<std::size_t>(ndof) * ns;
         std::vector<std::complex<double>> dy_cos_nodal(n_nodal_ns), dy_sin_nodal(n_nodal_ns);
-        for (int itau = 0; itau < nfreq; ++itau)
+        for (int itau = 0; itau < ntau; ++itau)
         {
             std::fill(dy_cos_nodal.begin(), dy_cos_nodal.end(), std::complex<double>(0.0, 0.0));
             std::fill(dy_sin_nodal.begin(), dy_sin_nodal.end(), std::complex<double>(0.0, 0.0));
@@ -818,14 +837,14 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
                 pd.u_quad.resize(static_cast<std::size_t>(nquad) * nbands);
                 pd.f_quad.resize(static_cast<std::size_t>(nquad) * pd.nctrl);
                 pd.z_quad.resize(static_cast<std::size_t>(nquad) * ns);
-                pd.dy_cos_quad.assign(nfreq, std::vector<std::complex<double>>(static_cast<std::size_t>(nquad) * ns));
-                pd.dy_sin_quad.assign(nfreq, std::vector<std::complex<double>>(static_cast<std::size_t>(nquad) * ns));
+                pd.dy_cos_quad.assign(ntau, std::vector<std::complex<double>>(static_cast<std::size_t>(nquad) * ns));
+                pd.dy_sin_quad.assign(ntau, std::vector<std::complex<double>>(static_cast<std::size_t>(nquad) * ns));
             }
             MPI_Bcast(pd.f_energies_ha.data(), pd.nctrl, MPI_DOUBLE, owner, MPI_COMM_WORLD);
             MPI_Bcast(pd.u_quad.data(), 2 * nquad * nbands, MPI_DOUBLE, owner, MPI_COMM_WORLD);
             MPI_Bcast(pd.f_quad.data(), 2 * nquad * pd.nctrl, MPI_DOUBLE, owner, MPI_COMM_WORLD);
             MPI_Bcast(pd.z_quad.data(), 2 * nquad * ns, MPI_DOUBLE, owner, MPI_COMM_WORLD);
-            for (int itau = 0; itau < nfreq; ++itau)
+            for (int itau = 0; itau < ntau; ++itau)
             {
                 MPI_Bcast(pd.dy_cos_quad[itau].data(), 2 * nquad * ns, MPI_DOUBLE, owner, MPI_COMM_WORLD);
                 MPI_Bcast(pd.dy_sin_quad[itau].data(), 2 * nquad * ns, MPI_DOUBLE, owner, MPI_COMM_WORLD);
@@ -846,12 +865,12 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
     const int ntk = static_cast<int>(target_ks.size());
     const int ntb = (input.max_target_bands > 0 && input.max_target_bands < nbands) ? input.max_target_bands : nbands;
     auto sidx = [&](int itk, int ib, int itau) -> std::size_t {
-        return (static_cast<std::size_t>(itk) * ntb + ib) * nfreq + itau;
+        return (static_cast<std::size_t>(itk) * ntb + ib) * ntau + itau;
     };
-    std::vector<double> sigc_det_pos(static_cast<std::size_t>(ntk) * ntb * nfreq, 0.0);
-    std::vector<double> sigc_det_neg(static_cast<std::size_t>(ntk) * ntb * nfreq, 0.0);
-    std::vector<double> sigc_comp_cos(static_cast<std::size_t>(ntk) * ntb * nfreq, 0.0);
-    std::vector<double> sigc_comp_sin(static_cast<std::size_t>(ntk) * ntb * nfreq, 0.0);
+    std::vector<double> sigc_det_pos(static_cast<std::size_t>(ntk) * ntb * ntau, 0.0);
+    std::vector<double> sigc_det_neg(static_cast<std::size_t>(ntk) * ntb * ntau, 0.0);
+    std::vector<double> sigc_comp_cos(static_cast<std::size_t>(ntk) * ntb * ntau, 0.0);
+    std::vector<double> sigc_comp_sin(static_cast<std::size_t>(ntk) * ntb * ntau, 0.0);
 
     const std::complex<double> one(1.0, 0.0), zero(0.0, 0.0);
     const char transT = 'T', transN = 'N';
@@ -859,7 +878,7 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
     const double inv_ns = 1.0 / static_cast<double>(ns);
 
     std::vector<std::complex<double>> WPhi_q(static_cast<std::size_t>(nquad) * nch);
-    std::vector<std::vector<std::complex<double>>> K_T(nfreq, std::vector<std::complex<double>>(static_cast<std::size_t>(nch) * nch));
+    std::vector<std::vector<std::complex<double>>> K_T(ntau, std::vector<std::complex<double>>(static_cast<std::size_t>(nch) * nch));
 
     for (int iq = 0; iq < nk; ++iq)
     {
@@ -878,9 +897,9 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
                 throw std::runtime_error("FE-GW: raw W_q file present without qpoint_coulomb_matrix_provider.");
             }
             std::vector<std::vector<std::complex<double>>> w_rows(
-                static_cast<std::size_t>(nfreq),
+                static_cast<std::size_t>(ntau),
                 std::vector<std::complex<double>>(static_cast<std::size_t>(nch) * nch));
-            for (int itau = 0; itau < nfreq; ++itau)
+            for (int itau = 0; itau < ntau; ++itau)
             {
                 const std::string fn = input.wc_dir + "/W_q_" + std::to_string(iq) + "_itau_" + std::to_string(itau) + ".bin";
                 std::ifstream ifs(fn, std::ios::binary);
@@ -901,7 +920,7 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
                 continue;
             }
             test_k.close();
-            for (int itau = 0; itau < nfreq; ++itau)
+            for (int itau = 0; itau < ntau; ++itau)
             {
                 const std::string fn = input.wc_dir + "/K_q_" + std::to_string(iq) + "_itau_" + std::to_string(itau) + ".bin";
                 std::ifstream ifs(fn, std::ios::binary);
@@ -933,7 +952,7 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
 
         bool q_contracted_on_gpu = false;
 #ifdef __DELTA_ST_HIP
-        if (sternheimer_fe_hip_enabled())
+        if (sternheimer_fe_hip_enabled() && tfg.beta_ha == 0.0 && ntau == nfreq)
         {
             std::vector<std::vector<std::complex<double>>> phase_G_vecs(static_cast<std::size_t>(ntk), std::vector<std::complex<double>>(nquad));
             std::vector<const std::complex<double>*> phase_G_ptrs(static_cast<std::size_t>(ntk));
@@ -1047,7 +1066,7 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
                        WPhi_q.data(), &nquad, M_f.data(), &nquad, &zero, X.data(), &nch);
 
                 std::vector<std::complex<double>> KX(static_cast<std::size_t>(nch) * tot_cols);
-                for (int itau = 0; itau < nfreq; ++itau)
+                for (int itau = 0; itau < ntau; ++itau)
                 {
                     zgemm_(&transN, &transN, &nch, &tot_cols, &nch, &one,
                            K_T[itau].data(), &nch, X.data(), &nch, &zero, KX.data(), &nch);
@@ -1063,8 +1082,26 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
                             for (int al = 0; al < nch; ++al)
                                 w_re += xa[al].real() * kxa[al].real() + xa[al].imag() * kxa[al].imag();
                             const double de = pp.f_energies_ha[a] - tfg.mu_ha;
-                            if (de > 0.0) acc_pos += std::exp(-de * tau) * w_re; // -(-exp(-de*tau)) = +exp
-                            else          acc_neg -= std::exp( de * tau) * w_re; // -(+exp( de*tau)) = -exp
+                            if (tfg.beta_ha > 0.0)
+                            {
+                                const double b = tfg.beta_ha;
+                                const double denom = 1.0 + std::exp(-b * std::abs(de));
+                                if (de >= 0.0)
+                                {
+                                    acc_pos += (std::exp(-de * tau) / denom) * w_re;
+                                    acc_neg -= (std::exp(-de * (b - tau)) / denom) * w_re;
+                                }
+                                else
+                                {
+                                    acc_pos += (std::exp(de * (b - tau)) / denom) * w_re;
+                                    acc_neg -= (std::exp(de * tau) / denom) * w_re;
+                                }
+                            }
+                            else
+                            {
+                                if (de > 0.0) acc_pos += std::exp(-de * tau) * w_re; // -(-exp(-de*tau)) = +exp
+                                else          acc_neg -= std::exp( de * tau) * w_re; // -(+exp( de*tau)) = -exp
+                            }
                         }
                         sigc_det_pos[sidx(itk, ib, itau)] += inv_nq * acc_pos;
                         sigc_det_neg[sidx(itk, ib, itau)] += inv_nq * acc_neg;
@@ -1094,7 +1131,7 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
                 std::vector<std::complex<double>> KV(static_cast<std::size_t>(nch) * tot_cols);
                 std::vector<std::complex<double>> U_buf(static_cast<std::size_t>(nch) * tot_cols);
 
-                for (int itau = 0; itau < nfreq; ++itau)
+                for (int itau = 0; itau < ntau; ++itau)
                 {
                     zgemm_(&transN, &transN, &nch, &tot_cols, &nch, &one,
                            K_T[itau].data(), &nch, V.data(), &nch, &zero, KV.data(), &nch);
@@ -1195,10 +1232,10 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
             for (int iw = 0; iw < nfreq; ++iw)
             {
                 double det_re = 0.0, det_im = 0.0, cmp_re = 0.0, cmp_im = 0.0;
-                for (int itau = 0; itau < nfreq; ++itau)
+                for (int itau = 0; itau < ntau; ++itau)
                 {
-                    const double c = tfg.cos_t2f[static_cast<std::size_t>(iw) * nfreq + itau];
-                    const double s = tfg.sin_t2f[static_cast<std::size_t>(iw) * nfreq + itau];
+                    const double c = tfg.cos_t2f[static_cast<std::size_t>(iw) * ntau + itau];
+                    const double s = tfg.sin_t2f[static_cast<std::size_t>(iw) * ntau + itau];
                     const double d_pos = sigc_det_pos[sidx(itk, ib, itau)];
                     const double d_neg = sigc_det_neg[sidx(itk, ib, itau)];
                     det_re += 0.5 * (d_pos + d_neg) * c;

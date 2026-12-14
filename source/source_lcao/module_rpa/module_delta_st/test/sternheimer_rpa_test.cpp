@@ -1193,3 +1193,28 @@ TEST(SternheimerRPA, SolveGMRESBatchMatchesIndependentScalarHistories)
         }
     }
 }
+
+TEST(SternheimerRPA, ReadFrequencyGridFileAllowsZeroOmegaWhenEnabled)
+{
+    const std::string filename = ::testing::TempDir() + "/sternheimer_frequency_grid_zero.dat";
+    {
+        std::ofstream out(filename.c_str());
+        out << "# bosonic Matsubara grid starting at nu_0 = 0\n";
+        out << "0.0 0.0\n";
+        out << "0.005969 0.01\n";
+        out << "3 0.011938 0.02\n";
+    }
+
+    EXPECT_THROW(ModuleRI::SternheimerRPA::read_frequency_grid_file(filename, 3, false),
+                 std::invalid_argument);
+
+    const auto grid = ModuleRI::SternheimerRPA::read_frequency_grid_file(filename, 3, true);
+    ASSERT_EQ(grid.omega_ha.size(), 3U);
+    ASSERT_EQ(grid.weights_ha.size(), 3U);
+    EXPECT_DOUBLE_EQ(grid.omega_ha[0], 0.0);
+    EXPECT_DOUBLE_EQ(grid.weights_ha[0], 0.0);
+    EXPECT_DOUBLE_EQ(grid.omega_ha[1], 0.005969);
+    EXPECT_DOUBLE_EQ(grid.omega_ha[2], 0.011938);
+
+    std::remove(filename.c_str());
+}

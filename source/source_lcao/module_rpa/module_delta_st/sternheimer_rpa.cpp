@@ -1611,7 +1611,8 @@ SternheimerRPA::FrequencyGrid SternheimerRPA::generate_greenx_minimax_frequency_
 }
 
 SternheimerRPA::FrequencyGrid SternheimerRPA::read_frequency_grid_file(const std::string& filename,
-                                                                       const int expected_size)
+                                                                       const int expected_size,
+                                                                       const bool allow_zero_omega)
 {
     if (expected_size <= 0)
     {
@@ -1673,10 +1674,17 @@ SternheimerRPA::FrequencyGrid SternheimerRPA::read_frequency_grid_file(const std
             omega_ha = columns[1];
             weight_ha = columns[2];
         }
-        if (omega_ha <= 0.0 || weight_ha <= 0.0)
+        const bool invalid_values = allow_zero_omega
+                                        ? (!std::isfinite(omega_ha) || !std::isfinite(weight_ha)
+                                           || omega_ha < 0.0 || weight_ha < 0.0)
+                                        : (!std::isfinite(omega_ha) || !std::isfinite(weight_ha)
+                                           || omega_ha <= 0.0 || weight_ha <= 0.0);
+        if (invalid_values)
         {
             throw std::invalid_argument("Sternheimer frequency grid file " + filename
-                                        + " requires positive omega_Ha and weight_Ha.");
+                                        + (allow_zero_omega
+                                               ? " requires non-negative omega_Ha and weight_Ha."
+                                               : " requires positive omega_Ha and weight_Ha."));
         }
 
         grid.omega_ha.push_back(omega_ha);
