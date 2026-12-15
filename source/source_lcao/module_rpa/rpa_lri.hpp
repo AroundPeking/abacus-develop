@@ -1078,8 +1078,14 @@ void RPA_LRI<T, Tdata>::postSCF(const UnitCell& ucell,
                                  "out_librpa_reader_version=1, and shrink ABFs.");
     }
 
+    const bool dump_exx = RpaLriDetail::debug_dump_exx_ao_enabled();
+    if (this->runtime.input.rpa_export_only)
+    {
+        RpaLriDetail::collective_require(mpi_comm_in, !dump_exx,
+                                         "rpa_export_only conflicts with ABACUS_DUMP_EXX_AO");
+    }
     this->cal_postSCF_exx(dm, mpi_comm_in, ucell, kv, orb, parav);
-    if (RpaLriDetail::debug_dump_exx_ao_enabled())
+    if (dump_exx)
     {
         const std::string file_name_exx
             = this->runtime.global_out_dir + "HexxR" + std::to_string(this->runtime.rank);
@@ -1094,12 +1100,23 @@ void RPA_LRI<T, Tdata>::postSCF(const UnitCell& ucell,
     std::cout << "rpa_pca_threshold: " << this->info.pca_threshold << std::endl;
     std::cout << "rpa_ccp_rmesh_times_cut: " << this->ccp_rmesh_times_cut << std::endl;
     std::cout << "rpa_ccp_rmesh_times_ewald: " << this->ccp_rmesh_times_ewald << std::endl;
-    std::cout << "rpa_lcao_exx(Ha): " << std::fixed << std::setprecision(15) << exx_cut_coulomb->Eexx / 2.0 << std::endl;
+    if (!this->runtime.input.rpa_export_only)
+    {
+        std::cout << "rpa_lcao_exx(Ha): " << std::fixed << std::setprecision(15)
+                  << exx_cut_coulomb->Eexx / 2.0 << std::endl;
+    }
+    else if (!this->runtime.rank)
+    {
+        std::cout << "rpa_export_only enabled. Skipped post-SCF EXX energy." << std::endl;
+    }
 
     std::cout << "etxc(Ha): " << std::fixed << std::setprecision(15) << pelec->f_en.etxc / 2.0 << std::endl;
     std::cout << "etot(Ha): " << std::fixed << std::setprecision(15) << pelec->f_en.etot / 2.0 << std::endl;
-    std::cout << "Etot_without_rpa(Ha): " << std::fixed << std::setprecision(15)
-              << (pelec->f_en.etot - pelec->f_en.etxc + exx_cut_coulomb->Eexx) / 2.0 << std::endl;
+    if (!this->runtime.input.rpa_export_only)
+    {
+        std::cout << "Etot_without_rpa(Ha): " << std::fixed << std::setprecision(15)
+                  << (pelec->f_en.etot - pelec->f_en.etxc + exx_cut_coulomb->Eexx) / 2.0 << std::endl;
+    }
     exx_cut_coulomb.reset();
     RpaLriDetail::trim_malloc_cache();
 
@@ -1161,17 +1178,9 @@ void RPA_LRI<T, Tdata>::cal_postSCF_exx(const module_dm::DensityMatrix<T, Tdata>
     this->p_kv = &kv;
     this->orb_cutoff_ = orb.cutoffs();
 
-    Mix_DMk_2D<T> mix_DMk_2D;
     this->use_spacegroup_symmetry_ = (this->runtime.input.nspin < 4 && ModuleSymmetry::Symmetry::symm_flag == 1);
-    if (this->use_spacegroup_symmetry_)
-        {mix_DMk_2D.set_nks(kv.get_nkstot_nospin() * (this->runtime.input.nspin == 2 ? 2 : 1));}
-    else
-        {mix_DMk_2D.set_nks(kv.get_nks());}
-
-    // The post-SCF density is only initialized through restart_all().  That
-    // path still needs a live mixing engine to initialize per-k-point state;
-    // no subsequent mixing step is performed here.
-    mix_DMk_2D.set_mixing_plain(0.0);
+    // The Coulomb export itself needs the irreducible sectors, even when
+    // the density and the post-SCF exchange energy are not requested.
     if (this->use_spacegroup_symmetry_)
     {
         const std::array<Tcell, Ndim> period = RI_Util::get_Born_vonKarmen_period(kv);
@@ -1179,18 +1188,29 @@ void RPA_LRI<T, Tdata>::cal_postSCF_exx(const module_dm::DensityMatrix<T, Tdata>
         this->symmetry_rotation_.find_irreducible_sector(ucell.symm, ucell.atoms, ucell.st, Rs, period, ucell.lat);
         // set Lmax of the rotation matrices to max(l_ao, l_abf), to support rotation under ABF
         this->symmetry_rotation_.set_abfs_Lmax(this->runtime.abfs_lmax);
-        this->symmetry_rotation_.cal_Ms(kv, ucell, parav, this->runtime.input.nspin);
-        mix_DMk_2D.mix(this->symmetry_rotation_.restore_dm(kv, dm.get_dmk_vec(), parav), true);
     }
-    else { mix_DMk_2D.mix(dm.get_dmk_vec(), true); }
-
-    const std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>> Ds
-        = RI_2D_Comm::split_m2D_ktoR<Tdata>(ucell,
-                                            kv,
-                                            mix_DMk_2D.get_DMk_out(),
-                                            parav,
-                                            this->runtime.input.nspin,
-                                            this->use_spacegroup_symmetry_);
+    std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>> Ds;
+    if (!this->runtime.input.rpa_export_only)
+    {
+        Mix_DMk_2D<T> mix_DMk_2D;
+        const int channels = this->runtime.input.nspin == 2 ? 2 : 1;
+        const int nks = this->use_spacegroup_symmetry_ ? kv.get_nkstot_nospin() * channels : kv.get_nks();
+        mix_DMk_2D.set_nks(nks);
+        // restart_all needs a live mixing engine even for the initial density.
+        mix_DMk_2D.set_mixing_plain(0.0);
+        if (this->use_spacegroup_symmetry_)
+        {
+            this->symmetry_rotation_.cal_Ms(kv, ucell, parav, this->runtime.input.nspin);
+            const auto restored = this->symmetry_rotation_.restore_dm(kv, dm.get_dmk_vec(), parav);
+            mix_DMk_2D.mix(restored, true);
+        }
+        else
+        {
+            mix_DMk_2D.mix(dm.get_dmk_vec(), true);
+        }
+        Ds = RI_2D_Comm::split_m2D_ktoR<Tdata>(
+            ucell, kv, mix_DMk_2D.get_DMk_out(), parav, this->runtime.input.nspin, this->use_spacegroup_symmetry_);
+    }
 
     // reserve exx_ccp_rmesh_times to calculate full Coulomb
     // Note: ccp_type=Hf and hybrid_alpha=1 were previously set on the global Exx_Info
@@ -1270,25 +1290,24 @@ void RPA_LRI<T, Tdata>::cal_postSCF_exx(const module_dm::DensityMatrix<T, Tdata>
 
     if (this->use_spacegroup_symmetry_)
     {
-        // Refresh the ABF-side spherical-harmonic rotation matrices after the auxiliary basis
-        // is finalized by `init_spencer()`. The earlier `cal_Ms()` call only guaranteed the AO
-        // rotation blocks needed for density-matrix restoration.
+        // Build the ABF-side rotations once init_spencer has finalized the basis.
         this->symmetry_rotation_.set_Cs_rotation(exx_cut_coulomb->get_abfs_nchis());
         this->symmetry_rotation_.cal_Ms(kv, ucell, parav, this->runtime.input.nspin);
     }
 
     // cal C and V for exx
     this->output_cut_coulomb_cs(ucell, exx_cut_coulomb.get());
-    // cal CVCD
-    if (this->use_spacegroup_symmetry_ && this->runtime.input.exx_symmetry_realspace)
+    if (!this->runtime.input.rpa_export_only)
     {
-        exx_cut_coulomb->cal_exx_elec(Ds, ucell, parav, &this->symmetry_rotation_);
+        if (this->use_spacegroup_symmetry_ && this->runtime.input.exx_symmetry_realspace)
+        {
+            exx_cut_coulomb->cal_exx_elec(Ds, ucell, parav, &this->symmetry_rotation_);
+        }
+        else
+        {
+            exx_cut_coulomb->cal_exx_elec(Ds, ucell, parav);
+        }
     }
-    else
-    {
-        exx_cut_coulomb->cal_exx_elec(Ds, ucell, parav);
-    }
-    // cout<<"postSCF_Eexx: "<<exx_lri_rpa.Eexx<<endl;
     ModuleBase::timer::end("RPA_LRI", "cal_postSCF_exx");
 }
 
@@ -1414,10 +1433,15 @@ void RPA_LRI<T, Tdata>::output_ewald_coulomb(const UnitCell& ucell, const K_Vect
     if (!exx_full_coulomb)
         exx_full_coulomb.reset(new Exx_LRI<double>(local_info, make_exx_lri_runtime()));
 
-    if (this->info.shrink_abfs_pca_thr >= 0.0)
-        exx_full_coulomb->init(mpi_comm, ucell, kv, orb, this->abfs_shrink);
-    else
-        exx_full_coulomb->init(mpi_comm, ucell, kv, orb, this->abfs);
+    const bool use_direct_2d_coulomb
+        = this->runtime.input.out_librpa_2d_coulomb_method == "direct_mixed_fourier";
+    const bool use_direct_3d_coulomb
+        = this->runtime.input.out_librpa_3d_coulomb_method == "direct_reciprocal";
+    const auto setup = (use_direct_2d_coulomb || use_direct_3d_coulomb)
+                           ? Exx_LRI<double>::CoulombSetup::DirectReciprocal
+                           : Exx_LRI<double>::CoulombSetup::RealSpace;
+    const auto& active_abfs = this->info.shrink_abfs_pca_thr >= 0.0 ? this->abfs_shrink : this->abfs;
+    exx_full_coulomb->init_with_abfs(mpi_comm, ucell, kv, orb, active_abfs, setup);
 
     const auto write_strict_2d_coulomb_head_sidecar = [&]() {
         if (this->info.ewald_dimension != 2 || this->runtime.rank != 0)
@@ -1461,10 +1485,6 @@ void RPA_LRI<T, Tdata>::output_ewald_coulomb(const UnitCell& ucell, const K_Vect
                   << std::endl;
     };
 
-    const bool use_direct_2d_coulomb
-        = this->runtime.input.out_librpa_2d_coulomb_method == "direct_mixed_fourier";
-    const bool use_direct_3d_coulomb
-        = this->runtime.input.out_librpa_3d_coulomb_method == "direct_reciprocal";
     if (use_direct_2d_coulomb || use_direct_3d_coulomb)
     {
         if (this->runtime.input.out_librpa_reader_version != 1)
@@ -1503,13 +1523,14 @@ void RPA_LRI<T, Tdata>::output_ewald_coulomb(const UnitCell& ucell, const K_Vect
                 ucell,
                 this->runtime.input.out_librpa_2d_direct_ecut,
                 this->runtime.input.out_librpa_2d_direct_kz_order,
-                this->runtime.input.out_librpa_2d_direct_gamma_order);
+                this->runtime.input.out_librpa_2d_direct_gamma_order,
+                this->runtime.input.rpa_outdir);
             write_strict_2d_coulomb_head_sidecar();
         }
         else
         {
             ewald_object->second.evq.output_direct_3d_coulomb(
-                ucell, this->runtime.input.out_librpa_3d_direct_ecut);
+                ucell, this->runtime.input.out_librpa_3d_direct_ecut, this->runtime.input.rpa_outdir);
         }
 
         exx_full_coulomb.reset();

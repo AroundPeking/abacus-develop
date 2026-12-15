@@ -3790,6 +3790,14 @@ parameters:
     default_value: "False"
     unit: ""
     availability: ""
+  - name: rpa_export_only
+    category: Output information
+    type: Boolean
+    description: |
+      Write the LibRPA v1 inputs without evaluating the post-SCF exact-exchange energy. This omits rpa_lcao_exx and Etot_without_rpa. SCF exchange and the exported RI coefficients and Coulomb matrices are unchanged. Requires basis_type=lcao, rpa=1 and out_librpa_reader_version=1. Incompatible with the ABACUS_DUMP_EXX_AO diagnostic.
+    default_value: "False"
+    unit: ""
+    availability: basis_type==lcao and rpa==true and out_librpa_reader_version==1
   - name: out_librpa_reader_version
     category: Output information
     type: Integer

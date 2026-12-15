@@ -492,6 +492,7 @@ struct Input_para
     std::vector<int> cal_symm_repr = {0, 3}; ///< output the symmetry representation matrix
     bool restart_save = false;               ///< restart //Peize Lin add 2020-04-04
     bool rpa = false;                        ///< rpa calculation
+    bool rpa_export_only = false;            ///< skip the post-SCF EXX diagnostic in LibRPA v1 export
     bool rpa_out_vel = false;                ///< whether to output velocity matrix for librpa
     std::string rpa_outdir = "OUT.librpa";   ///< output directory for librpa
     std::vector<int> out_pchg = {};          ///< specify the bands to be calculated for partial charge

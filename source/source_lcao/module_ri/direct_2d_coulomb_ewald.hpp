@@ -12,7 +12,8 @@ template <typename Tdata>
 void Ewald_Vq<Tdata>::output_direct_2d_coulomb(const UnitCell& ucell,
                                                const double ecut_ry,
                                                const int kz_order,
-                                               const int gamma_order)
+                                               const int gamma_order,
+                                               const std::string& output_dir)
 {
     if (this->ewald_dimension != 2)
     {
@@ -160,8 +161,8 @@ void Ewald_Vq<Tdata>::output_direct_2d_coulomb(const UnitCell& ucell,
         }
         std::ostringstream stem;
         stem << "direct_2d_coulomb_iq" << iq;
-        Direct2dCoulomb::write_reader_v1(
-            result.matrix, atom_naux, iq + 1, mpi_rank, "v1_coulomb_full_iq_");
+        const std::string prefix = output_dir + "v1_coulomb_full_iq_";
+        Direct2dCoulomb::write_reader_v1(result.matrix, atom_naux, iq + 1, mpi_rank, prefix);
 #ifdef VERSION
         const std::string build_version = VERSION;
 #else
@@ -205,7 +206,7 @@ void Ewald_Vq<Tdata>::output_direct_2d_coulomb(const UnitCell& ucell,
             static_cast<int>(q_outputs.size()),
             basis.size(),
             source_revision};
-        const std::string filename = "librpa_2d_coulomb_method.dat";
+        const std::string filename = output_dir + "librpa_2d_coulomb_method.dat";
         std::ofstream output(filename, std::ios::out | std::ios::trunc);
         if (!output.good())
         {

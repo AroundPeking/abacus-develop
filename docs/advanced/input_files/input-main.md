@@ -204,6 +204,7 @@
     - [out\_element\_info](#out_element_info)
     - [restart\_save](#restart_save)
     - [rpa](#rpa)
+    - [rpa\_export\_only](#rpa_export_only)
     - [out\_librpa\_reader\_version](#out_librpa_reader_version)
     - [out\_librpa\_abf\_overlap](#out_librpa_abf_overlap)
     - [out\_pchg](#out_pchg)
@@ -2436,6 +2437,13 @@
 - **Description**: Generate output files used in rpa calculations.
 
   > Note: If symmetry is set to 1, additional files containing the necessary information for exploiting symmetry in the subsequent rpa calculation will be output: irreducible_sector.txt, symrot_k.txt and symrot_R.txt.
+- **Default**: False
+
+### rpa_export_only
+
+- **Type**: Boolean
+- **Availability**: *[`basis_type`](#basis_type)==lcao and [`rpa`](#rpa)==true and [`out_librpa_reader_version`](#out_librpa_reader_version)==1*
+- **Description**: Write the LibRPA v1 inputs without evaluating the post-SCF exact-exchange energy. This omits rpa_lcao_exx and Etot_without_rpa. SCF exchange and the exported RI coefficients and Coulomb matrices are unchanged. Requires basis_type=lcao, rpa=1 and out_librpa_reader_version=1. Incompatible with the ABACUS_DUMP_EXX_AO diagnostic.
 - **Default**: False
 
 ### out_librpa_reader_version

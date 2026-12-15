@@ -103,6 +103,13 @@ public:
 		const K_Vectors &kv_in,
 		const LCAO_Orbitals& orb,
 		const std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>>& abfs_in);
+    enum class CoulombSetup { RealSpace, DirectReciprocal };
+    void init_with_abfs(const MPI_Comm& mpi_comm_in,
+                        const UnitCell& ucell,
+                        const K_Vectors& kv_in,
+                        const LCAO_Orbitals& orb,
+                        const std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>>& abfs_in,
+                        CoulombSetup setup);
     void init_spencer(const MPI_Comm& mpi_comm_in,
                       const UnitCell& ucell,
                       const K_Vectors& kv_in,

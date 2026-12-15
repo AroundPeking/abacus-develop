@@ -11,7 +11,8 @@
 
 template <typename Tdata>
 void Ewald_Vq<Tdata>::output_direct_3d_coulomb(const UnitCell& ucell,
-                                               const double ecut_ry)
+                                               const double ecut_ry,
+                                               const std::string& output_dir)
 {
     if (this->ewald_dimension != 3)
     {
@@ -142,8 +143,8 @@ void Ewald_Vq<Tdata>::output_direct_3d_coulomb(const UnitCell& ucell,
         const auto result = Direct2dCoulomb::build_coulomb_matrix(
             basis, points, ucell.omega, alpha, chi, is_gamma);
 
-        Direct2dCoulomb::write_reader_v1(
-            result.matrix, atom_naux, iq + 1, mpi_rank, "v1_coulomb_full_iq_");
+        const std::string prefix = output_dir + "v1_coulomb_full_iq_";
+        Direct2dCoulomb::write_reader_v1(result.matrix, atom_naux, iq + 1, mpi_rank, prefix);
         std::ostringstream stem;
         stem << "direct_3d_coulomb_iq" << iq;
 #ifdef VERSION
@@ -185,7 +186,7 @@ void Ewald_Vq<Tdata>::output_direct_3d_coulomb(const UnitCell& ucell,
             static_cast<int>(q_outputs.size()),
             basis.size(),
             source_revision};
-        const std::string filename = "librpa_3d_coulomb_method.dat";
+        const std::string filename = output_dir + "librpa_3d_coulomb_method.dat";
         std::ofstream output(filename, std::ios::out | std::ios::trunc);
         if (!output.good())
         {

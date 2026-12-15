@@ -81,21 +81,12 @@ void Ewald_Vq<Tdata>::init(const UnitCell& ucell,
     ModuleBase::TITLE("Ewald_Vq", "init");
     ModuleBase::timer::start("Ewald_Vq", "init");
 
-    this->mpi_comm = mpi_comm_in;
-    this->p_kv = kv_in;
-    this->nks0 = this->p_kv->get_nkstot_nospin();
-    this->kvec_c.resize(this->nks0);
+    this->init_reciprocal(ucell, mpi_comm_in, kv_in, abfs_in, coulomb_param_in,
+                          ewald_dimension_in, abfs_old_to_new);
     this->ccp_rmesh_times = ccp_rmesh_times_in;
     this->exact_ccp_rmesh_times = exact_ccp_rmesh_times_in;
     this->ewald_lambda = ewald_lambda_in;
     this->tail_mode = EwaldVqDetail::parse_tail_mode(GlobalC::exx_info.info_ri.ewald_tail_check);
-    this->coulomb_param = coulomb_param_in;
-    this->ewald_dimension = ewald_dimension_in;
-    if (this->ewald_dimension != 2 && this->ewald_dimension != 3)
-    {
-        ModuleBase::WARNING_QUIT("Ewald_Vq::init", "ewald_dimension must be 2 or 3");
-    }
-
     this->g_lcaos = this->init_gauss(lcaos_in);
     this->g_abfs = this->init_gauss(abfs_in);
     this->g_abfs_ccp = Conv_Coulomb_Pot_K::cal_orbs_ccp(this->g_abfs,
@@ -128,6 +119,53 @@ void Ewald_Vq<Tdata>::init(const UnitCell& ucell,
                                                    this->s_second_moment[T][N]);
         }
     }
+    this->lcaos_rcut = Exx_Abfs::Construct_Orbs::get_Rcut(lcaos_in);
+    this->abfs_rcut = Exx_Abfs::Construct_Orbs::get_Rcut(abfs_in);
+    this->g_lcaos_rcut = Exx_Abfs::Construct_Orbs::get_Rcut(this->g_lcaos);
+    this->g_abfs_rcut = Exx_Abfs::Construct_Orbs::get_Rcut(this->g_abfs);
+    this->g_abfs_ccp_rcut = Exx_Abfs::Construct_Orbs::get_Rcut(this->g_abfs_ccp);
+
+    this->cv
+        .set_orbitals(ucell,
+                      orb,
+                      this->g_lcaos,
+                      this->g_abfs,
+                      this->g_abfs_ccp,
+                      kmesh_times_in,
+                      MGT_in,
+                      false,
+                      abfs_old_to_new);
+    this->gaunt.create(MGT_in->Gaunt_Coefficients.getBound1(),
+                       MGT_in->Gaunt_Coefficients.getBound2(),
+                       MGT_in->Gaunt_Coefficients.getBound3());
+    this->gaunt = MGT_in->Gaunt_Coefficients;
+
+    this->atoms_vec.resize(ucell.nat);
+    std::iota(this->atoms_vec.begin(), this->atoms_vec.end(), 0);
+    ModuleBase::timer::end("Ewald_Vq", "init");
+}
+
+template <typename Tdata>
+void Ewald_Vq<Tdata>::init_reciprocal(
+    const UnitCell& ucell,
+    const MPI_Comm& mpi_comm_in,
+    const K_Vectors* kv_in,
+    const std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>>& abfs_in,
+    const std::map<Conv_Coulomb_Pot_K::Coulomb_Type, std::vector<std::map<std::string, std::string>>>& coulomb_param_in,
+    int ewald_dimension_in,
+    const ModuleBase::Element_Basis_Index::IndexPermutation& abfs_old_to_new)
+{
+    this->mpi_comm = mpi_comm_in;
+    this->p_kv = kv_in;
+    this->nks0 = this->p_kv->get_nkstot_nospin();
+    this->kvec_c.resize(this->nks0);
+    this->coulomb_param = coulomb_param_in;
+    this->ewald_dimension = ewald_dimension_in;
+    if (this->ewald_dimension != 2 && this->ewald_dimension != 3)
+    {
+        ModuleBase::WARNING_QUIT("Ewald_Vq::init", "ewald_dimension must be 2 or 3");
+    }
+
     this->abfs = abfs_in;
     this->abfs_Lmax = 0;
     for (const auto& type_orbs : abfs_in)
@@ -148,32 +186,9 @@ void Ewald_Vq<Tdata>::init(const UnitCell& ucell,
             }
         }
     }
-    this->lcaos_rcut = Exx_Abfs::Construct_Orbs::get_Rcut(lcaos_in);
-    this->abfs_rcut = Exx_Abfs::Construct_Orbs::get_Rcut(abfs_in);
-    this->g_lcaos_rcut = Exx_Abfs::Construct_Orbs::get_Rcut(this->g_lcaos);
-    this->g_abfs_rcut = Exx_Abfs::Construct_Orbs::get_Rcut(this->g_abfs);
-    this->g_abfs_ccp_rcut = Exx_Abfs::Construct_Orbs::get_Rcut(this->g_abfs_ccp);
-
     const ModuleBase::Element_Basis_Index::Range range_abfs = ModuleBase::Element_Basis_Index::construct_range(abfs_in);
     this->index_abfs = ModuleBase::Element_Basis_Index::construct_index(range_abfs, abfs_old_to_new);
 
-    this->cv
-        .set_orbitals(ucell,
-                      orb,
-                      this->g_lcaos,
-                      this->g_abfs,
-                      this->g_abfs_ccp,
-                      kmesh_times_in,
-                      MGT_in,
-                      false,
-                      abfs_old_to_new);
-    this->gaunt.create(MGT_in->Gaunt_Coefficients.getBound1(),
-                       MGT_in->Gaunt_Coefficients.getBound2(),
-                       MGT_in->Gaunt_Coefficients.getBound3());
-    this->gaunt = MGT_in->Gaunt_Coefficients;
-
-    this->atoms_vec.resize(ucell.nat);
-    std::iota(this->atoms_vec.begin(), this->atoms_vec.end(), 0);
     this->nmp = {this->p_kv->nmp[0], this->p_kv->nmp[1], this->p_kv->nmp[2]};
     if (this->ewald_dimension == 2)
     {
@@ -204,8 +219,6 @@ void Ewald_Vq<Tdata>::init(const UnitCell& ucell,
             ModuleBase::WARNING_QUIT("Ewald_Vq::init", "2D Ewald force/stress derivatives are not implemented");
         }
     }
-
-    ModuleBase::timer::end("Ewald_Vq", "init");
 }
 
 template <typename Tdata>

@@ -127,6 +127,30 @@ TEST_F(InputTest, MolecularCoulombReaderRejectsOrphanAOPotentialFile)
                 testing::HasSubstr("requires sternheimer_molecular_coulomb isolated_ri"));
 }
 
+TEST_F(InputTest, RpaExportOnlyRequiresLcaoReaderV1)
+{
+    ModuleIO::ReadInput readinput(0);
+    auto it = find_label("rpa_export_only", readinput.input_lists);
+    ASSERT_NE(it, readinput.input_lists.end());
+    Parameter export_param;
+    EXPECT_FALSE(export_param.input.rpa_export_only);
+    it->second.str_values = {"1"};
+    it->second.read_value(it->second, export_param);
+    EXPECT_TRUE(export_param.input.rpa_export_only);
+    export_param.input.basis_type = "lcao";
+    export_param.input.rpa = true;
+    export_param.input.out_librpa_reader_version = 1;
+    it->second.check_value(it->second, export_param);
+    export_param.input.rpa = false;
+    EXPECT_EXIT(it->second.check_value(it->second, export_param), ::testing::ExitedWithCode(1), "");
+    export_param.input.rpa = true;
+    export_param.input.out_librpa_reader_version = 0;
+    EXPECT_EXIT(it->second.check_value(it->second, export_param), ::testing::ExitedWithCode(1), "");
+    export_param.input.out_librpa_reader_version = 1;
+    export_param.input.basis_type = "pw";
+    EXPECT_EXIT(it->second.check_value(it->second, export_param), ::testing::ExitedWithCode(1), "");
+}
+
 TEST_F(InputTest, Item_test)
 {
     ModuleIO::ReadInput readinput(0);

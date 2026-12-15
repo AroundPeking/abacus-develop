@@ -33,6 +33,9 @@ public:
 	LRI_CV();
 	~LRI_CV();
 
+    void set_abfs_index(const std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>>& abfs_in,
+                        const ModuleBase::Element_Basis_Index::IndexPermutation& abfs_old_to_new);
+
 	void set_orbitals(
 		const UnitCell &ucell,
         const LCAO_Orbitals& orb,

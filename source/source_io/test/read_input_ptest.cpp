@@ -375,6 +375,7 @@ TEST_F(InputParaTest, ParaRead)
     EXPECT_EQ(param.inp.occ_mat_ctrl, 0);
     EXPECT_FALSE(param.inp.dft_plus_dmft);
     EXPECT_FALSE(param.inp.rpa);
+    EXPECT_FALSE(param.inp.rpa_export_only);
     EXPECT_FALSE(param.inp.rpa_out_vel);
     EXPECT_EQ(param.inp.rpa_outdir, "OUT.librpa/");
     EXPECT_EQ(param.inp.imp_sol, 0);

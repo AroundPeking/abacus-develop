@@ -1234,6 +1234,18 @@ void Exx_LRI<Tdata>::init(const MPI_Comm &mpi_comm_in,
 						  const LCAO_Orbitals& orb,
 						  const std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>>& abfs_in)
 {
+    this->init_with_abfs(mpi_comm_in, ucell, kv_in, orb, abfs_in, CoulombSetup::RealSpace);
+}
+
+template <typename Tdata>
+void Exx_LRI<Tdata>::init_with_abfs(
+    const MPI_Comm& mpi_comm_in,
+    const UnitCell& ucell,
+    const K_Vectors& kv_in,
+    const LCAO_Orbitals& orb,
+    const std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>>& abfs_in,
+    const CoulombSetup setup)
+{
 	ModuleBase::TITLE("Exx_LRI","init");
 	ModuleBase::timer::start("Exx_LRI", "init");
 
@@ -1288,6 +1300,20 @@ void Exx_LRI<Tdata>::init(const MPI_Comm &mpi_comm_in,
 	            std::cout << std::endl;
 	        }
 	    }
+
+    if (setup == CoulombSetup::DirectReciprocal)
+    {
+        // Keep the same filtered ABFs, permutation and singularity parameters
+        // as the Ewald route. Neither real-space C/V nor Gaussian tables are read.
+        const auto method = Conv_Coulomb_Pot_K::Coulomb_Method::Ewald;
+        const auto& parameters = this->coulomb_settings.at(method).second;
+        auto& object = this->exx_objs[method];
+        object.evq.init_reciprocal(ucell, mpi_comm_in, this->p_kv, this->abfs, parameters,
+                                   this->info.ewald_dimension, this->abfs_old_to_new_per_type);
+        object.cv.set_abfs_index(this->abfs, this->abfs_old_to_new_per_type);
+        ModuleBase::timer::end("Exx_LRI", "init");
+        return;
+    }
 
 		this->MGT = std::make_shared<ORB_gaunt_table>();
 		for(const auto &settings_list : this->coulomb_settings)

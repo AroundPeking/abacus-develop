@@ -1506,6 +1506,30 @@ If EXX(exact exchange) is calculated (i.e. dft_fuctional==hse/hf/pbe0/scan0 or r
         this->add_item(item);
     }
     {
+        Input_Item item("rpa_export_only");
+        item.annotation = "skip the post-SCF exact-exchange diagnostic during LibRPA v1 export";
+        item.category = "Output information";
+        item.type = "Boolean";
+        item.description = "Write the LibRPA v1 inputs without evaluating the post-SCF exact-exchange "
+                           "energy. This omits rpa_lcao_exx and Etot_without_rpa. SCF exchange and "
+                           "the exported RI coefficients and Coulomb matrices are unchanged. Requires "
+                           "basis_type=lcao, rpa=1 and out_librpa_reader_version=1. Incompatible with "
+                           "the ABACUS_DUMP_EXX_AO diagnostic.";
+        item.default_value = "False";
+        item.unit = "";
+        item.set_availability("basis_type==lcao and rpa==true and out_librpa_reader_version==1");
+        read_sync_bool(input.rpa_export_only);
+        item.check_value = [](const Input_Item&, const Parameter& para) {
+            if (para.input.rpa_export_only &&
+                (para.input.basis_type != "lcao" || !para.input.rpa || para.input.out_librpa_reader_version != 1))
+            {
+                ModuleBase::WARNING_QUIT("INPUT", "rpa_export_only requires basis_type=lcao, rpa=1 "
+                                                  "and out_librpa_reader_version=1.");
+            }
+        };
+        this->add_item(item);
+    }
+    {
         Input_Item item("rpa_out_vel");
         item.annotation = "whether to output velocity matrix for librpa";
         item.category = "Output information";

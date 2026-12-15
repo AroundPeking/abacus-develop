@@ -36,6 +36,15 @@ LRI_CV<Tdata>::~LRI_CV()
 }
 
 
+template <typename Tdata>
+void LRI_CV<Tdata>::set_abfs_index(
+    const std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>>& abfs_in,
+    const ModuleBase::Element_Basis_Index::IndexPermutation& abfs_old_to_new)
+{
+    const auto range = ModuleBase::Element_Basis_Index::construct_range(abfs_in);
+    this->index_abfs = ModuleBase::Element_Basis_Index::construct_index(range, abfs_old_to_new);
+}
+
 template<typename Tdata>
 void LRI_CV<Tdata>::set_orbitals(
 	const UnitCell &ucell,
@@ -62,9 +71,7 @@ void LRI_CV<Tdata>::set_orbitals(
 		range_lcaos = ModuleBase::Element_Basis_Index::construct_range( lcaos );
 	this->index_lcaos = ModuleBase::Element_Basis_Index::construct_index( range_lcaos );
 
-	const ModuleBase::Element_Basis_Index::Range
-		range_abfs = ModuleBase::Element_Basis_Index::construct_range( abfs );
-	this->index_abfs = ModuleBase::Element_Basis_Index::construct_index( range_abfs, abfs_old_to_new );
+    this->set_abfs_index(this->abfs, abfs_old_to_new);
 
 	this->m_abfs_abfs.MGT = this->m_abfslcaos_lcaos.MGT = MGT;
     this->m_abfs_abfs.init(
