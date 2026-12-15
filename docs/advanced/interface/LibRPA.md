@@ -32,6 +32,28 @@ configuration, possibly combined with time reversal. For an on/off comparison,
 use a common converged density and keep the structure, basis, k mesh and
 numerical thresholds fixed.
 
+## Export-only runs and direct Coulomb matrices
+
+For LCAO runs with `rpa 1` and `out_librpa_reader_version 1`, add
+`rpa_export_only 1` if LibRPA will compute exchange. This skips the extra
+post-SCF exchange energy and density reconstruction. The SCF functional,
+cut Coulomb blocks, RI coefficients and full Coulomb matrices are unchanged.
+Keep the default `rpa_export_only 0` for `rpa_lcao_exx`, `Etot_without_rpa`
+or the `ABACUS_DUMP_EXX_AO` diagnostic.
+
+The direct 2D and 3D methods write `v1_coulomb_full_iq_*_rank*.dat` and
+the method metadata to `rpa_outdir` (default `OUT.librpa/`). Update scripts
+that previously collected these files from the working directory.
+Per-q diagnostic JSON files remain in the working directory. Direct export
+skips the real-space and Gaussian tables used only by the Ewald split.
+
+In an OpenMP build with MKL, allocate `OMP_NUM_THREADS` cores per MPI rank.
+When MKL normally uses one thread, a large standalone Hermitian rank-k
+update can temporarily use the rank's OpenMP thread budget. The change is
+local to the calling thread and is restored after the update. Calls inside
+active OpenMP regions keep the existing MKL setting. Use `OMP_NUM_THREADS=1`
+and `MKL_NUM_THREADS=1` for a single-thread reference.
+
 ## Common symmetry operation block in `stru_out`
 
 The existing physical lattice/position units and spatial `row` convention

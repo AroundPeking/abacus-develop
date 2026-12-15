@@ -13,10 +13,43 @@
 #include <sstream>
 #include <stdexcept>
 
+#if defined(__MKL) && defined(_OPENMP)
+#include <mkl_service.h>
+#include <omp.h>
+#endif
+
 namespace Direct2dCoulomb
 {
 namespace
 {
+// The preceding OpenMP loop has joined. A single large HERK can reuse
+// its team even when inner BLAS calls elsewhere are kept serial.
+void contract_gram_rows(const std::vector<std::complex<double>>& rows,
+                        const int npoints,
+                        DenseMatrix& matrix)
+{
+    const int n = static_cast<int>(matrix.dimension);
+#if defined(__MKL) && defined(_OPENMP)
+    // Leave small matrices, nested calls and threaded BLAS settings alone.
+    const int workers = omp_get_max_threads();
+    const double work = static_cast<double>(n) * n * npoints;
+    const bool use_team = workers > 1 && !omp_in_parallel() && n >= 128 && work >= 1.0e8
+                          && mkl_get_max_threads() == 1;
+    int previous = 0;
+    if (use_team)
+    {
+        previous = mkl_set_num_threads_local(workers);
+    }
+#endif
+    LapackConnector::herk('U', 'N', n, npoints, 1.0, rows.data(), npoints, 0.0, matrix.values.data(), n);
+#if defined(__MKL) && defined(_OPENMP)
+    if (use_team)
+    {
+        mkl_set_num_threads_local(previous);
+    }
+#endif
+}
+
 double column_norm(const ModuleBase::Matrix3& matrix, const int column)
 {
     if (column == 0)
@@ -617,16 +650,7 @@ Result build_coulomb_matrix(const std::vector<BasisFunction>& basis,
                 gram_rows[basis[ib].global_index * ng + ig] = scale * std::conj(rho[ib]);
             }
         }
-        LapackConnector::herk('U',
-                              'N',
-                              static_cast<int>(dimension),
-                              static_cast<int>(ng),
-                              1.0,
-                              gram_rows.data(),
-                              static_cast<int>(ng),
-                              0.0,
-                              result.matrix.values.data(),
-                              static_cast<int>(dimension));
+        contract_gram_rows(gram_rows, static_cast<int>(ng), result.matrix);
         for (std::size_t row = 0; row < dimension; ++row)
         {
             result.matrix(row, row) = {result.matrix(row, row).real(), 0.0};
@@ -722,16 +746,7 @@ Result build_gram_matrix(const std::vector<BasisFunction>& basis,
             gram_rows[basis[ib].global_index * npoints + ipoint] = scale * std::conj(rho[ib]);
         }
     }
-    LapackConnector::herk('U',
-                          'N',
-                          static_cast<int>(dimension),
-                          static_cast<int>(npoints),
-                          1.0,
-                          gram_rows.data(),
-                          static_cast<int>(npoints),
-                          0.0,
-                          result.matrix.values.data(),
-                          static_cast<int>(dimension));
+    contract_gram_rows(gram_rows, static_cast<int>(npoints), result.matrix);
     for (std::size_t row = 0; row < dimension; ++row)
     {
         result.matrix(row, row) = {result.matrix(row, row).real(), 0.0};
