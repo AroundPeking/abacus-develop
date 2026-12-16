@@ -45,7 +45,7 @@ add_executable(
   ../direct_2d_coulomb.cpp
 )
 target_include_directories(MODULE_RI_direct_2d_coulomb_test PRIVATE ${CMAKE_SOURCE_DIR}/source)
-target_link_libraries(MODULE_RI_direct_2d_coulomb_test PRIVATE base ${math_libs} device parameter)
+target_link_libraries(MODULE_RI_direct_2d_coulomb_test PRIVATE base abacus::linalg_libs device parameter)
 install(TARGETS MODULE_RI_direct_2d_coulomb_test DESTINATION ${CMAKE_BINARY_DIR}/tests)
 add_test(
   NAME MODULE_RI_direct_2d_coulomb_test
@@ -58,7 +58,7 @@ add_executable(
   ../direct_2d_coulomb.cpp
 )
 target_include_directories(MODULE_RI_direct_3d_coulomb_test PRIVATE ${CMAKE_SOURCE_DIR}/source)
-target_link_libraries(MODULE_RI_direct_3d_coulomb_test PRIVATE base ${math_libs} device parameter)
+target_link_libraries(MODULE_RI_direct_3d_coulomb_test PRIVATE base abacus::linalg_libs device parameter)
 install(TARGETS MODULE_RI_direct_3d_coulomb_test DESTINATION ${CMAKE_BINARY_DIR}/tests)
 add_test(
   NAME MODULE_RI_direct_3d_coulomb_test
@@ -72,6 +72,30 @@ if(ENABLE_MPI)
   add_test(
     NAME MODULE_RI_ewald_mpi_distribution_test_parallel
     COMMAND mpirun -np 4 ./MODULE_RI_ewald_mpi_distribution_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+  )
+
+  add_executable(
+    MODULE_RI_direct_coulomb_mpi_test
+    direct_coulomb_mpi_test.cpp
+    ../direct_2d_coulomb.cpp
+  )
+  target_include_directories(MODULE_RI_direct_coulomb_mpi_test PRIVATE ${CMAKE_SOURCE_DIR}/source)
+  target_link_libraries(MODULE_RI_direct_coulomb_mpi_test PRIVATE base abacus::linalg_libs device parameter)
+  install(TARGETS MODULE_RI_direct_coulomb_mpi_test DESTINATION ${CMAKE_BINARY_DIR}/tests)
+  add_test(
+    NAME MODULE_RI_direct_coulomb_mpi_test_np1
+    COMMAND mpirun -np 1 ./MODULE_RI_direct_coulomb_mpi_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+  )
+  add_test(
+    NAME MODULE_RI_direct_coulomb_mpi_test_np2
+    COMMAND mpirun -np 2 ./MODULE_RI_direct_coulomb_mpi_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+  )
+  add_test(
+    NAME MODULE_RI_direct_coulomb_mpi_test_np4
+    COMMAND mpirun -np 4 ./MODULE_RI_direct_coulomb_mpi_test
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
   )
 endif()

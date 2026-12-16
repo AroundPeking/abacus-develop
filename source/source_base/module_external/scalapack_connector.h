@@ -107,6 +107,12 @@ extern "C"
 		std::complex<double>* alpha , std::complex<double>* a , int* ia , int* ja , int* desca ,
 		std::complex<double>* b , int* ib , int* jb , int* descb ,
 		std::complex<double>* beta ,  std::complex<double>* c , int* ic , int* jc , int* descc );
+	void pzherk_(const char* uplo, const char* trans,
+		const int* n, const int* k,
+		const double* alpha,
+		const std::complex<double>* a, const int* ia, const int* ja, const int* desca,
+		const double* beta,
+		std::complex<double>* c, const int* ic, const int* jc, const int* descc);
 	void pzgetrf_(
 		const int *M, const int *N, 
 		std::complex<double> *A, const int *IA, const int *JA, const int *DESCA,
@@ -528,6 +534,25 @@ public:
 		&isrc,
 		&isrc,
 		desc);
+	}
+
+	static inline
+	void herk(const char uplo,
+		const char trans,
+		const int n,
+		const int k,
+		const double alpha,
+		const std::complex<double>* a,
+		const int ia,
+		const int ja,
+		const int* desca,
+		const double beta,
+		std::complex<double>* c,
+		const int ic,
+		const int jc,
+		const int* descc)
+	{
+		pzherk_(&uplo, &trans, &n, &k, &alpha, a, &ia, &ja, desca, &beta, c, &ic, &jc, descc);
 	}
 };
 

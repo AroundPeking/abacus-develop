@@ -123,6 +123,70 @@ void Ewald_Vq<Tdata>::output_direct_3d_coulomb(const UnitCell& ucell,
                   << this->nks0 << "-point full-q mesh." << std::endl;
     }
 
+#ifdef __MPI
+    constexpr int preferred_block_size = 64;
+    constexpr std::size_t panel_cols = 4096;
+    Direct2dCoulomb::DistributedResult result;
+    Direct2dCoulomb::init_distributed_matrix(
+        result.matrix, basis.size(), this->mpi_comm, preferred_block_size);
+    const std::string prefix = output_dir + "v1_coulomb_full_iq_";
+#ifdef VERSION
+    const std::string build_version = VERSION;
+#else
+    const std::string build_version = "unknown";
+#endif
+    for (std::size_t requested = 0; requested < q_outputs.size(); ++requested)
+    {
+        const auto& q_output = q_outputs[requested];
+        const int iq = q_output.reader_iq;
+        const bool is_gamma = q_output.q_cart.norm2() <= 1.0e-20;
+        const auto points = Direct2dCoulomb::enumerate_reciprocal_points(
+            ucell.G, q_output.q_direct, ucell.tpiba, ecut_ry);
+        if (points.empty())
+        {
+            throw std::runtime_error(
+                "Direct reciprocal Coulomb cutoff retained no reciprocal vectors.");
+        }
+        Direct2dCoulomb::build_coulomb_matrix_distributed(
+            result,
+            basis,
+            points,
+            ucell.omega,
+            alpha,
+            chi,
+            is_gamma,
+            this->mpi_comm,
+            preferred_block_size,
+            panel_cols);
+
+        Direct2dCoulomb::write_reader_v1_distributed(result.matrix, atom_naux, iq + 1, prefix);
+        if (mpi_rank == 0)
+        {
+            std::ostringstream stem;
+            stem << "direct_3d_coulomb_iq" << iq;
+            const Direct2dCoulomb::Metadata metadata{iq,
+                                                      q_output.q_direct,
+                                                      q_output.q_cart,
+                                                      ecut_ry,
+                                                      alpha,
+                                                      chi,
+                                                      0,
+                                                      mpi_size,
+                                                      build_version};
+            Direct2dCoulomb::write_distributed_metadata(result, metadata, stem.str() + ".json");
+            std::cout << "Direct reciprocal Coulomb diagnostic: iq=" << iq
+                      << " full_iq=" << q_output.full_iq
+                      << " dimension=" << this->ewald_dimension
+                      << " naux=" << result.matrix.dimension
+                      << " regular_g_count=" << result.regular_g_count
+                      << " ecut_ry=" << ecut_ry
+                      << " hermitian_residual=" << result.hermitian_residual
+                      << " peak_local_mb=" << result.peak_local_mb
+                      << " elapsed_seconds=" << result.elapsed_seconds
+                      << std::endl;
+        }
+    }
+#else
     for (std::size_t requested = 0; requested < q_outputs.size(); ++requested)
     {
         const int owner = static_cast<int>(requested % static_cast<std::size_t>(mpi_size));
@@ -172,6 +236,7 @@ void Ewald_Vq<Tdata>::output_direct_3d_coulomb(const UnitCell& ucell,
                   << " elapsed_seconds=" << result.elapsed_seconds
                   << std::endl;
     }
+#endif
     MPI_Barrier(this->mpi_comm);
     if (mpi_rank == 0)
     {

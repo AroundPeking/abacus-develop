@@ -3,6 +3,9 @@
 
 #include "source_base/matrix3.h"
 #include "source_base/vector3.h"
+#ifdef __MPI
+#include "source_base/parallel_2d.h"
+#endif
 
 #include <array>
 #include <complex>
@@ -216,6 +219,69 @@ void write_reader_v1(const DenseMatrix& matrix,
 std::string format_method_metadata(const MethodMetadata& metadata);
 std::string format_3d_method_metadata(const MethodMetadata3D& metadata);
 void write_metadata(const Result& result, const Metadata& metadata, const std::string& path);
+
+#ifdef __MPI
+struct DistributedMatrix
+{
+    std::size_t dimension = 0;
+    Parallel_2D desc;
+    std::vector<std::complex<double>> local_values;
+};
+
+struct DistributedResult
+{
+    DistributedMatrix matrix;
+    std::size_t regular_g_count = 0;
+    double hermitian_residual = 0.0;
+    double elapsed_seconds = 0.0;
+    double peak_local_mb = 0.0;
+};
+
+void init_distributed_matrix(DistributedMatrix& matrix,
+                             std::size_t dimension,
+                             MPI_Comm comm,
+                             int preferred_block_size);
+
+void build_coulomb_matrix_distributed(DistributedResult& result,
+                                        const std::vector<BasisFunction>& basis,
+                                        const std::vector<ReciprocalPoint>& points,
+                                        double omega,
+                                        double alpha,
+                                        double chi,
+                                        bool is_gamma,
+                                        MPI_Comm comm,
+                                        int preferred_block_size,
+                                        std::size_t panel_cols);
+
+void build_gram_matrix_distributed(DistributedResult& result,
+                                     const std::vector<BasisFunction>& basis,
+                                     const std::vector<MixedFourierPoint>& points,
+                                     double omega,
+                                     double lz_bohr,
+                                     double alpha,
+                                     MPI_Comm comm,
+                                     int preferred_block_size,
+                                     std::size_t panel_cols);
+
+void add_gamma_zero_line_exact_distributed(DistributedResult& result,
+                                           const std::vector<BasisFunction>& basis,
+                                           double omega,
+                                           double lz_bohr,
+                                           double tpiba,
+                                           double ecut_ry,
+                                           double alpha,
+                                           double chi,
+                                           int kz_order);
+
+void write_reader_v1_distributed(const DistributedMatrix& matrix,
+                                 const std::vector<int>& atom_naux,
+                                 int iq_one_based,
+                                 const std::string& prefix);
+
+void write_distributed_metadata(const DistributedResult& result,
+                                const Metadata& metadata,
+                                const std::string& path);
+#endif
 } // namespace Direct2dCoulomb
 
 #endif

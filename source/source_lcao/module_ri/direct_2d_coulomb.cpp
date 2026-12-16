@@ -2,6 +2,9 @@
 
 #include "source_base/constants.h"
 #include "source_base/module_external/lapack_connector.h"
+#ifdef __MPI
+#include "source_base/module_external/scalapack_connector.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -1176,7 +1179,163 @@ void write_reader_v1(const DenseMatrix& matrix,
     }
 }
 
-void write_metadata(const Result& result, const Metadata& metadata, const std::string& path)
+namespace
+{
+struct BasisMetadataCheck
+{
+    int lmax = 0;
+};
+
+BasisMetadataCheck validate_basis_permutation(const std::vector<BasisFunction>& basis,
+                                              const char* context_label)
+{
+    if (basis.empty())
+    {
+        throw std::invalid_argument(std::string(context_label) + " requires a non-empty auxiliary basis.");
+    }
+    const std::size_t dimension = basis.size();
+    std::vector<bool> index_seen(dimension, false);
+    int lmax = 0;
+    for (const BasisFunction& function: basis)
+    {
+        if (function.global_index >= dimension || index_seen[function.global_index])
+        {
+            throw std::invalid_argument(
+                std::string(context_label) + " auxiliary indices must be a contiguous permutation.");
+        }
+        index_seen[function.global_index] = true;
+        if (function.radial.l < 0 || function.m < 0 || function.m > 2 * function.radial.l)
+        {
+            throw std::invalid_argument(
+                std::string(context_label) + " received an invalid auxiliary angular index.");
+        }
+        if (function.radial.dk <= 0.0 || function.radial.values == nullptr || function.radial.size < 4)
+        {
+            throw std::invalid_argument(
+                std::string(context_label) + " received an invalid auxiliary radial table.");
+        }
+        lmax = std::max(lmax, function.radial.l);
+    }
+    return {lmax};
+}
+
+void validate_radial_cutoff(const std::vector<BasisFunction>& basis, const double max_k_bohr)
+{
+    for (const BasisFunction& function: basis)
+    {
+        const double last_supported = function.radial.dk * static_cast<double>(function.radial.size - 4);
+        if (max_k_bohr > last_supported + 1.0e-12)
+        {
+            throw std::out_of_range("Direct G-sum cutoff exceeds the auxiliary reciprocal radial table.");
+        }
+    }
+}
+
+std::vector<const ReciprocalPoint*> extract_regular_points(const std::vector<ReciprocalPoint>& points,
+                                                           const bool is_gamma,
+                                                           double& max_k_bohr)
+{
+    std::vector<const ReciprocalPoint*> regular_points;
+    regular_points.reserve(points.size());
+    bool zero_found = false;
+    max_k_bohr = 0.0;
+    for (const ReciprocalPoint& point: points)
+    {
+        const bool gamma_integer_zero
+            = is_gamma && point.g_direct == std::array<int, 3>{0, 0, 0};
+        if (gamma_integer_zero || point.k_bohr <= 1.0e-14)
+        {
+            zero_found = true;
+        }
+        else
+        {
+            regular_points.push_back(&point);
+            max_k_bohr = std::max(max_k_bohr, point.k_bohr);
+        }
+    }
+    if (zero_found && !is_gamma)
+    {
+        throw std::invalid_argument("A non-Gamma direct G-sum set contains zero momentum.");
+    }
+    return regular_points;
+}
+
+std::vector<QuadratureNode> build_gamma_kz_nodes(const double ecut_ry, const int kz_order)
+{
+    const double kz_max = std::sqrt(ecut_ry);
+    const int sub_order = std::max(kz_order, 64);
+    std::vector<std::pair<double, double>> intervals;
+    if (kz_max <= 1.0)
+    {
+        intervals.push_back({0.0, kz_max});
+    }
+    else if (kz_max <= 4.0)
+    {
+        intervals.push_back({0.0, 1.0});
+        intervals.push_back({1.0, kz_max});
+    }
+    else
+    {
+        intervals.push_back({0.0, 1.0});
+        intervals.push_back({1.0, 4.0});
+        intervals.push_back({4.0, kz_max});
+    }
+
+    std::vector<QuadratureNode> kz_nodes;
+    for (const auto& interval: intervals)
+    {
+        auto nodes = gauss_legendre_interval(sub_order, interval.first, interval.second);
+        kz_nodes.insert(kz_nodes.end(), nodes.begin(), nodes.end());
+    }
+    return kz_nodes;
+}
+
+std::size_t upper_atom_pair_index(const std::size_t atom_i,
+                                  const std::size_t atom_j,
+                                  const std::size_t natoms)
+{
+    const std::size_t strict_prefix = atom_i > 0 ? atom_i * (atom_i - 1) / 2 : 0;
+    return atom_i * natoms - strict_prefix + (atom_j - atom_i);
+}
+
+std::size_t validate_atom_naux(const std::vector<int>& atom_naux, const std::size_t expected_dimension)
+{
+    if (atom_naux.empty())
+    {
+        throw std::invalid_argument("Direct G-sum reader-v1 output received invalid metadata.");
+    }
+    std::size_t naux = 0;
+    for (const int count: atom_naux)
+    {
+        if (count <= 0)
+        {
+            throw std::invalid_argument("Direct G-sum reader-v1 output requires positive per-atom sizes.");
+        }
+        naux += static_cast<std::size_t>(count);
+    }
+    if (naux != expected_dimension
+        || naux > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())
+        || atom_naux.size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
+    {
+        throw std::invalid_argument("Direct G-sum reader-v1 auxiliary dimensions are inconsistent.");
+    }
+    const std::size_t natoms = atom_naux.size();
+    const std::size_t npairs = natoms * (natoms + 1) / 2;
+    if (npairs > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
+    {
+        throw std::overflow_error("Direct G-sum reader-v1 block count exceeds int32 range.");
+    }
+    return naux;
+}
+
+void write_metadata_impl(const std::size_t dimension,
+                         const std::size_t regular_g_count,
+                         const double hermitian_residual,
+                         const double elapsed_seconds,
+                         const bool include_peak_local_mb,
+                         const double peak_local_mb,
+                         const Metadata& metadata,
+                         const std::string& path)
 {
     std::ofstream stream(path, std::ios::out | std::ios::trunc);
     if (!stream.good())
@@ -1193,10 +1352,14 @@ void write_metadata(const Result& result, const Metadata& metadata, const std::s
            << "  \"ecut_ry\": " << metadata.ecut_ry << ",\n"
            << "  \"alpha\": " << metadata.alpha << ",\n"
            << "  \"chi\": " << metadata.chi << ",\n"
-           << "  \"dimension\": " << result.matrix.dimension << ",\n"
-           << "  \"regular_g_count\": " << result.regular_g_count << ",\n"
-           << "  \"hermitian_residual\": " << result.hermitian_residual << ",\n"
-           << "  \"elapsed_seconds\": " << result.elapsed_seconds << ",\n"
+           << "  \"dimension\": " << dimension << ",\n"
+           << "  \"regular_g_count\": " << regular_g_count << ",\n"
+           << "  \"hermitian_residual\": " << hermitian_residual << ",\n";
+    if (include_peak_local_mb)
+    {
+        stream << "  \"peak_local_mb\": " << peak_local_mb << ",\n";
+    }
+    stream << "  \"elapsed_seconds\": " << elapsed_seconds << ",\n"
            << "  \"mpi_owner\": " << metadata.mpi_owner << ",\n"
            << "  \"mpi_size\": " << metadata.mpi_size << ",\n"
            << "  \"build_version\": \"" << json_escape(metadata.build_version) << "\"\n"
@@ -1206,6 +1369,1029 @@ void write_metadata(const Result& result, const Metadata& metadata, const std::s
         throw std::runtime_error("Failed while writing direct G-sum metadata output: " + path);
     }
 }
+
+#ifdef __MPI
+double spherical_harmonic_lookup(const std::vector<double>& harmonics,
+                                 const BasisFunction& function)
+{
+    const std::size_t lm
+        = static_cast<std::size_t>(function.radial.l * function.radial.l + function.m);
+    return harmonics[lm];
+}
+
+std::complex<double> eval_fourier_coeff_with_harmonics(const BasisFunction& function,
+                                                       const ReciprocalPoint& point,
+                                                       const double normalization,
+                                                       const bool zero_momentum,
+                                                       const std::vector<double>& harmonics)
+{
+    if (zero_momentum && function.radial.l != 0)
+    {
+        return std::complex<double>(0.0, 0.0);
+    }
+    const double radial_value = interpolate_radial(function.radial, point.k_bohr);
+    const double harmonic_value = zero_momentum ? harmonics[0] : spherical_harmonic_lookup(harmonics, function);
+    const double phase_arg = -ModuleBase::TWO_PI * (point.q_plus_g_cart * function.tau);
+    const std::complex<double> center_phase(std::cos(phase_arg), std::sin(phase_arg));
+    return normalization * minus_i_to_power(function.radial.l) * harmonic_value * radial_value * center_phase;
+}
+
+void update_peak_bytes(std::size_t& peak_bytes,
+                       const std::vector<std::complex<double>>& primary,
+                       const std::vector<std::complex<double>>& secondary)
+{
+    const std::size_t bytes
+        = (primary.capacity() + secondary.capacity()) * sizeof(std::complex<double>);
+    peak_bytes = std::max(peak_bytes, bytes);
+}
+
+void ensure_distributed_matrix(DistributedMatrix& matrix,
+                               const std::size_t dimension,
+                               MPI_Comm comm,
+                               const int preferred_block_size)
+{
+    if (dimension == 0
+        || dimension > static_cast<std::size_t>(std::numeric_limits<int>::max())
+        || preferred_block_size <= 0 || comm == MPI_COMM_NULL)
+    {
+        throw std::invalid_argument("Direct distributed Coulomb received invalid distribution arguments.");
+    }
+    const int dim_i = static_cast<int>(dimension);
+    bool can_reuse = matrix.desc.blacs_ctxt >= 0 && matrix.dimension == dimension
+                     && matrix.desc.get_block_size() == preferred_block_size
+                     && matrix.desc.get_global_row_size() == dim_i
+                     && matrix.desc.get_global_col_size() == dim_i;
+    if (can_reuse)
+    {
+        const MPI_Comm existing_comm = matrix.desc.comm();
+        int cmp = MPI_UNEQUAL;
+        if (existing_comm != MPI_COMM_NULL)
+        {
+            MPI_Comm_compare(existing_comm, comm, &cmp);
+        }
+        can_reuse = (cmp == MPI_IDENT || cmp == MPI_CONGRUENT);
+    }
+    if (can_reuse)
+    {
+        matrix.local_values.assign(
+            static_cast<std::size_t>(matrix.desc.get_local_size()),
+            std::complex<double>(0.0, 0.0));
+        return;
+    }
+    init_distributed_matrix(matrix, dimension, comm, preferred_block_size);
+}
+
+std::vector<const BasisFunction*> collect_local_row_basis(const Parallel_2D& desc,
+                                                          const std::vector<BasisFunction>& basis,
+                                                          int& lmax_local)
+{
+    const int nrow = desc.get_row_size();
+    std::vector<const BasisFunction*> selected(static_cast<std::size_t>(nrow), nullptr);
+    lmax_local = 0;
+    for (const BasisFunction& fn: basis)
+    {
+        const int lrow = desc.global2local_row(fn.global_index);
+        if (lrow >= 0)
+        {
+            selected[static_cast<std::size_t>(lrow)] = &fn;
+            lmax_local = std::max(lmax_local, fn.radial.l);
+        }
+    }
+    return selected;
+}
+
+std::vector<const BasisFunction*> collect_local_col_basis(const Parallel_2D& desc,
+                                                          const std::vector<BasisFunction>& basis,
+                                                          int& lmax_local)
+{
+    const int ncol = desc.get_col_size();
+    std::vector<const BasisFunction*> selected(static_cast<std::size_t>(ncol), nullptr);
+    lmax_local = 0;
+    for (const BasisFunction& fn: basis)
+    {
+        const int lcol = desc.global2local_col(fn.global_index);
+        if (lcol >= 0)
+        {
+            selected[static_cast<std::size_t>(lcol)] = &fn;
+            lmax_local = std::max(lmax_local, fn.radial.l);
+        }
+    }
+    return selected;
+}
+
+void evaluate_subset_fourier(const std::vector<const BasisFunction*>& subset,
+                             const ReciprocalPoint& point,
+                             const double omega,
+                             const int lmax,
+                             std::vector<std::complex<double>>& out)
+{
+    out.assign(subset.size(), std::complex<double>(0.0, 0.0));
+    if (subset.empty())
+    {
+        return;
+    }
+    const bool zero_momentum = point.k_bohr <= 1.0e-14;
+    std::vector<double> harmonics;
+    if (zero_momentum)
+    {
+        harmonics.assign(1, ModuleBase::SQRT_INVERSE_FOUR_PI);
+    }
+    else
+    {
+        harmonics = real_spherical_harmonics(lmax, point.q_plus_g_cart);
+    }
+    const double normalization = std::sqrt(std::pow(ModuleBase::TWO_PI, 3) / omega);
+    for (std::size_t idx = 0; idx < subset.size(); ++idx)
+    {
+        out[idx] = eval_fourier_coeff_with_harmonics(
+            *subset[idx], point, normalization, zero_momentum, harmonics);
+    }
+}
+
+void symmetrize_and_measure_hermitian_distributed(DistributedMatrix& matrix,
+                                                  MPI_Comm comm,
+                                                  double& hermitian_residual_out,
+                                                  std::size_t& local_peak_bytes)
+{
+    const int nrow = matrix.desc.get_row_size();
+    const int ncol = matrix.desc.get_col_size();
+    const int dim_i = static_cast<int>(matrix.dimension);
+    std::vector<std::complex<double>> strict_upper(
+        matrix.local_values.size(), std::complex<double>(0.0, 0.0));
+    for (int lcol = 0; lcol < ncol; ++lcol)
+    {
+        const int gcol = matrix.desc.local2global_col(lcol);
+        for (int lrow = 0; lrow < nrow; ++lrow)
+        {
+            const int grow = matrix.desc.local2global_row(lrow);
+            const std::size_t idx
+                = static_cast<std::size_t>(lcol) * static_cast<std::size_t>(nrow)
+                  + static_cast<std::size_t>(lrow);
+            if (grow == gcol)
+            {
+                matrix.local_values[idx] = std::complex<double>(matrix.local_values[idx].real(), 0.0);
+            }
+            else if (grow > gcol)
+            {
+                matrix.local_values[idx] = std::complex<double>(0.0, 0.0);
+            }
+            else
+            {
+                strict_upper[idx] = matrix.local_values[idx];
+            }
+        }
+    }
+    update_peak_bytes(local_peak_bytes, matrix.local_values, strict_upper);
+
+    std::complex<double> dummy_c(0.0, 0.0);
+    std::complex<double> dummy_w(0.0, 0.0);
+    std::complex<double>* c_ptr
+        = matrix.local_values.empty() ? &dummy_c : matrix.local_values.data();
+    std::complex<double>* w_ptr = strict_upper.empty() ? &dummy_w : strict_upper.data();
+    ScalapackConnector::tranc(dim_i,
+                              dim_i,
+                              std::complex<double>(1.0, 0.0),
+                              w_ptr,
+                              1,
+                              1,
+                              matrix.desc.get_desc(),
+                              std::complex<double>(1.0, 0.0),
+                              c_ptr,
+                              1,
+                              1,
+                              matrix.desc.get_desc());
+
+    strict_upper = matrix.local_values;
+    w_ptr = strict_upper.empty() ? &dummy_w : strict_upper.data();
+    ScalapackConnector::tranc(dim_i,
+                              dim_i,
+                              std::complex<double>(1.0, 0.0),
+                              c_ptr,
+                              1,
+                              1,
+                              matrix.desc.get_desc(),
+                              std::complex<double>(-1.0, 0.0),
+                              w_ptr,
+                              1,
+                              1,
+                              matrix.desc.get_desc());
+
+    double local_residual = 0.0;
+    for (std::size_t i = 0; i < strict_upper.size(); ++i)
+    {
+        local_residual = std::max(local_residual, std::abs(strict_upper[i]));
+    }
+    MPI_Allreduce(&local_residual, &hermitian_residual_out, 1, MPI_DOUBLE, MPI_MAX, comm);
+}
+
+template <typename PointFn, typename ScaleFn>
+void accumulate_gram_panels_distributed(DistributedMatrix& matrix,
+                                        const std::vector<BasisFunction>& basis,
+                                        const std::size_t npoints,
+                                        PointFn point_fn,
+                                        ScaleFn scale_fn,
+                                        const double omega,
+                                        const std::size_t panel_cols,
+                                        std::size_t& local_peak_bytes)
+{
+    int lmax_local = 0;
+    const auto local_basis = collect_local_row_basis(matrix.desc, basis, lmax_local);
+    const int dim_i = static_cast<int>(matrix.dimension);
+    const int nb = matrix.desc.get_block_size();
+    const int blacs_ctxt = matrix.desc.blacs_ctxt;
+    const double normalization = std::sqrt(std::pow(ModuleBase::TWO_PI, 3) / omega);
+
+    for (std::size_t k_begin = 0; k_begin < npoints; k_begin += panel_cols)
+    {
+        const std::size_t k_count = std::min(panel_cols, npoints - k_begin);
+        if (k_count > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        {
+            throw std::overflow_error("Direct distributed panel width exceeds BLAS integer range.");
+        }
+        Parallel_2D panel_desc;
+        panel_desc.set(dim_i, static_cast<int>(k_count), nb, blacs_ctxt);
+        const int panel_nrow = panel_desc.get_row_size();
+        const int panel_ncol = panel_desc.get_col_size();
+        std::vector<std::complex<double>> panel_values(
+            static_cast<std::size_t>(panel_desc.get_local_size()),
+            std::complex<double>(0.0, 0.0));
+        update_peak_bytes(local_peak_bytes, matrix.local_values, panel_values);
+
+        if (panel_nrow > 0 && panel_ncol > 0)
+        {
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+            {
+                std::vector<double> harmonics;
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                for (int lcol = 0; lcol < panel_ncol; ++lcol)
+                {
+                    const std::size_t ig
+                        = k_begin + static_cast<std::size_t>(panel_desc.local2global_col(lcol));
+                    const ReciprocalPoint& pt = point_fn(ig);
+                    const double scale = scale_fn(ig);
+                    harmonics = real_spherical_harmonics(lmax_local, pt.q_plus_g_cart);
+                    std::complex<double>* col_ptr
+                        = panel_values.data()
+                          + static_cast<std::size_t>(lcol) * static_cast<std::size_t>(panel_nrow);
+                    for (int lrow = 0; lrow < panel_nrow; ++lrow)
+                    {
+                        const std::complex<double> rho = eval_fourier_coeff_with_harmonics(
+                            *local_basis[static_cast<std::size_t>(lrow)],
+                            pt,
+                            normalization,
+                            false,
+                            harmonics);
+                        col_ptr[static_cast<std::size_t>(lrow)] = scale * std::conj(rho);
+                    }
+                }
+            }
+        }
+
+        const double beta = (k_begin == 0) ? 0.0 : 1.0;
+        std::complex<double> dummy_a(0.0, 0.0);
+        std::complex<double> dummy_c(0.0, 0.0);
+        const std::complex<double>* a_ptr
+            = panel_values.empty() ? &dummy_a : panel_values.data();
+        std::complex<double>* c_ptr
+            = matrix.local_values.empty() ? &dummy_c : matrix.local_values.data();
+        ScalapackConnector::herk('U',
+                                 'N',
+                                 dim_i,
+                                 static_cast<int>(k_count),
+                                 1.0,
+                                 a_ptr,
+                                 1,
+                                 1,
+                                 panel_desc.get_desc(),
+                                 beta,
+                                 c_ptr,
+                                 1,
+                                 1,
+                                 matrix.desc.get_desc());
+    }
+}
+
+double reduce_peak_local_mb(const std::size_t local_peak_bytes, MPI_Comm comm)
+{
+    unsigned long long local_ull = static_cast<unsigned long long>(local_peak_bytes);
+    unsigned long long global_max_ull = 0;
+    MPI_Allreduce(&local_ull, &global_max_ull, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, comm);
+    return static_cast<double>(global_max_ull) / (1024.0 * 1024.0);
+}
+
+struct MpiDatatypeGuard
+{
+    MPI_Datatype type = MPI_DATATYPE_NULL;
+
+    ~MpiDatatypeGuard()
+    {
+        if (type != MPI_DATATYPE_NULL)
+        {
+            MPI_Type_free(&type);
+        }
+    }
+};
+#endif
+} // namespace
+
+void write_metadata(const Result& result, const Metadata& metadata, const std::string& path)
+{
+    write_metadata_impl(result.matrix.dimension,
+                        result.regular_g_count,
+                        result.hermitian_residual,
+                        result.elapsed_seconds,
+                        false,
+                        0.0,
+                        metadata,
+                        path);
+}
+
+#ifdef __MPI
+void init_distributed_matrix(DistributedMatrix& matrix,
+                             const std::size_t dimension,
+                             MPI_Comm comm,
+                             const int preferred_block_size)
+{
+    if (dimension == 0
+        || dimension > static_cast<std::size_t>(std::numeric_limits<int>::max())
+        || preferred_block_size <= 0 || comm == MPI_COMM_NULL)
+    {
+        throw std::invalid_argument("Direct distributed Coulomb matrix initialization received invalid arguments.");
+    }
+    matrix.dimension = dimension;
+    const int dim_i = static_cast<int>(dimension);
+    matrix.desc.init(dim_i, dim_i, preferred_block_size, comm);
+    matrix.local_values.assign(
+        static_cast<std::size_t>(matrix.desc.get_local_size()),
+        std::complex<double>(0.0, 0.0));
+}
+
+void build_coulomb_matrix_distributed(DistributedResult& result,
+                                      const std::vector<BasisFunction>& basis,
+                                      const std::vector<ReciprocalPoint>& points,
+                                      const double omega,
+                                      const double alpha,
+                                      const double chi,
+                                      const bool is_gamma,
+                                      MPI_Comm comm,
+                                      const int preferred_block_size,
+                                      const std::size_t panel_cols)
+{
+    const auto start = std::chrono::steady_clock::now();
+    validate_basis_permutation(basis, "Direct G-sum Coulomb");
+    if (!std::isfinite(omega) || omega <= 0.0 || !std::isfinite(alpha) || alpha < 0.0
+        || !std::isfinite(chi) || chi < 0.0 || panel_cols == 0)
+    {
+        throw std::invalid_argument("Direct distributed G-sum Coulomb received invalid parameters.");
+    }
+
+    double max_k_bohr = 0.0;
+    const auto regular_points = extract_regular_points(points, is_gamma, max_k_bohr);
+    if (!regular_points.empty() && alpha > 0.0)
+    {
+        validate_radial_cutoff(basis, max_k_bohr);
+    }
+
+    const std::size_t dimension = basis.size();
+    ensure_distributed_matrix(result.matrix, dimension, comm, preferred_block_size);
+    result.regular_g_count = regular_points.size();
+    result.hermitian_residual = 0.0;
+    result.elapsed_seconds = 0.0;
+    result.peak_local_mb = 0.0;
+
+    std::size_t local_peak_bytes
+        = result.matrix.local_values.capacity() * sizeof(std::complex<double>);
+
+    bool has_upper_updates = false;
+    if (!regular_points.empty() && alpha > 0.0)
+    {
+        accumulate_gram_panels_distributed(
+            result.matrix,
+            basis,
+            regular_points.size(),
+            [&regular_points](const std::size_t ig) -> const ReciprocalPoint& {
+                return *regular_points[ig];
+            },
+            [alpha, &regular_points](const std::size_t ig) {
+                const double k_bohr = regular_points[ig]->k_bohr;
+                return std::sqrt(alpha * ModuleBase::FOUR_PI / (k_bohr * k_bohr));
+            },
+            omega,
+            panel_cols,
+            local_peak_bytes);
+        has_upper_updates = true;
+    }
+
+    if (is_gamma && chi != 0.0 && alpha != 0.0)
+    {
+        const ReciprocalPoint zero{{0, 0, 0}, ModuleBase::Vector3<double>(), 0.0};
+        int row_lmax = 0;
+        int col_lmax = 0;
+        const auto local_row_basis = collect_local_row_basis(result.matrix.desc, basis, row_lmax);
+        const auto local_col_basis = collect_local_col_basis(result.matrix.desc, basis, col_lmax);
+        std::vector<std::complex<double>> rho0_row;
+        std::vector<std::complex<double>> rho0_col;
+        evaluate_subset_fourier(local_row_basis, zero, omega, row_lmax, rho0_row);
+        evaluate_subset_fourier(local_col_basis, zero, omega, col_lmax, rho0_col);
+        const int nrow = result.matrix.desc.get_row_size();
+        const int ncol = result.matrix.desc.get_col_size();
+        const double prefactor = alpha * ModuleBase::FOUR_PI * chi;
+        for (int lcol = 0; lcol < ncol; ++lcol)
+        {
+            const int gcol = result.matrix.desc.local2global_col(lcol);
+            const auto r0_c = rho0_col[static_cast<std::size_t>(lcol)];
+            for (int lrow = 0; lrow < nrow; ++lrow)
+            {
+                const int grow = result.matrix.desc.local2global_row(lrow);
+                if (grow <= gcol)
+                {
+                    const std::size_t idx
+                        = static_cast<std::size_t>(lcol) * static_cast<std::size_t>(nrow)
+                          + static_cast<std::size_t>(lrow);
+                    result.matrix.local_values[idx]
+                        += prefactor * std::conj(rho0_row[static_cast<std::size_t>(lrow)]) * r0_c;
+                }
+            }
+        }
+        has_upper_updates = true;
+    }
+
+    if (has_upper_updates)
+    {
+        symmetrize_and_measure_hermitian_distributed(
+            result.matrix, comm, result.hermitian_residual, local_peak_bytes);
+    }
+
+    result.peak_local_mb = reduce_peak_local_mb(local_peak_bytes, comm);
+    const double local_elapsed
+        = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    MPI_Allreduce(&local_elapsed, &result.elapsed_seconds, 1, MPI_DOUBLE, MPI_MAX, comm);
+}
+
+void build_gram_matrix_distributed(DistributedResult& result,
+                                   const std::vector<BasisFunction>& basis,
+                                   const std::vector<MixedFourierPoint>& points,
+                                   const double omega,
+                                   const double lz_bohr,
+                                   const double alpha,
+                                   MPI_Comm comm,
+                                   const int preferred_block_size,
+                                   const std::size_t panel_cols)
+{
+    const auto start = std::chrono::steady_clock::now();
+    if (basis.empty() || points.empty())
+    {
+        throw std::invalid_argument("Direct mixed-2D Coulomb requires basis functions and quadrature points.");
+    }
+    validate_basis_permutation(basis, "Direct mixed-2D");
+    if (!std::isfinite(omega) || omega <= 0.0 || !std::isfinite(lz_bohr) || lz_bohr <= 0.0
+        || !std::isfinite(alpha) || alpha <= 0.0 || panel_cols == 0)
+    {
+        throw std::invalid_argument("Direct mixed-2D Coulomb received invalid normalization parameters.");
+    }
+
+    double max_k_bohr = 0.0;
+    for (const auto& mixed_point: points)
+    {
+        if (mixed_point.point.k_bohr <= 1.0e-14 || mixed_point.kz_weight_bohr <= 0.0)
+        {
+            throw std::invalid_argument(
+                "Direct mixed-2D regular quadrature cannot contain the Gamma singular point.");
+        }
+        max_k_bohr = std::max(max_k_bohr, mixed_point.point.k_bohr);
+    }
+    validate_radial_cutoff(basis, max_k_bohr);
+
+    const std::size_t dimension = basis.size();
+    ensure_distributed_matrix(result.matrix, dimension, comm, preferred_block_size);
+    result.regular_g_count = points.size();
+    result.hermitian_residual = 0.0;
+    result.elapsed_seconds = 0.0;
+    result.peak_local_mb = 0.0;
+
+    std::size_t local_peak_bytes
+        = result.matrix.local_values.capacity() * sizeof(std::complex<double>);
+
+    accumulate_gram_panels_distributed(
+        result.matrix,
+        basis,
+        points.size(),
+        [&points](const std::size_t ig) -> const ReciprocalPoint& {
+            return points[ig].point;
+        },
+        [&points, lz_bohr, alpha](const std::size_t ig) {
+            const auto& mpt = points[ig];
+            const double continuum_weight = mpt.kz_weight_bohr * lz_bohr / ModuleBase::TWO_PI;
+            return std::sqrt(alpha * ModuleBase::FOUR_PI * continuum_weight
+                             / (mpt.point.k_bohr * mpt.point.k_bohr));
+        },
+        omega,
+        panel_cols,
+        local_peak_bytes);
+
+    symmetrize_and_measure_hermitian_distributed(
+        result.matrix, comm, result.hermitian_residual, local_peak_bytes);
+
+    result.peak_local_mb = reduce_peak_local_mb(local_peak_bytes, comm);
+    const double local_elapsed
+        = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    MPI_Allreduce(&local_elapsed, &result.elapsed_seconds, 1, MPI_DOUBLE, MPI_MAX, comm);
+}
+
+void add_gamma_zero_line_exact_distributed(DistributedResult& result,
+                                           const std::vector<BasisFunction>& basis,
+                                           const double omega,
+                                           const double lz_bohr,
+                                           const double tpiba,
+                                           const double ecut_ry,
+                                           const double alpha,
+                                           const double chi,
+                                           const int kz_order)
+{
+    const auto start = std::chrono::steady_clock::now();
+    const std::size_t dimension = basis.size();
+    if (dimension == 0 || result.matrix.dimension != dimension
+        || result.matrix.desc.blacs_ctxt < 0
+        || result.matrix.desc.get_global_row_size() != static_cast<int>(dimension)
+        || result.matrix.desc.get_global_col_size() != static_cast<int>(dimension)
+        || result.matrix.local_values.size()
+               != static_cast<std::size_t>(result.matrix.desc.get_local_size()))
+    {
+        throw std::invalid_argument(
+            "Direct mixed-2D exact Gamma G_parallel=0 line requires a matching distributed matrix.");
+    }
+    MPI_Comm comm = result.matrix.desc.comm();
+    if (comm == MPI_COMM_NULL)
+    {
+        throw std::invalid_argument("Distributed matrix has no valid MPI communicator.");
+    }
+    validate_basis_permutation(basis, "Direct mixed-2D exact Gamma G_parallel=0 line");
+    if (!std::isfinite(omega) || omega <= 0.0 || !std::isfinite(lz_bohr) || lz_bohr <= 0.0
+        || !std::isfinite(tpiba) || tpiba <= 0.0 || !std::isfinite(ecut_ry) || ecut_ry <= 0.0
+        || !std::isfinite(alpha) || alpha <= 0.0 || !std::isfinite(chi) || chi <= 0.0
+        || kz_order <= 0)
+    {
+        throw std::invalid_argument(
+            "Direct mixed-2D exact Gamma G_parallel=0 line received invalid parameters.");
+    }
+
+    const auto kz_nodes = build_gamma_kz_nodes(ecut_ry, kz_order);
+    if (!kz_nodes.empty())
+    {
+        validate_radial_cutoff(basis, kz_nodes.back().coordinate_bohr);
+    }
+
+    std::size_t local_peak_bytes
+        = result.matrix.local_values.capacity() * sizeof(std::complex<double>);
+
+    int row_lmax = 0;
+    int col_lmax = 0;
+    const auto local_row_basis = collect_local_row_basis(result.matrix.desc, basis, row_lmax);
+    const auto local_col_basis = collect_local_col_basis(result.matrix.desc, basis, col_lmax);
+    const int nrow = result.matrix.desc.get_row_size();
+    const int ncol = result.matrix.desc.get_col_size();
+
+    if (nrow > 0 && ncol > 0)
+    {
+        const ReciprocalPoint gamma_zero{{0, 0, 0}, ModuleBase::Vector3<double>(0.0, 0.0, 0.0), 0.0};
+        std::vector<std::complex<double>> rho0_row;
+        std::vector<std::complex<double>> rho0_col;
+        evaluate_subset_fourier(local_row_basis, gamma_zero, omega, row_lmax, rho0_row);
+        evaluate_subset_fourier(local_col_basis, gamma_zero, omega, col_lmax, rho0_col);
+
+        const double singular_prefactor = alpha * ModuleBase::TWO_PI * lz_bohr * chi;
+        for (int lcol = 0; lcol < ncol; ++lcol)
+        {
+            const int gcol = result.matrix.desc.local2global_col(lcol);
+            const auto r0_c = rho0_col[static_cast<std::size_t>(lcol)];
+            if (r0_c == std::complex<double>(0.0, 0.0))
+            {
+                continue;
+            }
+            for (int lrow = 0; lrow < nrow; ++lrow)
+            {
+                const int grow = result.matrix.desc.local2global_row(lrow);
+                if (grow <= gcol)
+                {
+                    const std::size_t idx
+                        = static_cast<std::size_t>(lcol) * static_cast<std::size_t>(nrow)
+                          + static_cast<std::size_t>(lrow);
+                    result.matrix.local_values[idx]
+                        += singular_prefactor * std::conj(rho0_row[static_cast<std::size_t>(lrow)]) * r0_c;
+                }
+            }
+        }
+
+        std::vector<std::complex<double>> rho_pos_row;
+        std::vector<std::complex<double>> rho_pos_col;
+        std::vector<std::complex<double>> rho_neg_row;
+        std::vector<std::complex<double>> rho_neg_col;
+        for (const auto& node: kz_nodes)
+        {
+            const double kz = node.coordinate_bohr;
+            const double w_kz = alpha * 2.0 * lz_bohr * node.weight_bohr / (kz * kz);
+            const ReciprocalPoint pt_pos{
+                {0, 0, 0}, ModuleBase::Vector3<double>(0.0, 0.0, kz / tpiba), kz};
+            const ReciprocalPoint pt_neg{
+                {0, 0, 0}, ModuleBase::Vector3<double>(0.0, 0.0, -kz / tpiba), kz};
+            evaluate_subset_fourier(local_row_basis, pt_pos, omega, row_lmax, rho_pos_row);
+            evaluate_subset_fourier(local_col_basis, pt_pos, omega, col_lmax, rho_pos_col);
+            evaluate_subset_fourier(local_row_basis, pt_neg, omega, row_lmax, rho_neg_row);
+            evaluate_subset_fourier(local_col_basis, pt_neg, omega, col_lmax, rho_neg_col);
+
+            for (int lcol = 0; lcol < ncol; ++lcol)
+            {
+                const int gcol = result.matrix.desc.local2global_col(lcol);
+                const auto rp_c = rho_pos_col[static_cast<std::size_t>(lcol)];
+                const auto rn_c = rho_neg_col[static_cast<std::size_t>(lcol)];
+                const auto r0_c = rho0_col[static_cast<std::size_t>(lcol)];
+                for (int lrow = 0; lrow < nrow; ++lrow)
+                {
+                    const int grow = result.matrix.desc.local2global_row(lrow);
+                    if (grow > gcol)
+                    {
+                        break;
+                    }
+                    const std::size_t u_row = static_cast<std::size_t>(lrow);
+                    const std::complex<double> rp_r = std::conj(rho_pos_row[u_row]);
+                    const std::complex<double> rn_r = std::conj(rho_neg_row[u_row]);
+                    const std::complex<double> r0_r = std::conj(rho0_row[u_row]);
+                    if (rp_r == std::complex<double>(0.0, 0.0)
+                        && rn_r == std::complex<double>(0.0, 0.0)
+                        && r0_r == std::complex<double>(0.0, 0.0))
+                    {
+                        continue;
+                    }
+                    const std::size_t idx
+                        = static_cast<std::size_t>(lcol) * static_cast<std::size_t>(nrow) + u_row;
+                    result.matrix.local_values[idx]
+                        += w_kz * (rp_r * rp_c + rn_r * rn_c - 2.0 * r0_r * r0_c);
+                }
+            }
+        }
+    }
+
+    symmetrize_and_measure_hermitian_distributed(
+        result.matrix, comm, result.hermitian_residual, local_peak_bytes);
+    result.regular_g_count += 2 * kz_nodes.size();
+    result.peak_local_mb = std::max(result.peak_local_mb, reduce_peak_local_mb(local_peak_bytes, comm));
+    const double local_elapsed
+        = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    double max_elapsed = 0.0;
+    MPI_Allreduce(&local_elapsed, &max_elapsed, 1, MPI_DOUBLE, MPI_MAX, comm);
+    result.elapsed_seconds += max_elapsed;
+}
+
+void write_reader_v1_distributed(const DistributedMatrix& matrix,
+                                 const std::vector<int>& atom_naux,
+                                 const int iq_one_based,
+                                 const std::string& prefix)
+{
+    constexpr std::int32_t marker = -20129433;
+    constexpr std::int32_t complex_flag = 1;
+    static_assert(sizeof(std::complex<double>) == 2 * sizeof(double),
+                  "LibRPA v1 Coulomb output expects complex<double> as two doubles.");
+    if (matrix.dimension == 0
+        || matrix.desc.blacs_ctxt < 0
+        || matrix.desc.get_global_row_size() != static_cast<int>(matrix.dimension)
+        || matrix.desc.get_global_col_size() != static_cast<int>(matrix.dimension)
+        || matrix.local_values.size()
+               != static_cast<std::size_t>(matrix.desc.get_local_size()))
+    {
+        throw std::invalid_argument("Direct G-sum reader-v1 distributed output received an invalid matrix.");
+    }
+    if (iq_one_based <= 0 || prefix.empty())
+    {
+        throw std::invalid_argument("Direct G-sum reader-v1 distributed output received invalid metadata.");
+    }
+    const std::size_t naux = validate_atom_naux(atom_naux, matrix.dimension);
+    MPI_Comm comm = matrix.desc.comm();
+    if (comm == MPI_COMM_NULL)
+    {
+        throw std::invalid_argument("Distributed matrix has no valid MPI communicator.");
+    }
+
+    int mpi_rank = 0;
+    int mpi_size = 1;
+    MPI_Comm_rank(comm, &mpi_rank);
+    MPI_Comm_size(comm, &mpi_size);
+
+    const std::size_t natoms = atom_naux.size();
+    std::vector<std::size_t> atom_row_begin(natoms, 0);
+    std::vector<std::size_t> global_to_atom(naux, 0);
+    std::size_t cursor = 0;
+    for (std::size_t atom = 0; atom < natoms; ++atom)
+    {
+        atom_row_begin[atom] = cursor;
+        const std::size_t count = static_cast<std::size_t>(atom_naux[atom]);
+        for (std::size_t local = 0; local < count; ++local)
+        {
+            global_to_atom[cursor + local] = atom;
+        }
+        cursor += count;
+    }
+
+    struct OwnedBlock
+    {
+        std::size_t atom_i = 0;
+        std::int32_t pair_index = 0;
+        std::int64_t offset = 0;
+        std::size_t row_begin = 0;
+        std::size_t column_begin = 0;
+        std::size_t nrows = 0;
+        std::size_t ncolumns = 0;
+    };
+
+    std::vector<OwnedBlock> owned_blocks;
+    for (std::size_t atom_i = 0; atom_i < natoms; ++atom_i)
+    {
+        for (std::size_t atom_j = atom_i; atom_j < natoms; ++atom_j)
+        {
+            const std::size_t pair_index = upper_atom_pair_index(atom_i, atom_j, natoms);
+            if (static_cast<int>(pair_index % static_cast<std::size_t>(mpi_size)) != mpi_rank)
+            {
+                continue;
+            }
+            owned_blocks.push_back({atom_i,
+                                    static_cast<std::int32_t>(pair_index),
+                                    0,
+                                    atom_row_begin[atom_i],
+                                    atom_row_begin[atom_j],
+                                    static_cast<std::size_t>(atom_naux[atom_i]),
+                                    static_cast<std::size_t>(atom_naux[atom_j])});
+        }
+    }
+
+    const auto checked_add = [](const std::int64_t lhs, const std::size_t values) {
+        if (values > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())
+                         / sizeof(std::complex<double>))
+        {
+            throw std::overflow_error("Direct G-sum reader-v1 payload exceeds int64 range.");
+        }
+        const std::int64_t bytes
+            = static_cast<std::int64_t>(values * sizeof(std::complex<double>));
+        if (lhs > std::numeric_limits<std::int64_t>::max() - bytes)
+        {
+            throw std::overflow_error("Direct G-sum reader-v1 file offset exceeds int64 range.");
+        }
+        return lhs + bytes;
+    };
+
+    std::ofstream stream;
+    std::string path;
+    if (!owned_blocks.empty())
+    {
+        std::int64_t offset
+            = static_cast<std::int64_t>(6 * sizeof(std::int32_t))
+              + static_cast<std::int64_t>(natoms * sizeof(std::int32_t))
+              + static_cast<std::int64_t>(owned_blocks.size())
+                    * static_cast<std::int64_t>(sizeof(std::int32_t) + sizeof(std::int64_t));
+        for (auto& block: owned_blocks)
+        {
+            block.offset = offset;
+            offset = checked_add(offset, block.nrows * block.ncolumns);
+        }
+
+        std::ostringstream name;
+        name << prefix << iq_one_based << "_rank" << mpi_rank << ".dat";
+        path = name.str();
+        stream.open(path, std::ios::out | std::ios::binary | std::ios::trunc);
+        if (!stream.good())
+        {
+            throw std::runtime_error("Failed to open direct G-sum reader-v1 output: " + path);
+        }
+        const auto write_bytes = [&stream, &path](const void* data, const std::size_t bytes) {
+            stream.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(bytes));
+            if (!stream.good())
+            {
+                throw std::runtime_error("Failed while writing direct G-sum reader-v1 output: " + path);
+            }
+        };
+        const std::int32_t iq = iq_one_based;
+        const std::int32_t naux_i32 = static_cast<std::int32_t>(naux);
+        const std::int32_t natoms_i32 = static_cast<std::int32_t>(natoms);
+        const std::int32_t nblocks_i32 = static_cast<std::int32_t>(owned_blocks.size());
+        for (const auto value: {marker, iq, naux_i32, complex_flag, natoms_i32, nblocks_i32})
+        {
+            write_bytes(&value, sizeof(value));
+        }
+        for (const int count: atom_naux)
+        {
+            const std::int32_t count_i32 = count;
+            write_bytes(&count_i32, sizeof(count_i32));
+        }
+        for (const auto& block: owned_blocks)
+        {
+            write_bytes(&block.pair_index, sizeof(block.pair_index));
+            write_bytes(&block.offset, sizeof(block.offset));
+        }
+    }
+
+    struct DistributedBlockEntry
+    {
+        std::uint32_t row;
+        std::uint32_t col;
+        double real;
+        double imag;
+    };
+    static_assert(sizeof(DistributedBlockEntry) == 24,
+                  "DistributedBlockEntry size must match packed MPI transfer.");
+
+    MpiDatatypeGuard entry_type_guard;
+    MPI_Type_contiguous(
+        static_cast<int>(sizeof(DistributedBlockEntry)), MPI_BYTE, &entry_type_guard.type);
+    MPI_Type_commit(&entry_type_guard.type);
+
+    const int local_nrow = matrix.desc.get_row_size();
+    const int local_ncol = matrix.desc.get_col_size();
+    std::vector<int> local_grows(static_cast<std::size_t>(local_nrow), 0);
+    std::vector<int> local_gcols(static_cast<std::size_t>(local_ncol), 0);
+    for (int lrow = 0; lrow < local_nrow; ++lrow)
+    {
+        local_grows[static_cast<std::size_t>(lrow)] = matrix.desc.local2global_row(lrow);
+    }
+    for (int lcol = 0; lcol < local_ncol; ++lcol)
+    {
+        local_gcols[static_cast<std::size_t>(lcol)] = matrix.desc.local2global_col(lcol);
+    }
+
+    constexpr std::size_t max_batch_elements = 1000000;
+    std::size_t batch_block_begin = 0;
+    std::size_t batch_atom_begin = 0;
+    std::vector<std::vector<DistributedBlockEntry>> send_buckets(static_cast<std::size_t>(mpi_size));
+    std::vector<int> send_counts(static_cast<std::size_t>(mpi_size), 0);
+    std::vector<int> recv_counts(static_cast<std::size_t>(mpi_size), 0);
+    std::vector<int> send_displs(static_cast<std::size_t>(mpi_size), 0);
+    std::vector<int> recv_displs(static_cast<std::size_t>(mpi_size), 0);
+
+    while (batch_atom_begin < natoms)
+    {
+        std::size_t batch_atom_end = batch_atom_begin;
+        std::size_t batch_upper_elems = 0;
+        while (batch_atom_end < natoms)
+        {
+            const std::size_t atom_rows = static_cast<std::size_t>(atom_naux[batch_atom_end]);
+            const std::size_t atom_cols = naux - atom_row_begin[batch_atom_end];
+            const std::size_t next_elems = atom_rows * atom_cols;
+            if (batch_atom_end > batch_atom_begin
+                && batch_upper_elems + next_elems > max_batch_elements)
+            {
+                break;
+            }
+            batch_upper_elems += next_elems;
+            ++batch_atom_end;
+        }
+
+        const int row_begin_g = static_cast<int>(atom_row_begin[batch_atom_begin]);
+        const int row_end_g
+            = static_cast<int>(batch_atom_end < natoms ? atom_row_begin[batch_atom_end] : naux);
+        for (auto& bucket: send_buckets)
+        {
+            bucket.clear();
+        }
+
+        const auto row_it_begin
+            = std::lower_bound(local_grows.begin(), local_grows.end(), row_begin_g);
+        const auto row_it_end
+            = std::lower_bound(row_it_begin, local_grows.end(), row_end_g);
+        for (auto rit = row_it_begin; rit != row_it_end; ++rit)
+        {
+            const int lrow = static_cast<int>(rit - local_grows.begin());
+            const std::size_t grow = static_cast<std::size_t>(*rit);
+            const std::size_t atom_i = global_to_atom[grow];
+            const int col_begin_g = static_cast<int>(atom_row_begin[atom_i]);
+            const auto col_it_begin
+                = std::lower_bound(local_gcols.begin(), local_gcols.end(), col_begin_g);
+            for (auto cit = col_it_begin; cit != local_gcols.end(); ++cit)
+            {
+                const int lcol = static_cast<int>(cit - local_gcols.begin());
+                const std::size_t gcol = static_cast<std::size_t>(*cit);
+                const std::size_t atom_j = global_to_atom[gcol];
+                const std::size_t pair_index = upper_atom_pair_index(atom_i, atom_j, natoms);
+                const int dest = static_cast<int>(pair_index % static_cast<std::size_t>(mpi_size));
+                const std::complex<double> val
+                    = matrix.local_values[static_cast<std::size_t>(lcol) * static_cast<std::size_t>(local_nrow)
+                                          + static_cast<std::size_t>(lrow)];
+                send_buckets[static_cast<std::size_t>(dest)].push_back(
+                    {static_cast<std::uint32_t>(grow),
+                     static_cast<std::uint32_t>(gcol),
+                     val.real(),
+                     val.imag()});
+            }
+        }
+
+        int total_send = 0;
+        for (int r = 0; r < mpi_size; ++r)
+        {
+            const std::size_t ur = static_cast<std::size_t>(r);
+            if (send_buckets[ur].size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            {
+                throw std::overflow_error("Direct reader-v1 MPI send count exceeds int range.");
+            }
+            send_counts[ur] = static_cast<int>(send_buckets[ur].size());
+            send_displs[ur] = total_send;
+            total_send += send_counts[ur];
+        }
+        std::vector<DistributedBlockEntry> send_buffer;
+        send_buffer.reserve(static_cast<std::size_t>(total_send));
+        for (int r = 0; r < mpi_size; ++r)
+        {
+            const auto& bucket = send_buckets[static_cast<std::size_t>(r)];
+            send_buffer.insert(send_buffer.end(), bucket.begin(), bucket.end());
+        }
+
+        MPI_Alltoall(send_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT, comm);
+        int total_recv = 0;
+        for (int r = 0; r < mpi_size; ++r)
+        {
+            const std::size_t ur = static_cast<std::size_t>(r);
+            recv_displs[ur] = total_recv;
+            total_recv += recv_counts[ur];
+        }
+        std::vector<DistributedBlockEntry> recv_buffer(static_cast<std::size_t>(total_recv));
+
+        DistributedBlockEntry dummy_entry{0, 0, 0.0, 0.0};
+        MPI_Alltoallv(send_buffer.empty() ? &dummy_entry : send_buffer.data(),
+                      send_counts.data(),
+                      send_displs.data(),
+                      entry_type_guard.type,
+                      recv_buffer.empty() ? &dummy_entry : recv_buffer.data(),
+                      recv_counts.data(),
+                      recv_displs.data(),
+                      entry_type_guard.type,
+                      comm);
+
+        std::size_t batch_block_end = batch_block_begin;
+        std::size_t batch_payload_elems = 0;
+        while (batch_block_end < owned_blocks.size()
+               && owned_blocks[batch_block_end].atom_i < batch_atom_end)
+        {
+            batch_payload_elems
+                += owned_blocks[batch_block_end].nrows * owned_blocks[batch_block_end].ncolumns;
+            ++batch_block_end;
+        }
+        std::vector<std::size_t> block_payload_offsets(batch_block_end - batch_block_begin, 0);
+        std::size_t running_offset = 0;
+        for (std::size_t b = batch_block_begin; b < batch_block_end; ++b)
+        {
+            block_payload_offsets[b - batch_block_begin] = running_offset;
+            running_offset += owned_blocks[b].nrows * owned_blocks[b].ncolumns;
+        }
+        if (recv_buffer.size() != batch_payload_elems)
+        {
+            throw std::runtime_error("Direct reader-v1 distributed block exchange count mismatch.");
+        }
+        if (!owned_blocks.empty() && batch_payload_elems > 0)
+        {
+            std::vector<std::complex<double>> batch_payload(batch_payload_elems);
+            for (const auto& entry: recv_buffer)
+            {
+                const std::size_t grow = static_cast<std::size_t>(entry.row);
+                const std::size_t gcol = static_cast<std::size_t>(entry.col);
+                const std::size_t atom_i = global_to_atom[grow];
+                const std::size_t atom_j = global_to_atom[gcol];
+                const std::size_t pair_index = upper_atom_pair_index(atom_i, atom_j, natoms);
+                const std::size_t b = pair_index / static_cast<std::size_t>(mpi_size);
+                const auto& block = owned_blocks[b];
+                const std::size_t row_in_block = grow - block.row_begin;
+                const std::size_t col_in_block = gcol - block.column_begin;
+                const std::size_t payload_idx
+                    = block_payload_offsets[b - batch_block_begin]
+                      + row_in_block * block.ncolumns + col_in_block;
+                batch_payload[payload_idx] = std::complex<double>(entry.real, entry.imag);
+            }
+            stream.write(reinterpret_cast<const char*>(batch_payload.data()),
+                         static_cast<std::streamsize>(batch_payload.size() * sizeof(std::complex<double>)));
+            if (!stream.good())
+            {
+                throw std::runtime_error("Failed while writing direct G-sum reader-v1 output: " + path);
+            }
+        }
+
+        batch_block_begin = batch_block_end;
+        batch_atom_begin = batch_atom_end;
+    }
+}
+
+void write_distributed_metadata(const DistributedResult& result,
+                                const Metadata& metadata,
+                                const std::string& path)
+{
+    write_metadata_impl(result.matrix.dimension,
+                        result.regular_g_count,
+                        result.hermitian_residual,
+                        result.elapsed_seconds,
+                        true,
+                        result.peak_local_mb,
+                        metadata,
+                        path);
+}
+#endif
+
 std::string format_method_metadata(const MethodMetadata& metadata)
 {
     if (metadata.method.empty() || !std::isfinite(metadata.ecut_ry)
