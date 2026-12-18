@@ -1169,30 +1169,8 @@ SternheimerFEMolecularResult run_sternheimer_fe_periodic(const SternheimerFEPeri
             }
         }
 
-        std::vector<std::vector<std::vector<std::complex<double>>>> sources(
-            n_src_occ, std::vector<std::vector<std::complex<double>>>(static_cast<std::size_t>(nchannel)));
-#pragma omp parallel
-        {
-            std::vector<std::complex<double>> prod_quad(nquad_total);
-#pragma omp for schedule(static)
-            for (int alpha = 0; alpha < nchannel; ++alpha)
-            {
-                const auto& vq = vtilde_quad[static_cast<std::size_t>(alpha)];
-                for (std::size_t n = 0; n < n_src_occ; ++n)
-                {
-                    const auto& sq = src_u_quad[n];
-                    for (std::size_t q = 0; q < nquad_total; ++q) { prod_quad[q] = -vq[q] * sq[q]; }
-                    project_sternheimer_fe_quadrature_values(quad_cache, prod_quad,
-                                                             sources[n][static_cast<std::size_t>(alpha)]);
-                }
-            }
-        }
-
-        // Assemble chi0 for this (k, k+q) pair.
-        // Note: occupied projector uses target_occ_fe at K=k+q, while occupied_energies
-        // and occupations come from the source k-point!  Because assemble_sternheimer_fe_chi0
-        // uses input.occupied BOTH as the projector block and to determine nocc, we check
-        // n_src_occ == target_occ_fe.size() (always true for insulators).
+        // Assemble chi0 for this (k, k+q) pair using on-demand per-band RHS projection
+        // to avoid materializing sources[nocc][nchannel][ndof] (which can exceed 150-200 GB).
         if (n_src_occ != target_occ_fe.size())
         {
             throw std::runtime_error("FE periodic driver: insulator requires equal source and target occupied band counts.");
@@ -1204,7 +1182,25 @@ SternheimerFEMolecularResult run_sternheimer_fe_periodic(const SternheimerFEPeri
         chi0_input.occupations = pair.source_occupations;
         chi0_input.retained = std::move(target_ret_fe);
         chi0_input.retained_energies = std::move(retained_energies_ha);
-        chi0_input.channel_sources = std::move(sources);
+        chi0_input.num_channels_override = nchannel;
+        chi0_input.channel_sources_band_provider = [&](int n, std::complex<double>* out_b_flat) {
+            const auto& sq = src_u_quad[static_cast<std::size_t>(n)];
+#pragma omp parallel
+            {
+                std::vector<std::complex<double>> prod_quad(nquad_total);
+                std::vector<std::complex<double>> col_buf;
+#pragma omp for schedule(static)
+                for (int alpha = 0; alpha < nchannel; ++alpha)
+                {
+                    const auto& vq = vtilde_quad[static_cast<std::size_t>(alpha)];
+                    for (std::size_t q = 0; q < nquad_total; ++q) { prod_quad[q] = -vq[q] * sq[q]; }
+                    project_sternheimer_fe_quadrature_values(quad_cache, prod_quad, col_buf);
+                    std::memcpy(out_b_flat + static_cast<std::size_t>(alpha) * static_cast<std::size_t>(ndof),
+                                col_buf.data(),
+                                static_cast<std::size_t>(ndof) * sizeof(std::complex<double>));
+                }
+            }
+        };
         chi0_input.channel_begin = input.channel_begin;
         chi0_input.channel_end = input.channel_end;
         chi0_input.frequencies = input.frequencies_ha;

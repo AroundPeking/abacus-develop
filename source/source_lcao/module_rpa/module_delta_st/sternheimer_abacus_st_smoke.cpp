@@ -4869,6 +4869,85 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
     double gamma_projection_relative_error = -1.0;
     const bool evaluate_gamma_projection
         = gamma_qpoint && !use_supercell_translation_sum && !periodic_abfs.densities.empty();
+    const bool auto_strict2d_gamma_matched = (gamma_qpoint
+                                              && runtime.input.exx_ewald_dimension == 2
+                                              && env_is_true("ABACUS_STERNHEIMER_PERIODIC_STRICT2D"));
+    const bool need_matched_coulomb = ((auto_strict2d_gamma_matched
+                                        || env_is_true("ABACUS_STERNHEIMER_WRITE_MATCHED_COULOMB")
+                                        || env_is_true("ABACUS_STERNHEIMER_MATCHED_COULOMB_ONLY"))
+                                       && !periodic_abfs.densities.empty());
+    // Compute V_grid = dV * D^H * P and monopoles q_mono ONCE via OpenMP-tiled,
+    // grid-slab-blocked BLAS-3 (~0.6 GB scratch instead of 2 * ng * nc = 118+ GB)
+    // so both gamma_projection_relative_error and strict2D matched Coulomb reuse it
+    // without allocating full (ng x nc) copies or stalling on single-threaded zgemm.
+    std::vector<std::complex<double>> shared_vmat_cm;
+    std::vector<std::complex<double>> shared_q_mono;
+    if (evaluate_gamma_projection || (need_matched_coulomb && runtime.rank == 0))
+    {
+        const std::size_t ng = grid_data.grid.size();
+        const std::size_t nc = periodic_abfs.potentials.size();
+        if (periodic_abfs.densities.size() != nc || nc == 0 || ng == 0)
+        {
+            throw std::invalid_argument("Sternheimer grid Coulomb contraction received inconsistent dimensions.");
+        }
+        shared_vmat_cm.assign(nc * nc, std::complex<double>(0.0, 0.0));
+        shared_q_mono.assign(nc, std::complex<double>(0.0, 0.0));
+        constexpr std::size_t blk_max = 16384;
+        const std::size_t blk_cap = std::min(ng, blk_max);
+        std::vector<std::complex<double>> d_slab(blk_cap * nc);
+        std::vector<std::complex<double>> p_slab(blk_cap * nc);
+        constexpr std::size_t tile_n = 64;
+        const std::size_t n_tiles = (nc + tile_n - 1) / tile_n;
+        const std::complex<double> alpha(grid_data.volume_element, 0.0);
+        const std::complex<double> beta(1.0, 0.0);
+        for (std::size_t ir0 = 0; ir0 < ng; ir0 += blk_max)
+        {
+            const std::size_t blk = std::min(blk_max, ng - ir0);
+#pragma omp parallel for schedule(static)
+            for (std::size_t j = 0; j < nc; ++j)
+            {
+                const auto* dsrc = periodic_abfs.densities[j].potential_r.data() + ir0;
+                const auto* psrc = periodic_abfs.potentials[j].potential_r.data() + ir0;
+                auto* ddst = d_slab.data() + j * blk;
+                auto* pdst = p_slab.data() + j * blk;
+                std::complex<double> qsum(0.0, 0.0);
+                for (std::size_t r = 0; r < blk; ++r)
+                {
+                    const auto dval = dsrc[r];
+                    ddst[r] = dval;
+                    pdst[r] = psrc[r];
+                    qsum += dval;
+                }
+                shared_q_mono[j] += qsum * grid_data.volume_element;
+            }
+            const int k_i = static_cast<int>(blk);
+            const int ldc_i = static_cast<int>(nc);
+#pragma omp parallel for collapse(2) schedule(dynamic)
+            for (std::size_t rt = 0; rt < n_tiles; ++rt)
+            {
+                for (std::size_t ct = 0; ct < n_tiles; ++ct)
+                {
+                    const std::size_t r0 = rt * tile_n;
+                    const std::size_t c0 = ct * tile_n;
+                    const int rm = static_cast<int>(std::min(tile_n, nc - r0));
+                    const int cn = static_cast<int>(std::min(tile_n, nc - c0));
+                    BlasConnector::gemm_cm('C',
+                                           'N',
+                                           rm,
+                                           cn,
+                                           k_i,
+                                           alpha,
+                                           d_slab.data() + r0 * blk,
+                                           k_i,
+                                           p_slab.data() + c0 * blk,
+                                           k_i,
+                                           beta,
+                                           shared_vmat_cm.data() + r0 + nc * c0,
+                                           ldc_i);
+                }
+            }
+        }
+    }
     if (evaluate_gamma_projection)
     {
         const auto target = SternheimerRPA::read_coulomb_v1_files(
@@ -4878,40 +4957,36 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
         {
             throw std::runtime_error("Periodic Gamma Sternheimer full-Coulomb v1 metadata do not match the grid ABFS.");
         }
-        gamma_projection_relative_error
-            = compare_sternheimer_periodic_coulomb_projection(periodic_abfs.densities,
-                                                               periodic_abfs.potentials,
-                                                               target.values,
-                                                               grid_data.volume_element)
-                  .relative_error;
+        const std::size_t nc = periodic_abfs.potentials.size();
+        if (target.values.size() != nc * nc)
+        {
+            throw std::invalid_argument("Sternheimer Coulomb projection comparison received inconsistent dimensions.");
+        }
+        double target_norm_squared = 0.0;
+        double difference_norm_squared = 0.0;
+        for (std::size_t row = 0; row != nc; ++row)
+        {
+            for (std::size_t col = 0; col != nc; ++col)
+            {
+                const auto tgt = target.values[row * nc + col];
+                target_norm_squared += std::norm(tgt);
+                difference_norm_squared += std::norm(tgt - shared_vmat_cm[row + nc * col]);
+            }
+        }
+        if (!(target_norm_squared > 0.0))
+        {
+            throw std::invalid_argument("Sternheimer target Coulomb matrix has zero norm.");
+        }
+        gamma_projection_relative_error = std::sqrt(difference_norm_squared / target_norm_squared);
     }
-    const bool auto_strict2d_gamma_matched = (gamma_qpoint
-                                              && runtime.input.exx_ewald_dimension == 2
-                                              && env_is_true("ABACUS_STERNHEIMER_PERIODIC_STRICT2D"));
-    if ((auto_strict2d_gamma_matched
-         || env_is_true("ABACUS_STERNHEIMER_WRITE_MATCHED_COULOMB")
-         || env_is_true("ABACUS_STERNHEIMER_MATCHED_COULOMB_ONLY"))
-        && !periodic_abfs.densities.empty())
+    if (need_matched_coulomb)
     {
         if (runtime.rank == 0)
         {
             const std::size_t ng = grid_data.grid.size();
             const std::size_t nc = periodic_abfs.potentials.size();
-            std::vector<std::complex<double>> dens_cm(ng * nc), pot_cm(ng * nc);
-            std::vector<std::complex<double>> q_mono(nc, std::complex<double>(0.0, 0.0));
-            for (std::size_t j = 0; j < nc; ++j)
-            {
-                std::complex<double> qsum(0.0, 0.0);
-                for (std::size_t r = 0; r < ng; ++r)
-                {
-                    const auto dval = periodic_abfs.densities[j].potential_r[r];
-                    dens_cm[r + ng * j] = dval;
-                    pot_cm[r + ng * j] = periodic_abfs.potentials[j].potential_r[r];
-                    qsum += dval;
-                }
-                q_mono[j] = qsum * grid_data.volume_element;
-            }
-            auto vmat = sternheimer_abf_coulomb_panel(dens_cm, pot_cm, ng, nc, nc, grid_data.volume_element);
+            auto& vmat = shared_vmat_cm;
+            const auto& q_mono = shared_q_mono;
             for (std::size_t i = 0; i < nc; ++i)
             {
                 vmat[i + nc * i] = std::complex<double>(vmat[i + nc * i].real(), 0.0);
@@ -4960,7 +5035,7 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
             const std::int32_t nat32 = static_cast<std::int32_t>(natoms);
             const std::int32_t nblk32 = static_cast<std::int32_t>(pairs.size());
             std::int64_t next_off = 6 * static_cast<std::int64_t>(sizeof(std::int32_t))
-                                    + natoms * static_cast<std::int64_t>(sizeof(std::int32_t))
+                                    + natoms * static_cast<std::int32_t>(sizeof(std::int32_t))
                                     + static_cast<std::int64_t>(pairs.size()) * (sizeof(std::int32_t) + sizeof(std::int64_t));
             std::vector<std::int64_t> offsets;
             offsets.reserve(pairs.size());
@@ -4992,6 +5067,10 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
             return;
         }
     }
+    shared_vmat_cm.clear();
+    shared_vmat_cm.shrink_to_fit();
+    shared_q_mono.clear();
+    shared_q_mono.shrink_to_fit();
     const std::vector<SternheimerABFBlochGridChannel>& channels = periodic_abfs.potentials;
     append_chi0_progress_event("channels_ready",
                                0,
@@ -5024,6 +5103,15 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                                                            grid_data.volume_element);
             }
         }
+    }
+    // Release ABF density fields (~59-64 GB on 3x3 hBN+H2O) before entering the
+    // Sternheimer FE / FD solver; only periodic_abfs.potentials is needed downstream.
+    if (!periodic_abfs.densities.empty())
+    {
+        std::vector<SternheimerABFBlochGridChannel>().swap(periodic_abfs.densities);
+    }
+    if (runtime.rank == 0)
+    {
         if (sternheimer_abfs_diag_only_enabled())
         {
             out << "status abfs_diag_only\n";

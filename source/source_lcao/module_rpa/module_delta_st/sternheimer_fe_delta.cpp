@@ -2340,9 +2340,11 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
         active.reserve(static_cast<std::size_t>(nbatch));
         for (int j = 0; j < nbatch; ++j) { if (!col_done[static_cast<std::size_t>(j)]) { active.push_back(j); } }
 
-        // Arnoldi basis V[0..m] stored as (m+1) arrays of size ndof * nbatch (indexed by original col)
+        // Arnoldi basis V[0..m] lazily sized per Krylov step to avoid allocating all (m+1)
+        // vectors when FDM converges in ~10-15 iterations.
         auto& V = ws.V; if (static_cast<int>(V.size()) < m + 1) { V.resize(static_cast<std::size_t>(m) + 1); }
-        for (int s = 0; s <= m; ++s) { V[static_cast<std::size_t>(s)].resize(static_cast<std::size_t>(ndof) * static_cast<std::size_t>(nbatch)); }
+        const std::size_t v_vec_len = static_cast<std::size_t>(ndof) * static_cast<std::size_t>(nbatch);
+        if (V[0].size() < v_vec_len) { V[0].resize(v_vec_len); }
         auto& H = ws.H; H.resize(static_cast<std::size_t>(nbatch)); for (int j = 0; j < nbatch; ++j) { H[static_cast<std::size_t>(j)].resize(static_cast<std::size_t>(m + 1) * static_cast<std::size_t>(m)); }
         auto& G = ws.G; G.resize(static_cast<std::size_t>(nbatch)); for (int j = 0; j < nbatch; ++j) { G[static_cast<std::size_t>(j)].resize(static_cast<std::size_t>(m + 1)); }
         auto& CS0 = ws.CS0; CS0.resize(static_cast<std::size_t>(nbatch)); for (int j = 0; j < nbatch; ++j) { CS0[static_cast<std::size_t>(j)].resize(static_cast<std::size_t>(m)); }
@@ -2372,6 +2374,10 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
             std::vector<int> inner_active = active;
             for (int kk = 0; kk < m && !inner_active.empty(); ++kk)
             {
+                if (V[static_cast<std::size_t>(kk + 1)].size() < v_vec_len)
+                {
+                    V[static_cast<std::size_t>(kk + 1)].resize(v_vec_len);
+                }
                 const int nin = static_cast<int>(inner_active.size());
 #pragma omp parallel for schedule(static) num_threads(std::min(inner_thr, nin)) if(inner_thr > 1 && nin > 1)
                 for (int a = 0; a < nin; ++a)

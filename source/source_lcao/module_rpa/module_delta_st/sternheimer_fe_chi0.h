@@ -19,6 +19,7 @@
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_hamiltonian.h"
 
 #include <complex>
+#include <functional>
 #include <vector>
 
 namespace ModuleRI
@@ -38,6 +39,10 @@ struct SternheimerFEChi0Input
     std::vector<double> retained_energies;
     // Channel sources: channel_sources[n][alpha] is b_{n alpha}.
     std::vector<std::vector<std::vector<std::complex<double>>>> channel_sources;
+    // Optional streaming per-band source provider: if set, fills out_b_flat (ndof x nchannel,
+    // column-major) for occupied state n on demand, avoiding allocating channel_sources[nocc][nch][ndof].
+    int num_channels_override = 0;
+    std::function<void(int, std::complex<double>*)> channel_sources_band_provider;
     // Optional precomputed internal couplings v_{n, alpha, a} = -V_{a, n}^alpha
     // in Hartree (for isolated_ri analytic AO contraction).  Empty -> use <a_a|b_{n alpha}>.
     std::vector<std::vector<std::vector<std::complex<double>>>> channel_v_override;

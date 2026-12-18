@@ -53,13 +53,18 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
     {
         throw std::invalid_argument("FE chi0: occupied energies and states differ in size.");
     }
-    const int nchannel = static_cast<int>(input.channel_sources[0].size());
-    if (nchannel == 0) { throw std::invalid_argument("FE chi0 needs at least one channel."); }
-    for (const auto& per_state: input.channel_sources)
+    const bool use_band_provider = static_cast<bool>(input.channel_sources_band_provider);
+    const int nchannel = use_band_provider ? input.num_channels_override
+                                           : (input.channel_sources.empty() ? 0 : static_cast<int>(input.channel_sources[0].size()));
+    if (nchannel <= 0) { throw std::invalid_argument("FE chi0 needs at least one channel."); }
+    if (!use_band_provider)
     {
-        if (static_cast<int>(per_state.size()) != nchannel)
+        for (const auto& per_state: input.channel_sources)
         {
-            throw std::invalid_argument("FE chi0: every occupied state needs the same channel count.");
+            if (static_cast<int>(per_state.size()) != nchannel)
+            {
+                throw std::invalid_argument("FE chi0: every occupied state needs the same channel count.");
+            }
         }
     }
 
@@ -210,19 +215,35 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
                 entry.n = n;
                 entry.occ = occ;
                 entry.eps_n = input.occupied_energies[static_cast<std::size_t>(n)];
-                const auto& sources_n = input.channel_sources[static_cast<std::size_t>(n)];
-
-#pragma omp parallel for schedule(static)
-                for (int row = 0; row < nchannel; ++row)
+                if (use_band_provider)
                 {
-                    std::memcpy(&b_flat[static_cast<std::size_t>(row) * static_cast<std::size_t>(ndof)],
-                                sources_n[static_cast<std::size_t>(row)].data(),
-                                static_cast<std::size_t>(ndof) * sizeof(std::complex<double>));
+                    input.channel_sources_band_provider(n, b_flat.data());
                     if (use_v_override && nretained > 0)
                     {
-                        std::memcpy(&v_flat[static_cast<std::size_t>(row) * static_cast<std::size_t>(nretained)],
-                                    input.channel_v_override[static_cast<std::size_t>(n)][static_cast<std::size_t>(row)].data(),
-                                    static_cast<std::size_t>(nretained) * sizeof(std::complex<double>));
+#pragma omp parallel for schedule(static)
+                        for (int row = 0; row < nchannel; ++row)
+                        {
+                            std::memcpy(&v_flat[static_cast<std::size_t>(row) * static_cast<std::size_t>(nretained)],
+                                        input.channel_v_override[static_cast<std::size_t>(n)][static_cast<std::size_t>(row)].data(),
+                                        static_cast<std::size_t>(nretained) * sizeof(std::complex<double>));
+                        }
+                    }
+                }
+                else
+                {
+                    const auto& sources_n = input.channel_sources[static_cast<std::size_t>(n)];
+#pragma omp parallel for schedule(static)
+                    for (int row = 0; row < nchannel; ++row)
+                    {
+                        std::memcpy(&b_flat[static_cast<std::size_t>(row) * static_cast<std::size_t>(ndof)],
+                                    sources_n[static_cast<std::size_t>(row)].data(),
+                                    static_cast<std::size_t>(ndof) * sizeof(std::complex<double>));
+                        if (use_v_override && nretained > 0)
+                        {
+                            std::memcpy(&v_flat[static_cast<std::size_t>(row) * static_cast<std::size_t>(nretained)],
+                                        input.channel_v_override[static_cast<std::size_t>(n)][static_cast<std::size_t>(row)].data(),
+                                        static_cast<std::size_t>(nretained) * sizeof(std::complex<double>));
+                        }
                     }
                 }
 
@@ -320,12 +341,18 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
             std::vector<BGTask> tasks;
             const int G = static_cast<int>(group.size());
             // Balanced 1-wave or multi-wave partitioning across all G bands to eliminate stragglers
+            const bool explicit_bg_lb = (std::getenv("ABACUS_STERNHEIMER_FE_LOCAL_BATCH") != nullptr
+                                         && std::atoi(std::getenv("ABACUS_STERNHEIMER_FE_LOCAL_BATCH")) > 0);
             for (int g = 0; g < G; ++g)
             {
                 const int sc = group[static_cast<std::size_t>(g)].solve_ch;
-                int nb_g = std::max(1, (sc + bg_lb - 1) / std::max(1, bg_lb));
                 const int ideal_g = std::max(1, omp_threads / G);
-                if (nb_g > ideal_g && nb_g <= (ideal_g * 5) / 4)
+                int nb_g = std::max(1, (sc + bg_lb - 1) / std::max(1, bg_lb));
+                if (!explicit_bg_lb && sc <= ideal_g * 32)
+                {
+                    nb_g = std::min(sc, ideal_g);
+                }
+                else if (nb_g > ideal_g && nb_g <= (ideal_g * 5) / 4)
                 {
                     // Snap slight overshoot (e.g. 34 -> 32) to exact 1-wave per thread!
                     nb_g = ideal_g;
@@ -480,19 +507,35 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
         const double occ = use_occupations ? input.occupations[static_cast<std::size_t>(n)] : 1.0;
         if (occ == 0.0) { continue; }
         const double eps_n = input.occupied_energies[static_cast<std::size_t>(n)];
-        const auto& sources_n = input.channel_sources[static_cast<std::size_t>(n)];
-
-#pragma omp parallel for schedule(static)
-        for (int row = 0; row < nchannel; ++row)
+        if (use_band_provider)
         {
-            std::memcpy(&b_flat[static_cast<std::size_t>(row) * static_cast<std::size_t>(ndof)],
-                        sources_n[static_cast<std::size_t>(row)].data(),
-                        static_cast<std::size_t>(ndof) * sizeof(std::complex<double>));
+            input.channel_sources_band_provider(n, b_flat.data());
             if (use_v_override && nretained > 0)
             {
-                std::memcpy(&v_flat[static_cast<std::size_t>(row) * static_cast<std::size_t>(nretained)],
-                            input.channel_v_override[static_cast<std::size_t>(n)][static_cast<std::size_t>(row)].data(),
-                            static_cast<std::size_t>(nretained) * sizeof(std::complex<double>));
+#pragma omp parallel for schedule(static)
+                for (int row = 0; row < nchannel; ++row)
+                {
+                    std::memcpy(&v_flat[static_cast<std::size_t>(row) * static_cast<std::size_t>(nretained)],
+                                input.channel_v_override[static_cast<std::size_t>(n)][static_cast<std::size_t>(row)].data(),
+                                static_cast<std::size_t>(nretained) * sizeof(std::complex<double>));
+                }
+            }
+        }
+        else
+        {
+            const auto& sources_n = input.channel_sources[static_cast<std::size_t>(n)];
+#pragma omp parallel for schedule(static)
+            for (int row = 0; row < nchannel; ++row)
+            {
+                std::memcpy(&b_flat[static_cast<std::size_t>(row) * static_cast<std::size_t>(ndof)],
+                            sources_n[static_cast<std::size_t>(row)].data(),
+                            static_cast<std::size_t>(ndof) * sizeof(std::complex<double>));
+                if (use_v_override && nretained > 0)
+                {
+                    std::memcpy(&v_flat[static_cast<std::size_t>(row) * static_cast<std::size_t>(nretained)],
+                                input.channel_v_override[static_cast<std::size_t>(n)][static_cast<std::size_t>(row)].data(),
+                                static_cast<std::size_t>(nretained) * sizeof(std::complex<double>));
+                }
             }
         }
 
@@ -819,74 +862,129 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
         std::fflush(stderr);
     }
 #else
-#pragma omp parallel for schedule(dynamic)
-    for (int alpha = channel_begin; alpha < channel_end; ++alpha)
+    if (use_band_provider)
     {
-        bool local_converged = true;
-        int local_max_iter = 0;
-        double local_max_res = 0.0;
+        std::vector<std::complex<double>> b_flat_n(static_cast<std::size_t>(ndof) * static_cast<std::size_t>(nchannel));
         for (int n = 0; n < nocc; ++n)
         {
             const double occ = use_occupations ? input.occupations[static_cast<std::size_t>(n)] : 1.0;
             if (occ == 0.0) { continue; }
             const double eps_n = input.occupied_energies[static_cast<std::size_t>(n)];
-            const auto& source_n_alpha = input.channel_sources[static_cast<std::size_t>(n)][static_cast<std::size_t>(alpha)];
-            const std::vector<std::complex<double>>* v_override_ptr
-                = use_v_override
-                      ? &input.channel_v_override[static_cast<std::size_t>(n)][static_cast<std::size_t>(alpha)]
-                      : nullptr;
-            std::vector<std::complex<double>> prev_external;
-            for (int fi = 0; fi < nfreq; ++fi)
+            input.channel_sources_band_provider(n, b_flat_n.data());
+#pragma omp parallel for schedule(dynamic)
+            for (int alpha = channel_begin; alpha < channel_end; ++alpha)
             {
-                const int ifreq = freq_order[static_cast<std::size_t>(fi)];
-                const double omega = input.frequencies[static_cast<std::size_t>(ifreq)];
-                const SternheimerFESolveResult solve = solve_sternheimer_fe_delta_prepared(
-                    hamiltonian,
-                    k,
-                    prepared,
-                    omega,
-                    source_n_alpha,
-                    options,
-                    v_override_ptr,
-                    prev_external.empty() ? nullptr : &prev_external,
-                    &eps_n);
-                prev_external = solve.external;
-                if (!solve.converged || solve.relative_residual > options.tolerance * 10.0)
+                bool local_converged = true;
+                int local_max_iter = 0;
+                double local_max_res = 0.0;
+                const std::complex<double>* src_ptr = b_flat_n.data() + static_cast<std::size_t>(alpha) * static_cast<std::size_t>(ndof);
+                std::vector<std::complex<double>> source_n_alpha(src_ptr, src_ptr + ndof);
+                const std::vector<std::complex<double>>* v_override_ptr
+                    = use_v_override
+                          ? &input.channel_v_override[static_cast<std::size_t>(n)][static_cast<std::size_t>(alpha)]
+                          : nullptr;
+                std::vector<std::complex<double>> prev_external;
+                for (int fi = 0; fi < nfreq; ++fi)
                 {
-                    local_converged = false;
-                }
-                local_max_iter = std::max(local_max_iter, solve.iterations);
-                local_max_res = std::max(local_max_res, solve.relative_residual);
-
-                auto& partial = partials[static_cast<std::size_t>(ifreq)];
-                for (int row = 0; row < nchannel; ++row)
-                {
-                    const auto& b_row = input.channel_sources[static_cast<std::size_t>(n)][static_cast<std::size_t>(row)];
-                    std::complex<double> entry(0.0, 0.0);
-                    if (use_v_override)
+                    const int ifreq = freq_order[static_cast<std::size_t>(fi)];
+                    const double omega = input.frequencies[static_cast<std::size_t>(ifreq)];
+                    const SternheimerFESolveResult solve = solve_sternheimer_fe_delta_prepared(
+                        hamiltonian, k, prepared, omega, source_n_alpha, options,
+                        v_override_ptr, prev_external.empty() ? nullptr : &prev_external, &eps_n);
+                    prev_external = solve.external;
+                    if (!solve.converged || solve.relative_residual > options.tolerance * 10.0) { local_converged = false; }
+                    local_max_iter = std::max(local_max_iter, solve.iterations);
+                    local_max_res = std::max(local_max_res, solve.relative_residual);
+                    auto& partial = partials[static_cast<std::size_t>(ifreq)];
+                    const auto& x_vec = use_v_override ? solve.external : solve.solution;
+                    for (int row = 0; row < nchannel; ++row)
                     {
-                        entry = -dot(b_row, solve.external);
-                        const auto& v_row = input.channel_v_override[static_cast<std::size_t>(n)][static_cast<std::size_t>(row)];
-                        for (std::size_t a = 0; a < solve.coefficients.size(); ++a)
+                        const std::complex<double>* brow = b_flat_n.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(ndof);
+                        std::complex<double> sum(0.0, 0.0);
+                        for (int i = 0; i < ndof; ++i) { sum += std::conj(brow[i]) * x_vec[static_cast<std::size_t>(i)]; }
+                        std::complex<double> entry = -sum;
+                        if (use_v_override)
                         {
-                            entry -= std::conj(v_row[a]) * solve.coefficients[a];
+                            const auto& v_row = input.channel_v_override[static_cast<std::size_t>(n)][static_cast<std::size_t>(row)];
+                            for (std::size_t a = 0; a < solve.coefficients.size(); ++a)
+                            {
+                                entry -= std::conj(v_row[a]) * solve.coefficients[a];
+                            }
                         }
+                        partial[static_cast<std::size_t>(alpha) * static_cast<std::size_t>(nchannel)
+                                + static_cast<std::size_t>(row)]
+                            += occ * entry;
                     }
-                    else
-                    {
-                        entry = -dot(b_row, solve.solution);
-                    }
-                    partial[static_cast<std::size_t>(alpha) * static_cast<std::size_t>(nchannel)
-                            + static_cast<std::size_t>(row)]
-                        += occ * entry;
+                }
+#pragma omp critical
+                {
+                    if (!local_converged) { all_converged = false; }
+                    max_iterations = std::max(max_iterations, local_max_iter);
+                    max_relative_residual = std::max(max_relative_residual, local_max_res);
                 }
             }
         }
-#pragma omp critical
+    }
+    else
+    {
+#pragma omp parallel for schedule(dynamic)
+        for (int alpha = channel_begin; alpha < channel_end; ++alpha)
         {
-            if (!local_converged) { all_converged = false; }
-            max_iterations = std::max(max_iterations, local_max_iter);
-            max_relative_residual = std::max(max_relative_residual, local_max_res);
+            bool local_converged = true;
+            int local_max_iter = 0;
+            double local_max_res = 0.0;
+            for (int n = 0; n < nocc; ++n)
+            {
+                const double occ = use_occupations ? input.occupations[static_cast<std::size_t>(n)] : 1.0;
+                if (occ == 0.0) { continue; }
+                const double eps_n = input.occupied_energies[static_cast<std::size_t>(n)];
+                const auto& source_n_alpha = input.channel_sources[static_cast<std::size_t>(n)][static_cast<std::size_t>(alpha)];
+                const std::vector<std::complex<double>>* v_override_ptr
+                    = use_v_override
+                          ? &input.channel_v_override[static_cast<std::size_t>(n)][static_cast<std::size_t>(alpha)]
+                          : nullptr;
+                std::vector<std::complex<double>> prev_external;
+                for (int fi = 0; fi < nfreq; ++fi)
+                {
+                    const int ifreq = freq_order[static_cast<std::size_t>(fi)];
+                    const double omega = input.frequencies[static_cast<std::size_t>(ifreq)];
+                    const SternheimerFESolveResult solve = solve_sternheimer_fe_delta_prepared(
+                        hamiltonian, k, prepared, omega, source_n_alpha, options,
+                        v_override_ptr, prev_external.empty() ? nullptr : &prev_external, &eps_n);
+                    prev_external = solve.external;
+                    if (!solve.converged || solve.relative_residual > options.tolerance * 10.0) { local_converged = false; }
+                    local_max_iter = std::max(local_max_iter, solve.iterations);
+                    local_max_res = std::max(local_max_res, solve.relative_residual);
+                    auto& partial = partials[static_cast<std::size_t>(ifreq)];
+                    for (int row = 0; row < nchannel; ++row)
+                    {
+                        const auto& b_row = input.channel_sources[static_cast<std::size_t>(n)][static_cast<std::size_t>(row)];
+                        std::complex<double> entry(0.0, 0.0);
+                        if (use_v_override)
+                        {
+                            entry = -dot(b_row, solve.external);
+                            const auto& v_row = input.channel_v_override[static_cast<std::size_t>(n)][static_cast<std::size_t>(row)];
+                            for (std::size_t a = 0; a < solve.coefficients.size(); ++a)
+                            {
+                                entry -= std::conj(v_row[a]) * solve.coefficients[a];
+                            }
+                        }
+                        else
+                        {
+                            entry = -dot(b_row, solve.solution);
+                        }
+                        partial[static_cast<std::size_t>(alpha) * static_cast<std::size_t>(nchannel)
+                                + static_cast<std::size_t>(row)]
+                            += occ * entry;
+                    }
+                }
+            }
+#pragma omp critical
+            {
+                if (!local_converged) { all_converged = false; }
+                max_iterations = std::max(max_iterations, local_max_iter);
+                max_relative_residual = std::max(max_relative_residual, local_max_res);
+            }
         }
     }
 #endif
