@@ -7,6 +7,9 @@
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_rpa.h"
 
 #include <algorithm>
+#ifdef __MKL
+#include <mkl_cblas.h>
+#endif
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -66,7 +69,10 @@ void validate_grid_function(const SternheimerDeltaGridFunction& function,
     check_vector_size(function.values, grid_size, context + " values");
     for (const Vector& gradient: function.gradients)
     {
-        check_vector_size(gradient, grid_size, context + " gradient");
+        if (!gradient.empty())
+        {
+            check_vector_size(gradient, grid_size, context + " gradient");
+        }
     }
 }
 
@@ -88,8 +94,11 @@ void axpy_grid_function(const Complex alpha,
     axpy(alpha, x.values, y.values);
     for (int direction = 0; direction != 3; ++direction)
     {
-        axpy(alpha, x.gradients[static_cast<std::size_t>(direction)],
-             y.gradients[static_cast<std::size_t>(direction)]);
+        const auto d = static_cast<std::size_t>(direction);
+        if (!x.gradients[d].empty() && !y.gradients[d].empty())
+        {
+            axpy(alpha, x.gradients[d], y.gradients[d]);
+        }
     }
 }
 
@@ -98,7 +107,10 @@ void scale_grid_function(SternheimerDeltaGridFunction& function, const Complex f
     scale_vector(function.values, factor);
     for (Vector& gradient: function.gradients)
     {
-        scale_vector(gradient, factor);
+        if (!gradient.empty())
+        {
+            scale_vector(gradient, factor);
+        }
     }
 }
 
@@ -1196,6 +1208,60 @@ void accumulate_delta_sternheimer_lcao_state_samples(
     }
 
     const Complex image_phase = sternheimer_bloch_phase(kpoint, lattice_translation);
+#ifdef __MKL
+    const std::size_t nstates = functions.size();
+    if (sample_size == 0 || nstates == 0) { return; }
+    std::vector<double> C_re(orbital_size * nstates);
+    std::vector<double> C_im(orbital_size * nstates);
+    for (std::size_t s = 0; s != nstates; ++s)
+    {
+        for (std::size_t o = 0; o != orbital_size; ++o)
+        {
+            const Complex w = image_phase * coefficients[s][ao_begin + o];
+            C_re[o * nstates + s] = w.real();
+            C_im[o * nstates + s] = w.imag();
+        }
+    }
+    const std::size_t chunk_max = std::min<std::size_t>(sample_size, 4096);
+    std::vector<double> buf_re(chunk_max * nstates);
+    std::vector<double> buf_im(chunk_max * nstates);
+    for (std::size_t s0 = 0; s0 < sample_size; s0 += chunk_max)
+    {
+        const std::size_t cur_n = std::min(chunk_max, sample_size - s0);
+        const int M = static_cast<int>(cur_n);
+        const int N = static_cast<int>(nstates);
+        const int K = static_cast<int>(orbital_size);
+        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K,
+                    1.0, &sampled_values[s0 * orbital_size], K, C_re.data(), N, 0.0, buf_re.data(), N);
+        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K,
+                    1.0, &sampled_values[s0 * orbital_size], K, C_im.data(), N, 0.0, buf_im.data(), N);
+#pragma omp parallel for schedule(static)
+        for (std::size_t s = 0; s < nstates; ++s)
+        {
+            auto* dst = &functions[s].values[grid_begin + s0];
+            for (std::size_t i = 0; i < cur_n; ++i)
+            {
+                dst[i] += Complex(buf_re[i * nstates + s], buf_im[i * nstates + s]);
+            }
+        }
+        for (std::size_t d = 0; d != 3; ++d)
+        {
+            cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K,
+                        1.0, &sampled_gradients[d][s0 * orbital_size], K, C_re.data(), N, 0.0, buf_re.data(), N);
+            cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K,
+                        1.0, &sampled_gradients[d][s0 * orbital_size], K, C_im.data(), N, 0.0, buf_im.data(), N);
+#pragma omp parallel for schedule(static)
+            for (std::size_t s = 0; s < nstates; ++s)
+            {
+                auto* dst = &functions[s].gradients[d][grid_begin + s0];
+                for (std::size_t i = 0; i < cur_n; ++i)
+                {
+                    dst[i] += Complex(buf_re[i * nstates + s], buf_im[i * nstates + s]);
+                }
+            }
+        }
+    }
+#else
 #pragma omp parallel for schedule(static)
     for (std::size_t sample = 0; sample != sample_size; ++sample)
     {
@@ -1224,6 +1290,7 @@ void accumulate_delta_sternheimer_lcao_state_samples(
             }
         }
     }
+#endif
 }
 
 SternheimerDeltaGridFunction linear_combination_delta_sternheimer_grid_functions(

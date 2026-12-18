@@ -5420,13 +5420,13 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                 local_symm.analy_sys(ucell.lat, ucell.st, ucell.atoms, ofs_null, 1.0e-6,
                                      runtime.input.nspin, "scf", cal_symm_repr);
                 ModuleSymmetry::Symmetry::symm_flag = saved_symm_flag;
-                if (local_symm.nrotk > 1)
+                if (local_symm.nrotk >= 1)
                 {
                     symm_ptr = &local_symm;
                 }
             }
             const ModuleSymmetry::Symmetry& symm = *symm_ptr;
-            if (symm.nrotk > 1)
+            if (symm.nrotk >= 1)
             {
                 const std::array<int, 3> fe_n_axes = {fe_n1, fe_n2, fe_nz};
                 const std::array<double, 3> fe_g_axes = {fe_grade_xy, fe_grade_xy,

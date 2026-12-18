@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
 #include <stdexcept>
 
 #ifdef __MKL
@@ -1756,6 +1757,27 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
     auto& c_cf = ws.c_cf;
     const std::complex<float> one_cf(1.0f, 0.0f), zero_cf(0.0f, 0.0f), minus_one_cf(-1.0f, 0.0f);
 
+    const int inner_thr = [&]() {
+        if (const char* it_env = std::getenv("ABACUS_STERNHEIMER_FE_INNER_THREADS"))
+        {
+            const int v = std::atoi(it_env);
+            if (v > 0) { return v; }
+        }
+        if (const char* ot_env = std::getenv("ABACUS_STERNHEIMER_FE_OUTER_THREADS"))
+        {
+            const int ot = std::atoi(ot_env);
+            if (ot > 0)
+            {
+                int tot = 1;
+#ifdef _OPENMP
+                tot = std::max(1, omp_get_max_threads());
+#endif
+                return std::max(1, tot / ot);
+            }
+        }
+        return 1;
+    }();
+
     auto fp32_proj_delta = [&](const float* a1_r, const float* a2_r,
                                const std::complex<float>* a1_c, const std::complex<float>* a2_c,
                                int m_dim, const Complex* x_in, Complex* y_out, int ncols,
@@ -1819,6 +1841,7 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
             x_cf.resize(ntot);
             y_cf.resize(ntot);
             c_cf.resize(static_cast<std::size_t>(m_dim) * static_cast<std::size_t>(ncols));
+#pragma omp parallel for schedule(static) num_threads(inner_thr) if(inner_thr > 1 && ntot > 65536)
             for (std::size_t i = 0; i < ntot; ++i)
             {
                 x_cf[i] = std::complex<float>(static_cast<float>(x_in[i].real()), static_cast<float>(x_in[i].imag()));
@@ -1840,6 +1863,7 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
             const std::complex<float> alpha_cf(sign_f, 0.0f);
             cblas_cgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, ndof, ncols, m_dim,
                         &alpha_cf, a2_c, ndof, c_cf.data(), m_dim, &zero_cf, y_cf.data(), ndof);
+#pragma omp parallel for schedule(static) num_threads(inner_thr) if(inner_thr > 1 && ntot > 65536)
             for (std::size_t i = 0; i < ntot; ++i)
             {
                 y_out[i] += Complex(static_cast<double>(y_cf[i].real()), static_cast<double>(y_cf[i].imag()));
@@ -1863,6 +1887,23 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
         }
         if (do_prof) { ws.t_proj += dt_s(t_p0); }
         const auto t_h0 = do_prof ? now_s() : std::chrono::steady_clock::time_point{};
+        if (inner_thr > 1 && ncols > 1)
+        {
+            const int nthr = std::min(inner_thr, ncols);
+#pragma omp parallel num_threads(nthr)
+            {
+                std::vector<Complex> xc(static_cast<std::size_t>(ndof));
+                std::vector<Complex> yc(static_cast<std::size_t>(ndof));
+#pragma omp for schedule(static)
+                for (int j = 0; j < ncols; ++j)
+                {
+                    std::memcpy(xc.data(), px_batch.data() + static_cast<std::size_t>(j) * ndof, ndof * sizeof(Complex));
+                    hamiltonian.apply_shifted(k, shift_s, xc, yc);
+                    std::memcpy(sh_batch.data() + static_cast<std::size_t>(j) * ndof, yc.data(), ndof * sizeof(Complex));
+                }
+            }
+        }
+        else
         {
             for (int j = 0; j < ncols; ++j)
             {
@@ -1961,11 +2002,32 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
         {
             {
 
-                for (int j = 0; j < ncols; ++j)
+                if (inner_thr > 1 && ncols > 1)
                 {
-                    std::memcpy(fdm_in_col.data(), x_in + static_cast<std::size_t>(j) * ndof, ndof * sizeof(Complex));
-                    apply_fdm(prepared.fdm, fdm_shift_re, omega, fdm_in_col, fdm_out_col, fdm_b1, fdm_b2);
-                    std::memcpy(y_out + static_cast<std::size_t>(j) * ndof, fdm_out_col.data(), ndof * sizeof(Complex));
+                    const int nthr = std::min(inner_thr, ncols);
+#pragma omp parallel num_threads(nthr)
+                    {
+                        std::vector<Complex> in_c(static_cast<std::size_t>(ndof));
+                        std::vector<Complex> out_c(static_cast<std::size_t>(ndof));
+                        std::vector<Complex> b1_c(static_cast<std::size_t>(ndof));
+                        std::vector<Complex> b2_c(static_cast<std::size_t>(ndof));
+#pragma omp for schedule(static)
+                        for (int j = 0; j < ncols; ++j)
+                        {
+                            std::memcpy(in_c.data(), x_in + static_cast<std::size_t>(j) * ndof, ndof * sizeof(Complex));
+                            apply_fdm(prepared.fdm, fdm_shift_re, omega, in_c, out_c, b1_c, b2_c);
+                            std::memcpy(y_out + static_cast<std::size_t>(j) * ndof, out_c.data(), ndof * sizeof(Complex));
+                        }
+                    }
+                }
+                else
+                {
+                    for (int j = 0; j < ncols; ++j)
+                    {
+                        std::memcpy(fdm_in_col.data(), x_in + static_cast<std::size_t>(j) * ndof, ndof * sizeof(Complex));
+                        apply_fdm(prepared.fdm, fdm_shift_re, omega, fdm_in_col, fdm_out_col, fdm_b1, fdm_b2);
+                        std::memcpy(y_out + static_cast<std::size_t>(j) * ndof, fdm_out_col.data(), ndof * sizeof(Complex));
+                    }
                 }
             }
             if (do_prof) { ws.t_fdm += dt_s(t_f0); }
@@ -2042,8 +2104,9 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
     std::vector<double> bnorm(static_cast<std::size_t>(nbatch), 0.0);
     std::vector<int> col_iters(static_cast<std::size_t>(nbatch), 0);
     std::vector<double> col_res(static_cast<std::size_t>(nbatch), 0.0);
-    std::vector<bool> col_done(static_cast<std::size_t>(nbatch), false);
-    std::vector<bool> col_conv(static_cast<std::size_t>(nbatch), false);
+    std::vector<std::uint8_t> col_done(static_cast<std::size_t>(nbatch), 0);
+    std::vector<std::uint8_t> col_conv(static_cast<std::size_t>(nbatch), 0);
+#pragma omp parallel for schedule(static) num_threads(std::min(inner_thr, nbatch)) if(inner_thr > 1 && nbatch > 1)
     for (int j = 0; j < nbatch; ++j)
     {
         const Complex* rc = rhs.data() + static_cast<std::size_t>(j) * ndof;
@@ -2099,6 +2162,7 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
         if (!active.empty())
         {
             const int nact = static_cast<int>(active.size());
+#pragma omp parallel for schedule(static) num_threads(std::min(inner_thr, nact)) if(inner_thr > 1 && nact > 1)
             for (int a = 0; a < nact; ++a)
             {
                 std::memcpy(work1.data() + static_cast<std::size_t>(a) * ndof,
@@ -2106,6 +2170,7 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
                             ndof * sizeof(Complex));
             }
             precond_batch(work1.data(), work2.data(), nact);
+#pragma omp parallel for schedule(static) num_threads(std::min(inner_thr, nact)) if(inner_thr > 1 && nact > 1)
             for (int a = 0; a < nact; ++a)
             {
                 const int col = active[static_cast<std::size_t>(a)];
@@ -2122,6 +2187,7 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
         while (!active.empty() && iter < max_it)
         {
             const int nact = static_cast<int>(active.size());
+#pragma omp parallel for schedule(static) num_threads(std::min(inner_thr, nact)) if(inner_thr > 1 && nact > 1)
             for (int a = 0; a < nact; ++a)
             {
                 std::memcpy(work1.data() + static_cast<std::size_t>(a) * ndof,
@@ -2130,6 +2196,7 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
             }
             apply_batch(work1.data(), work2.data(), nact);
             ++iter;
+#pragma omp parallel for schedule(static) num_threads(std::min(inner_thr, nact)) if(inner_thr > 1 && nact > 1)
             for (int a = 0; a < nact; ++a)
             {
                 const int col = active[static_cast<std::size_t>(a)];
@@ -2174,6 +2241,7 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
             if (active.empty() || iter >= max_it) { break; }
 
             const int nact2 = static_cast<int>(active.size());
+#pragma omp parallel for schedule(static) num_threads(std::min(inner_thr, nact2)) if(inner_thr > 1 && nact2 > 1)
             for (int a = 0; a < nact2; ++a)
             {
                 std::memcpy(work1.data() + static_cast<std::size_t>(a) * ndof,
@@ -2181,6 +2249,7 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
                             ndof * sizeof(Complex));
             }
             precond_batch(work1.data(), work2.data(), nact2);
+#pragma omp parallel for schedule(static) num_threads(std::min(inner_thr, nact2)) if(inner_thr > 1 && nact2 > 1)
             for (int a = 0; a < nact2; ++a)
             {
                 const int col = active[static_cast<std::size_t>(a)];
@@ -2283,6 +2352,7 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
         while (!active.empty())
         {
             const int nact = static_cast<int>(active.size());
+#pragma omp parallel for schedule(static) num_threads(std::min(inner_thr, nact)) if(inner_thr > 1 && nact > 1)
             for (int a = 0; a < nact; ++a)
             {
                 const int col = active[static_cast<std::size_t>(a)];
@@ -2303,6 +2373,7 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
             for (int kk = 0; kk < m && !inner_active.empty(); ++kk)
             {
                 const int nin = static_cast<int>(inner_active.size());
+#pragma omp parallel for schedule(static) num_threads(std::min(inner_thr, nin)) if(inner_thr > 1 && nin > 1)
                 for (int a = 0; a < nin; ++a)
                 {
                     const int col = inner_active[static_cast<std::size_t>(a)];
@@ -2313,7 +2384,8 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
                 precond_batch(work1.data(), work2.data(), nin);
                 apply_batch(work2.data(), work1.data(), nin);
 
-                std::vector<bool> inner_stop(static_cast<std::size_t>(nin), false);
+                std::vector<std::uint8_t> inner_stop(static_cast<std::size_t>(nin), 0);
+#pragma omp parallel for schedule(static) num_threads(std::min(inner_thr, nin)) if(inner_thr > 1 && nin > 1)
                 for (int a = 0; a < nin; ++a)
                 {
                     const int col = inner_active[static_cast<std::size_t>(a)];
@@ -2405,6 +2477,7 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
                 }
             }
             precond_batch(work1.data(), work2.data(), nact);
+#pragma omp parallel for schedule(static) num_threads(std::min(inner_thr, nact)) if(inner_thr > 1 && nact > 1)
             for (int a = 0; a < nact; ++a)
             {
                 const int col = active[static_cast<std::size_t>(a)];

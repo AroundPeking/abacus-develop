@@ -148,6 +148,316 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
     {
         v_flat.resize(static_cast<std::size_t>(nretained) * static_cast<std::size_t>(nchannel));
     }
+    const bool do_prof = (std::getenv("ABACUS_STERNHEIMER_FE_PROFILE") != nullptr);
+    int prof_max_n = nocc;
+    if (const char* pmn = std::getenv("ABACUS_STERNHEIMER_FE_PROFILE_MAX_N")) { const int v = std::atoi(pmn); if (v > 0 && v < prof_max_n) prof_max_n = v; }
+    double svd_tol = 0.0;
+    if (const char* svd_env = std::getenv("ABACUS_STERNHEIMER_FE_CHANNEL_SVD_TOL"))
+    {
+        const double parsed = std::atof(svd_env);
+        if (parsed <= 0.0) { svd_tol = 0.0; }
+        else if (parsed < 1.0) { svd_tol = parsed; }
+    }
+    int band_group = 1;
+    if (const char* bg_env = std::getenv("ABACUS_STERNHEIMER_FE_BAND_GROUP"))
+    {
+        const int parsed = std::atoi(bg_env);
+        if (parsed > 1) { band_group = std::min(parsed, std::max(1, prof_max_n)); }
+    }
+    std::vector<SternheimerFEBatchWorkspace> thread_ws(static_cast<std::size_t>(omp_threads));
+    double t_contract_all = 0.0;
+    double t_svd_all = 0.0;
+    long long svd_rank_sum = 0;
+    int svd_n_count = 0;
+    const auto t_chi0_0 = std::chrono::steady_clock::now();
+
+    if (band_group > 1 && total_ch == nchannel && total_ch > 0)
+    {
+        int bg_lb = 32;
+        if (const char* lb_env = std::getenv("ABACUS_STERNHEIMER_FE_LOCAL_BATCH"))
+        {
+            const int parsed = std::atoi(lb_env);
+            if (parsed >= 1 && parsed <= 128) { bg_lb = parsed; }
+        }
+        local_batch = bg_lb;
+        std::vector<std::complex<double>> gram_buf;
+        std::vector<double> evals_buf;
+        std::vector<std::complex<double>> tmp_nr_buf;
+
+        for (int n0 = 0; n0 < prof_max_n; n0 += band_group)
+        {
+            struct BandGroupEntry
+            {
+                int n = 0;
+                double occ = 1.0;
+                double eps_n = 0.0;
+                bool used_svd = false;
+                int solve_ch = 0;
+                std::vector<std::complex<double>> solve_b;
+                std::vector<std::complex<double>> solve_v;
+                std::vector<std::complex<double>> w_r;
+                std::vector<std::vector<std::complex<double>>> t_rr;
+            };
+            std::vector<BandGroupEntry> group;
+            const int n_end = std::min(prof_max_n, n0 + band_group);
+            group.reserve(static_cast<std::size_t>(n_end - n0));
+
+            for (int n = n0; n < n_end; ++n)
+            {
+                const double occ = use_occupations ? input.occupations[static_cast<std::size_t>(n)] : 1.0;
+                if (occ == 0.0) { continue; }
+                BandGroupEntry entry;
+                entry.n = n;
+                entry.occ = occ;
+                entry.eps_n = input.occupied_energies[static_cast<std::size_t>(n)];
+                const auto& sources_n = input.channel_sources[static_cast<std::size_t>(n)];
+
+#pragma omp parallel for schedule(static)
+                for (int row = 0; row < nchannel; ++row)
+                {
+                    std::memcpy(&b_flat[static_cast<std::size_t>(row) * static_cast<std::size_t>(ndof)],
+                                sources_n[static_cast<std::size_t>(row)].data(),
+                                static_cast<std::size_t>(ndof) * sizeof(std::complex<double>));
+                    if (use_v_override && nretained > 0)
+                    {
+                        std::memcpy(&v_flat[static_cast<std::size_t>(row) * static_cast<std::size_t>(nretained)],
+                                    input.channel_v_override[static_cast<std::size_t>(n)][static_cast<std::size_t>(row)].data(),
+                                    static_cast<std::size_t>(nretained) * sizeof(std::complex<double>));
+                    }
+                }
+
+                entry.solve_ch = total_ch;
+                if ((svd_tol > 0.0 || (do_prof && n == 0)) && total_ch > 1)
+                {
+                    const auto t_s0 = std::chrono::steady_clock::now();
+                    gram_buf.assign(static_cast<std::size_t>(total_ch) * static_cast<std::size_t>(total_ch),
+                                    std::complex<double>(0.0, 0.0));
+                    evals_buf.assign(static_cast<std::size_t>(total_ch), 0.0);
+                    const int prev_m = mkl_set_num_threads_local(omp_threads);
+                    const double d_one = 1.0, d_zero = 0.0;
+                    cblas_zherk(CblasColMajor, CblasUpper, CblasConjTrans, total_ch, ndof,
+                                d_one, b_flat.data(), ndof, d_zero, gram_buf.data(), total_ch);
+                    if (use_v_override && nretained > 0)
+                    {
+                        cblas_zherk(CblasColMajor, CblasUpper, CblasConjTrans, total_ch, nretained,
+                                    d_one, v_flat.data(), nretained, d_one, gram_buf.data(), total_ch);
+                    }
+                    const char jobz = (svd_tol > 0.0) ? 'V' : 'N';
+                    LAPACKE_zheevd(LAPACK_COL_MAJOR, jobz, 'U', total_ch,
+                                   reinterpret_cast<MKL_Complex16*>(gram_buf.data()), total_ch, evals_buf.data());
+                    const double smax = std::sqrt(std::max(0.0, evals_buf.back()));
+                    if (do_prof && n == 0)
+                    {
+                        int r3 = 0, r4 = 0, r5 = 0, r6 = 0;
+                        for (double ev : evals_buf)
+                        {
+                            const double sv = std::sqrt(std::max(0.0, ev));
+                            if (sv > 1e-3 * smax) ++r3;
+                            if (sv > 1e-4 * smax) ++r4;
+                            if (sv > 1e-5 * smax) ++r5;
+                            if (sv > 1e-6 * smax) ++r6;
+                        }
+                        std::fprintf(stderr, "[FE-SVD] n=0 nch=%d smax=%.3e rank(1e-3)=%d rank(1e-4)=%d rank(1e-5)=%d rank(1e-6)=%d\n",
+                                     total_ch, smax, r3, r4, r5, r6);
+                        std::fflush(stderr);
+                    }
+                    if (svd_tol > 0.0 && smax > 0.0)
+                    {
+                        int first_keep = total_ch;
+                        const double cut = svd_tol * smax;
+                        for (int idx = 0; idx < total_ch; ++idx)
+                        {
+                            if (std::sqrt(std::max(0.0, evals_buf[static_cast<std::size_t>(idx)])) > cut)
+                            {
+                                first_keep = idx;
+                                break;
+                            }
+                        }
+                        const int rank = total_ch - first_keep;
+                        if (rank > 0 && rank < total_ch)
+                        {
+                            entry.used_svd = true;
+                            entry.solve_ch = rank;
+                            entry.w_r.assign(gram_buf.begin() + static_cast<std::size_t>(first_keep) * static_cast<std::size_t>(total_ch),
+                                             gram_buf.end());
+                            entry.solve_b.resize(static_cast<std::size_t>(ndof) * static_cast<std::size_t>(rank));
+                            const std::complex<double> one(1.0, 0.0), zero(0.0, 0.0);
+                            cblas_zgemm(CblasColMajor, CblasNoTrans, CblasNoTrans,
+                                        ndof, rank, total_ch,
+                                        &one, b_flat.data(), ndof,
+                                        entry.w_r.data(), total_ch,
+                                        &zero, entry.solve_b.data(), ndof);
+                            if (use_v_override && nretained > 0)
+                            {
+                                entry.solve_v.resize(static_cast<std::size_t>(nretained) * static_cast<std::size_t>(rank));
+                                cblas_zgemm(CblasColMajor, CblasNoTrans, CblasNoTrans,
+                                            nretained, rank, total_ch,
+                                            &one, v_flat.data(), nretained,
+                                            entry.w_r.data(), total_ch,
+                                            &zero, entry.solve_v.data(), nretained);
+                            }
+                        }
+                    }
+                    mkl_set_num_threads_local(prev_m);
+                    t_svd_all += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_s0).count();
+                }
+                if (!entry.used_svd)
+                {
+                    entry.solve_b = b_flat;
+                    if (use_v_override && nretained > 0) { entry.solve_v = v_flat; }
+                }
+                entry.t_rr.assign(static_cast<std::size_t>(nfreq),
+                                  std::vector<std::complex<double>>(
+                                      static_cast<std::size_t>(entry.solve_ch) * static_cast<std::size_t>(entry.solve_ch),
+                                      std::complex<double>(0.0, 0.0)));
+                svd_rank_sum += entry.solve_ch;
+                ++svd_n_count;
+                group.push_back(std::move(entry));
+            }
+            if (group.empty()) { continue; }
+
+            struct BGTask { int g; int rel_begin; int rel_end; };
+            std::vector<BGTask> tasks;
+            const int G = static_cast<int>(group.size());
+            // Balanced 1-wave or multi-wave partitioning across all G bands to eliminate stragglers
+            for (int g = 0; g < G; ++g)
+            {
+                const int sc = group[static_cast<std::size_t>(g)].solve_ch;
+                int nb_g = std::max(1, (sc + bg_lb - 1) / std::max(1, bg_lb));
+                const int ideal_g = std::max(1, omp_threads / G);
+                if (nb_g > ideal_g && nb_g <= (ideal_g * 5) / 4)
+                {
+                    // Snap slight overshoot (e.g. 34 -> 32) to exact 1-wave per thread!
+                    nb_g = ideal_g;
+                }
+                for (int ib = 0; ib < nb_g; ++ib)
+                {
+                    const int rb = (ib * sc) / nb_g;
+                    const int re = ((ib + 1) * sc) / nb_g;
+                    if (re > rb) { tasks.push_back({g, rb, re}); }
+                }
+            }
+            // Interleave tasks across bands so dynamic scheduling balances cleanly
+            const int ntasks = static_cast<int>(tasks.size());
+#ifdef _OPENMP
+            omp_set_max_active_levels(1);
+#endif
+#pragma omp parallel num_threads(omp_threads)
+            {
+                const int prev_mkl = mkl_set_num_threads_local(1);
+                bool local_conv = true;
+                int local_max_it = 0;
+                double local_max_res = 0.0;
+                int tid = 0;
+#ifdef _OPENMP
+                tid = omp_get_thread_num();
+#endif
+                SternheimerFEBatchWorkspace* my_ws = &thread_ws[static_cast<std::size_t>(tid)];
+                std::vector<std::complex<double>> prev_ext;
+                const std::complex<double> one(1.0, 0.0);
+                const std::complex<double> zero(0.0, 0.0);
+
+#pragma omp for schedule(dynamic)
+                for (int it = 0; it < ntasks; ++it)
+                {
+                    const BGTask& tk = tasks[static_cast<std::size_t>(it)];
+                    BandGroupEntry& ge = group[static_cast<std::size_t>(tk.g)];
+                    const int cur_b = tk.rel_end - tk.rel_begin;
+                    const std::complex<double>* src_b
+                        = ge.solve_b.data() + static_cast<std::size_t>(tk.rel_begin) * static_cast<std::size_t>(ndof);
+                    const std::complex<double>* v_b
+                        = (use_v_override && nretained > 0)
+                              ? (ge.solve_v.data() + static_cast<std::size_t>(tk.rel_begin) * static_cast<std::size_t>(nretained))
+                              : nullptr;
+                    prev_ext.clear();
+                    for (int fi = 0; fi < nfreq; ++fi)
+                    {
+                        const int ifreq = freq_order[static_cast<std::size_t>(fi)];
+                        const double omega = input.frequencies[static_cast<std::size_t>(ifreq)];
+                        SternheimerFEBatchSolveResult bres = solve_sternheimer_fe_delta_prepared_batch(
+                            hamiltonian, k, prepared, omega, cur_b, src_b, options,
+                            v_b, prev_ext.empty() ? nullptr : prev_ext.data(), &ge.eps_n, my_ws);
+                        if (!bres.all_converged) { local_conv = false; }
+                        local_max_it = std::max(local_max_it, bres.max_iterations);
+                        local_max_res = std::max(local_max_res, bres.max_relative_residual);
+
+                        const std::complex<double>* x_ptr
+                            = use_v_override ? bres.external_flat.data() : bres.solution_flat.data();
+                        std::complex<double>* t_col
+                            = ge.t_rr[static_cast<std::size_t>(ifreq)].data()
+                              + static_cast<std::size_t>(tk.rel_begin) * static_cast<std::size_t>(ge.solve_ch);
+                        cblas_zgemm(CblasColMajor, CblasConjTrans, CblasNoTrans,
+                                    ge.solve_ch, cur_b, ndof,
+                                    &one, ge.solve_b.data(), ndof,
+                                    x_ptr, ndof,
+                                    &zero, t_col, ge.solve_ch);
+                        if (use_v_override && nretained > 0)
+                        {
+                            cblas_zgemm(CblasColMajor, CblasConjTrans, CblasNoTrans,
+                                        ge.solve_ch, cur_b, nretained,
+                                        &one, ge.solve_v.data(), nretained,
+                                        bres.coefficients_flat.data(), nretained,
+                                        &one, t_col, ge.solve_ch);
+                        }
+                        prev_ext = std::move(bres.external_flat);
+                    }
+                }
+                mkl_set_num_threads_local(prev_mkl);
+#pragma omp critical
+                {
+                    if (!local_conv) { all_converged = false; }
+                    max_iterations = std::max(max_iterations, local_max_it);
+                    max_relative_residual = std::max(max_relative_residual, local_max_res);
+                }
+            }
+
+            // Fast multi-threaded W_r * T_rr * W_r^H accumulation into partials
+            const auto t_c0 = std::chrono::steady_clock::now();
+            const int prev_mkl = mkl_set_num_threads_local(omp_threads);
+            const std::complex<double> one(1.0, 0.0);
+            const std::complex<double> zero(0.0, 0.0);
+            for (int g = 0; g < G; ++g)
+            {
+                const BandGroupEntry& ge = group[static_cast<std::size_t>(g)];
+                const std::complex<double> minus_occ(-ge.occ, 0.0);
+                if (ge.used_svd)
+                {
+                    tmp_nr_buf.resize(static_cast<std::size_t>(nchannel) * static_cast<std::size_t>(ge.solve_ch));
+                    for (int ifreq = 0; ifreq < nfreq; ++ifreq)
+                    {
+                        std::complex<double>* p_tile = partials[static_cast<std::size_t>(ifreq)].data();
+                        cblas_zgemm(CblasColMajor, CblasNoTrans, CblasNoTrans,
+                                    nchannel, ge.solve_ch, ge.solve_ch,
+                                    &one, ge.w_r.data(), total_ch,
+                                    ge.t_rr[static_cast<std::size_t>(ifreq)].data(), ge.solve_ch,
+                                    &zero, tmp_nr_buf.data(), nchannel);
+                        cblas_zgemm(CblasColMajor, CblasNoTrans, CblasConjTrans,
+                                    nchannel, total_ch, ge.solve_ch,
+                                    &minus_occ, tmp_nr_buf.data(), nchannel,
+                                    ge.w_r.data(), total_ch,
+                                    &one, p_tile, nchannel);
+                    }
+                }
+                else
+                {
+                    for (int ifreq = 0; ifreq < nfreq; ++ifreq)
+                    {
+                        std::complex<double>* p_tile = partials[static_cast<std::size_t>(ifreq)].data();
+                        const auto& trr = ge.t_rr[static_cast<std::size_t>(ifreq)];
+#pragma omp parallel for schedule(static)
+                        for (std::size_t idx = 0; idx < trr.size(); ++idx)
+                        {
+                            p_tile[idx] += minus_occ * trr[idx];
+                        }
+                    }
+                }
+            }
+            mkl_set_num_threads_local(prev_mkl);
+            t_contract_all += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_c0).count();
+        }
+    }
+    else
+    {
     std::vector<std::vector<std::complex<double>>> x_all(
         static_cast<std::size_t>(nfreq),
         std::vector<std::complex<double>>(static_cast<std::size_t>(ndof) * static_cast<std::size_t>(std::max(1, total_ch))));
@@ -159,27 +469,12 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
             std::vector<std::complex<double>>(static_cast<std::size_t>(nretained) * static_cast<std::size_t>(std::max(1, total_ch))));
     }
 
-    std::vector<SternheimerFEBatchWorkspace> thread_ws(static_cast<std::size_t>(omp_threads));
-    const bool do_prof = (std::getenv("ABACUS_STERNHEIMER_FE_PROFILE") != nullptr);
-    int prof_max_n = nocc;
-    if (const char* pmn = std::getenv("ABACUS_STERNHEIMER_FE_PROFILE_MAX_N")) { const int v = std::atoi(pmn); if (v > 0 && v < prof_max_n) prof_max_n = v; }
-    double svd_tol = 0.0;
-    if (const char* svd_env = std::getenv("ABACUS_STERNHEIMER_FE_CHANNEL_SVD_TOL"))
-    {
-        const double parsed = std::atof(svd_env);
-        if (parsed > 0.0 && parsed < 1.0) { svd_tol = parsed; }
-    }
     std::vector<std::complex<double>> gram_buf;
     std::vector<double> evals_buf;
     std::vector<std::complex<double>> b_comp;
     std::vector<std::complex<double>> v_comp;
     std::vector<std::complex<double>> t_rr_buf;
     std::vector<std::complex<double>> tmp_nr_buf;
-    double t_contract_all = 0.0;
-    double t_svd_all = 0.0;
-    long long svd_rank_sum = 0;
-    int svd_n_count = 0;
-    const auto t_chi0_0 = std::chrono::steady_clock::now();
     for (int n = 0; n < prof_max_n; ++n)
     {
         const double occ = use_occupations ? input.occupations[static_cast<std::size_t>(n)] : 1.0;
@@ -294,6 +589,21 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
         svd_rank_sum += solve_ch;
         ++svd_n_count;
 
+        int outer_threads = omp_threads;
+        if (const char* ot_env = std::getenv("ABACUS_STERNHEIMER_FE_OUTER_THREADS"))
+        {
+            const int parsed = std::atoi(ot_env);
+            if (parsed > 0 && parsed < outer_threads) { outer_threads = parsed; }
+        }
+        int inner_threads = std::max(1, omp_threads / std::max(1, outer_threads));
+        if (const char* it_env = std::getenv("ABACUS_STERNHEIMER_FE_INNER_THREADS"))
+        {
+            const int parsed = std::atoi(it_env);
+            if (parsed > 0) { inner_threads = parsed; }
+        }
+#ifdef _OPENMP
+        omp_set_max_active_levels((outer_threads > 1 && inner_threads > 1) ? 2 : 1);
+#endif
         int nbatches_n = 1;
         if (solve_ch > 0)
         {
@@ -302,9 +612,9 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
             if (explicit_lb)
             {
                 int lb_n = local_batch;
-                if (omp_threads > 1)
+                if (outer_threads > 1)
                 {
-                    while (lb_n > 1 && (solve_ch + lb_n - 1) / lb_n < omp_threads)
+                    while (lb_n > 1 && (solve_ch + lb_n - 1) / lb_n < outer_threads)
                     {
                         lb_n = std::max(1, lb_n / 2);
                     }
@@ -314,70 +624,96 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
             else
             {
                 // Exact balanced wave partitioning: eliminate partial tail waves completely
-                const int waves = (solve_ch > omp_threads * 48) ? 2 : 1;
-                nbatches_n = std::min(solve_ch, std::max(1, waves * omp_threads));
+                const int waves = (solve_ch > outer_threads * 48) ? 2 : 1;
+                nbatches_n = std::min(solve_ch, std::max(1, waves * outer_threads));
             }
         }
 
-#pragma omp parallel
+        auto run_batch = [&](const int ib,
+                             SternheimerFEBatchWorkspace* my_ws,
+                             std::vector<std::complex<double>>& prev_ext,
+                             bool& local_conv,
+                             int& local_max_it,
+                             double& local_max_res) {
+            const int rel_begin = (ib * solve_ch) / nbatches_n;
+            const int rel_end = ((ib + 1) * solve_ch) / nbatches_n;
+            const int cur_b = rel_end - rel_begin;
+            const std::complex<double>* src_b
+                = solve_b_ptr + static_cast<std::size_t>(rel_begin) * static_cast<std::size_t>(ndof);
+            const std::complex<double>* v_b
+                = (use_v_override && nretained > 0)
+                      ? (solve_v_ptr + static_cast<std::size_t>(rel_begin) * static_cast<std::size_t>(nretained))
+                      : nullptr;
+            prev_ext.clear();
+            for (int fi = 0; fi < nfreq; ++fi)
+            {
+                const int ifreq = freq_order[static_cast<std::size_t>(fi)];
+                const double omega = input.frequencies[static_cast<std::size_t>(ifreq)];
+                SternheimerFEBatchSolveResult bres = solve_sternheimer_fe_delta_prepared_batch(
+                    hamiltonian, k, prepared, omega, cur_b, src_b, options,
+                    v_b, prev_ext.empty() ? nullptr : prev_ext.data(), &eps_n, my_ws);
+                if (!bres.all_converged) { local_conv = false; }
+                local_max_it = std::max(local_max_it, bres.max_iterations);
+                local_max_res = std::max(local_max_res, bres.max_relative_residual);
+
+                const std::complex<double>* x_ptr
+                    = use_v_override ? bres.external_flat.data() : bres.solution_flat.data();
+                std::memcpy(&x_all[static_cast<std::size_t>(ifreq)]
+                                  [static_cast<std::size_t>(rel_begin) * static_cast<std::size_t>(ndof)],
+                            x_ptr,
+                            static_cast<std::size_t>(ndof) * static_cast<std::size_t>(cur_b) * sizeof(std::complex<double>));
+                if (use_v_override && nretained > 0)
+                {
+                    std::memcpy(&c_all[static_cast<std::size_t>(ifreq)]
+                                      [static_cast<std::size_t>(rel_begin) * static_cast<std::size_t>(nretained)],
+                                bres.coefficients_flat.data(),
+                                static_cast<std::size_t>(nretained) * static_cast<std::size_t>(cur_b) * sizeof(std::complex<double>));
+                }
+                prev_ext = std::move(bres.external_flat);
+            }
+        };
+
+        if (outer_threads <= 1)
         {
-            const int prev_mkl = mkl_set_num_threads_local(1);
+            const int prev_mkl = mkl_set_num_threads_local(inner_threads);
             bool local_conv = true;
             int local_max_it = 0;
             double local_max_res = 0.0;
-            int tid = 0;
-#ifdef _OPENMP
-            tid = omp_get_thread_num();
-#endif
-            SternheimerFEBatchWorkspace* my_ws = &thread_ws[static_cast<std::size_t>(tid)];
             std::vector<std::complex<double>> prev_ext;
-
-#pragma omp for schedule(dynamic)
             for (int ib = 0; ib < nbatches_n; ++ib)
             {
-                const int rel_begin = (ib * solve_ch) / nbatches_n;
-                const int rel_end = ((ib + 1) * solve_ch) / nbatches_n;
-                const int cur_b = rel_end - rel_begin;
-                const std::complex<double>* src_b
-                    = solve_b_ptr + static_cast<std::size_t>(rel_begin) * static_cast<std::size_t>(ndof);
-                const std::complex<double>* v_b
-                    = (use_v_override && nretained > 0)
-                          ? (solve_v_ptr + static_cast<std::size_t>(rel_begin) * static_cast<std::size_t>(nretained))
-                          : nullptr;
-                prev_ext.clear();
-                for (int fi = 0; fi < nfreq; ++fi)
-                {
-                    const int ifreq = freq_order[static_cast<std::size_t>(fi)];
-                    const double omega = input.frequencies[static_cast<std::size_t>(ifreq)];
-                    SternheimerFEBatchSolveResult bres = solve_sternheimer_fe_delta_prepared_batch(
-                        hamiltonian, k, prepared, omega, cur_b, src_b, options,
-                        v_b, prev_ext.empty() ? nullptr : prev_ext.data(), &eps_n, my_ws);
-                    if (!bres.all_converged) { local_conv = false; }
-                    local_max_it = std::max(local_max_it, bres.max_iterations);
-                    local_max_res = std::max(local_max_res, bres.max_relative_residual);
-
-                    const std::complex<double>* x_ptr
-                        = use_v_override ? bres.external_flat.data() : bres.solution_flat.data();
-                    std::memcpy(&x_all[static_cast<std::size_t>(ifreq)]
-                                      [static_cast<std::size_t>(rel_begin) * static_cast<std::size_t>(ndof)],
-                                x_ptr,
-                                static_cast<std::size_t>(ndof) * static_cast<std::size_t>(cur_b) * sizeof(std::complex<double>));
-                    if (use_v_override && nretained > 0)
-                    {
-                        std::memcpy(&c_all[static_cast<std::size_t>(ifreq)]
-                                          [static_cast<std::size_t>(rel_begin) * static_cast<std::size_t>(nretained)],
-                                    bres.coefficients_flat.data(),
-                                    static_cast<std::size_t>(nretained) * static_cast<std::size_t>(cur_b) * sizeof(std::complex<double>));
-                    }
-                    prev_ext = std::move(bres.external_flat);
-                }
+                run_batch(ib, &thread_ws[0], prev_ext, local_conv, local_max_it, local_max_res);
             }
             mkl_set_num_threads_local(prev_mkl);
-#pragma omp critical
+            if (!local_conv) { all_converged = false; }
+            max_iterations = std::max(max_iterations, local_max_it);
+            max_relative_residual = std::max(max_relative_residual, local_max_res);
+        }
+        else
+        {
+#pragma omp parallel num_threads(outer_threads)
             {
-                if (!local_conv) { all_converged = false; }
-                max_iterations = std::max(max_iterations, local_max_it);
-                max_relative_residual = std::max(max_relative_residual, local_max_res);
+                const int prev_mkl = mkl_set_num_threads_local(inner_threads);
+                bool local_conv = true;
+                int local_max_it = 0;
+                double local_max_res = 0.0;
+                int tid = 0;
+#ifdef _OPENMP
+                tid = omp_get_thread_num();
+#endif
+                std::vector<std::complex<double>> prev_ext;
+#pragma omp for schedule(dynamic)
+                for (int ib = 0; ib < nbatches_n; ++ib)
+                {
+                    run_batch(ib, &thread_ws[static_cast<std::size_t>(tid)], prev_ext, local_conv, local_max_it, local_max_res);
+                }
+                mkl_set_num_threads_local(prev_mkl);
+#pragma omp critical
+                {
+                    if (!local_conv) { all_converged = false; }
+                    max_iterations = std::max(max_iterations, local_max_it);
+                    max_relative_residual = std::max(max_relative_residual, local_max_res);
+                }
             }
         }
 
@@ -471,6 +807,7 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
             mkl_set_num_threads_local(prev_mkl);
             t_contract_all += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_c0).count();
         }
+    }
     }
     if (do_prof) {
         double tp=0, th=0, tr=0, tf=0; long long na=0, nf=0, ns=0, ti=0;

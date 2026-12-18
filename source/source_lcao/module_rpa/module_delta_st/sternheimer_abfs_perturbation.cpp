@@ -815,30 +815,37 @@ std::vector<std::complex<double>> sternheimer_grid_projected_matrix(
             throw std::invalid_argument("Sternheimer grid projection vector sizes differ.");
         }
     }
-    // Pack densities and potentials column-major (ngrid x size) and evaluate
-    // volume_element * D^H * P with BLAS zgemm_ instead of a triple loop over
-    // naux x naux x ngrid (cuts 64-q V_grid projection overhead sharply).
-    std::vector<std::complex<double>> d_mat(ngrid * size);
-    std::vector<std::complex<double>> p_mat(ngrid * size);
-#pragma omp parallel for schedule(static)
-    for (std::size_t idx = 0; idx < size; ++idx)
+    if (ngrid == 0)
     {
-        std::copy(densities[idx].potential_r.begin(),
-                  densities[idx].potential_r.end(),
-                  d_mat.begin() + idx * ngrid);
-        std::copy(potentials[idx].potential_r.begin(),
-                  potentials[idx].potential_r.end(),
-                  p_mat.begin() + idx * ngrid);
+        return matrix;
     }
-    std::vector<std::complex<double>> col_major(size * size);
+    // Chunked column-major (blk x size) BLAS zgemm_ to evaluate volume_element * D^H * P
+    // with bounded memory on large supercell grids.
+    const std::size_t blk_max = 16384;
+    const std::size_t blk_cap = std::min(ngrid, blk_max);
+    std::vector<std::complex<double>> d_mat(blk_cap * size);
+    std::vector<std::complex<double>> p_mat(blk_cap * size);
+    std::vector<std::complex<double>> col_major(size * size, std::complex<double>(0.0, 0.0));
     const int n_i = static_cast<int>(size);
-    const int k_i = static_cast<int>(ngrid);
     const std::complex<double> alpha(volume_element, 0.0);
-    const std::complex<double> beta(0.0, 0.0);
+    const std::complex<double> beta(1.0, 0.0);
     const char transC = 'C';
     const char transN = 'N';
-    zgemm_(&transC, &transN, &n_i, &n_i, &k_i, &alpha, d_mat.data(), &k_i,
-           p_mat.data(), &k_i, &beta, col_major.data(), &n_i);
+    for (std::size_t ir0 = 0; ir0 < ngrid; ir0 += blk_max)
+    {
+        const std::size_t blk = std::min(blk_max, ngrid - ir0);
+        const int k_i = static_cast<int>(blk);
+#pragma omp parallel for schedule(static)
+        for (std::size_t idx = 0; idx < size; ++idx)
+        {
+            const auto* dsrc = densities[idx].potential_r.data() + ir0;
+            const auto* psrc = potentials[idx].potential_r.data() + ir0;
+            std::copy(dsrc, dsrc + blk, d_mat.data() + idx * blk);
+            std::copy(psrc, psrc + blk, p_mat.data() + idx * blk);
+        }
+        zgemm_(&transC, &transN, &n_i, &n_i, &k_i, &alpha, d_mat.data(), &k_i,
+               p_mat.data(), &k_i, &beta, col_major.data(), &n_i);
+    }
     // Scatter column-major Fortran output into caller-expected row-major [row * size + col].
     for (std::size_t row = 0; row != size; ++row)
     {
