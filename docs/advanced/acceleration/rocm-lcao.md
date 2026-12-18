@@ -131,3 +131,24 @@ of the free device memory. Each call that cannot run, such as a split spin
 block or a failed allocation, falls back to the CPU on all ranks.
 Compare `HamiltLCAO::updateHks`, `elecstate::dm_from_psi` and
 `DensityMatrix::cal_dmr` with the timers of a run without the variable.
+
+## Execution plans of the LibGDLA exchange
+
+With `exx_backend gdla_gpu`, LibGDLA builds an execution plan for the
+directory of density blocks that survive screening, and it reuses the plan
+only while that directory stays the same. The uu and ud spin blocks of a
+calculation with spin-orbit coupling are screened differently, and blocks
+cross the threshold as the density converges, so without help each call
+would plan again. ABACUS therefore keeps every block of the previous density
+in the directory, even when the block falls below the threshold. Blocks are
+also admitted at a tenth of `exx_dm_threshold`, so the directory stops
+growing within the first SCF step. Retained blocks add accuracy, not error.
+
+* `ABACUS_GDLA_RETAIN_G=0` turns this off.
+* `ABACUS_GDLA_G_ADMIT` sets the admission factor, from 0 to 1. The default
+  is 0.1.
+
+With a LibGDLA that lacks `retain_screened_Gs`, plain screening is used.
+For Mo2C with HSE on a 9x9x9 mesh and 4 DCUs, the LibGDLA exchange time fell
+from 457 s to 314 s with spin-orbit coupling and from 217 s to 164 s
+without it. Energies agreed to 1e-8 eV.

@@ -41,6 +41,7 @@ class GdlaExchange
   private:
     std::unique_ptr<gdla::contractions::PeriodicGW<T>> engine_;
     bool reduced_ = false;
+    double admit_ = 1.0; // scales the G screening threshold
     Sectors sectors_;
 };
 

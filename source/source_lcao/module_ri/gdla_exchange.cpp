@@ -1,5 +1,46 @@
 #include "gdla_exchange.h"
 #include <gdla/contractions/periodic_gw.hpp>
+#include <cstdlib>
+#include <cstring>
+
+namespace
+{
+// The spin blocks of one SCF step (uu and ud with SOC) are screened differently, and
+// blocks cross the threshold as the density converges. Each change of the G directory
+// makes the engine rebuild its execution plan (about 10 s per call for Mo2C SOC on a 9^3
+// mesh). With retained screening the directory only grows; admitting blocks from a lower
+// threshold makes it settle within the first step, after which every call reuses the plan.
+// Keeping more blocks only adds accuracy. ABACUS_GDLA_RETAIN_G=0 restores plain screening;
+// ABACUS_GDLA_G_ADMIT (default 0.1) scales the admission threshold. LibGDLA builds without
+// retain_screened_Gs keep plain screening.
+bool retain_requested()
+{
+    const char* env = std::getenv("ABACUS_GDLA_RETAIN_G");
+    return !(env && std::strcmp(env, "0") == 0);
+}
+template <class Engine>
+auto retain_screened(Engine& engine, int) -> decltype(engine.retain_screened_Gs(true), bool())
+{
+    const bool on = retain_requested();
+    engine.retain_screened_Gs(on);
+    return on;
+}
+template <class Engine>
+bool retain_screened(Engine&, long)
+{
+    return false;
+}
+double admission(bool retained)
+{
+    if (!retained)
+    {
+        return 1.0;
+    }
+    const char* env = std::getenv("ABACUS_GDLA_G_ADMIT");
+    const double f = env ? std::atof(env) : 0.1;
+    return f > 0.0 && f <= 1.0 ? f : 0.1;
+}
+} // namespace
 
 template <typename T>
 GdlaExchange<T>::GdlaExchange(const Basis& ao, const Basis& aux, bool gpu, MPI_Comm comm,
@@ -10,6 +51,7 @@ GdlaExchange<T>::GdlaExchange(const Basis& ao, const Basis& aux, bool gpu, MPI_C
     engine_->use_gpu(gpu);
     engine_->prefer_compact_gpu(gpu);
     engine_->set_parallel(comm, positions, lattice, period);
+    admit_ = admission(retain_screened(*engine_, 0));
 }
 
 template <typename T>
@@ -51,7 +93,7 @@ template <typename T>
 typename GdlaExchange<T>::Blocks GdlaExchange<T>::contract(const Blocks& d, double threshold)
 {
     // Consume each spin channel before reusing the same device storage.
-    engine_->set_Gs(d, threshold);
+    engine_->set_Gs(d, threshold * admit_);
     engine_->cal_Sigmas();
     return std::move(engine_->Sigmas);
 }
