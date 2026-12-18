@@ -178,7 +178,9 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
 
     if (band_group > 1 && total_ch == nchannel && total_ch > 0)
     {
-        int bg_lb = 32;
+        // Cap default local_batch on large FE meshes so thread_ws (omp_threads * cur_b * m * ndof)
+        // stays bounded (~14 GB at lb=4 on 64 threads, ndof=230k vs ~120 GB at lb=32).
+        int bg_lb = (ndof >= 100000) ? 4 : 8;
         if (const char* lb_env = std::getenv("ABACUS_STERNHEIMER_FE_LOCAL_BATCH"))
         {
             const int parsed = std::atoi(lb_env);
@@ -348,13 +350,13 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
                 const int sc = group[static_cast<std::size_t>(g)].solve_ch;
                 const int ideal_g = std::max(1, omp_threads / G);
                 int nb_g = std::max(1, (sc + bg_lb - 1) / std::max(1, bg_lb));
-                if (!explicit_bg_lb && sc <= ideal_g * 32)
+                if (!explicit_bg_lb && sc <= ideal_g * bg_lb)
                 {
                     nb_g = std::min(sc, ideal_g);
                 }
-                else if (nb_g > ideal_g && nb_g <= (ideal_g * 5) / 4)
+                else if (nb_g > ideal_g && nb_g <= (ideal_g * 5) / 4 && sc <= ideal_g * (bg_lb + 2))
                 {
-                    // Snap slight overshoot (e.g. 34 -> 32) to exact 1-wave per thread!
+                    // Snap slight overshoot only when batch width stays near bg_lb.
                     nb_g = ideal_g;
                 }
                 for (int ib = 0; ib < nb_g; ++ib)
