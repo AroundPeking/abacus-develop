@@ -222,7 +222,7 @@ void HSolverLCAO<T>::parakSolve(HSMatrix<T>& hs,
     int nb2d = this->ParaV->get_block_size();
     k2d.set_para_env(psi.get_nk(), nrow, nb2d, this->world_nproc, this->world_rank, nspin);
 #ifdef ABACUS_ROCSOLVER_K_BATCH
-    if (this->method == "elpa" && this->use_gpu && kpar == this->world_nproc && nspin == 1
+    if (this->method == "elpa" && this->use_gpu && kpar == this->world_nproc && (nspin == 1 || nspin == 4)
         && try_k_batch(k2d, hs, psi, pes->ekb, nrow, nbands))
     {
         k2d.unset_para_env();

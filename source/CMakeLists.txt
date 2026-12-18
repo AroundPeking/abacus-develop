@@ -655,7 +655,8 @@ endif()
 
 if(USE_ROCM)
   if(ENABLE_LCAO)
-    list(APPEND rocm_lcao_sources source_hamilt/module_gint/kernel/gint_hip.hip.cu)
+    list(APPEND rocm_lcao_sources source_hamilt/module_gint/kernel/gint_hip.hip.cu
+                                  source_hamilt/module_hcontainer/kernel/fold_hip.hip.cu)
   endif()
   hip_add_library(device_rocm STATIC
     ${rocm_lcao_sources}

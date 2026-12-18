@@ -29,6 +29,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <complex>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -57,6 +59,90 @@ inline ExxLriRuntime make_exx_lri_runtime()
 
 namespace ExxLriDetail
 {
+inline double conj_value(const double x) { return x; }
+inline std::complex<double> conj_value(const std::complex<double>& x) { return std::conj(x); }
+
+// SOC blocks 0..3 are uu, ud, du, dd. Time reversal maps D to sigma_y D^* sigma_y at the same R,
+// so a time-reversal-invariant density has D_dd = conj(D_uu) and D_du = -conj(D_ud).
+// Returns max |D_dd - conj D_uu| and |D_du + conj D_ud| on this rank, and max |D| in *scale.
+template <typename TA, typename TAC, typename Tdata>
+double soc_time_reversal_deviation(const std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>>& Ds,
+                                   double* scale)
+{
+    using Blocks = std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>;
+    double deviation = 0.0;
+    const auto compare = [&](const Blocks& a, const Blocks& b, const double sign) {
+        // Visit both maps so that a block present on one side only counts in full.
+        for (int side = 0; side < 2; ++side)
+        {
+            const Blocks& one = side == 0 ? a : b;
+            const Blocks& other = side == 0 ? b : a;
+            for (const auto& outer : one)
+            {
+                const auto found_outer = other.find(outer.first);
+                for (const auto& inner : outer.second)
+                {
+                    const RI::Tensor<Tdata>& x = inner.second;
+                    const std::size_t n = x.get_shape_all();
+                    if (n == 0)
+                    {
+                        continue;
+                    }
+                    const Tdata* px = x.ptr();
+                    const RI::Tensor<Tdata>* y = nullptr;
+                    if (found_outer != other.end())
+                    {
+                        const auto found = found_outer->second.find(inner.first);
+                        if (found != found_outer->second.end())
+                        {
+                            y = &found->second;
+                        }
+                    }
+                    if (y && y->get_shape_all() != n)
+                    {
+                        deviation = std::numeric_limits<double>::infinity();
+                        continue;
+                    }
+                    const Tdata* py = y ? y->ptr() : nullptr;
+                    for (std::size_t i = 0; i < n; ++i)
+                    {
+                        *scale = std::max(*scale, static_cast<double>(std::abs(px[i])));
+                        const double d = py ? static_cast<double>(std::abs(px[i] - sign * conj_value(py[i])))
+                                            : static_cast<double>(std::abs(px[i]));
+                        deviation = std::max(deviation, d);
+                    }
+                }
+            }
+        }
+    };
+    compare(Ds[3], Ds[0], 1.0);
+    compare(Ds[2], Ds[1], -1.0);
+    return deviation;
+}
+
+// sign * conj(h), element by element, on fresh storage.
+template <typename TA, typename TAC, typename Tdata>
+std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> conj_blocks(
+    const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& h, const double sign)
+{
+    std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> out;
+    for (const auto& outer : h)
+    {
+        for (const auto& inner : outer.second)
+        {
+            RI::Tensor<Tdata> t = inner.second.copy();
+            const std::size_t n = t.get_shape_all();
+            Tdata* p = n ? t.ptr() : nullptr;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                p[i] = sign * conj_value(p[i]);
+            }
+            out[outer.first].emplace(inner.first, std::move(t));
+        }
+    }
+    return out;
+}
+
 using CoulombParam
     = std::map<Conv_Coulomb_Pot_K::Coulomb_Type, std::vector<std::map<std::string, std::string>>>;
 
@@ -2578,6 +2664,25 @@ void Exx_LRI<Tdata>::cal_exx_elec_soc(
 	this->Hexxs.assign(4, {});
 	this->Eexx = 0.0;
 
+	// Without magnetization the density is time-reversal invariant. C and V are real, so the
+	// exchange blocks then follow the density: H_dd = conj(H_uu) and H_du = -conj(H_ud).
+	// Contract only uu and ud when the density satisfies this to round-off.
+	bool time_reversal = false;
+#ifdef __GDLA
+	const char* trs_switch = std::getenv("ABACUS_EXX_SOC_TRS");
+	if (this->gdla_ && !(trs_switch && std::string(trs_switch) == "0"))
+	{
+		double scale = 0.0;
+		double deviation = ExxLriDetail::soc_time_reversal_deviation(Ds, &scale);
+		MPI_Allreduce(MPI_IN_PLACE, &deviation, 1, MPI_DOUBLE, MPI_MAX, this->mpi_comm);
+		MPI_Allreduce(MPI_IN_PLACE, &scale, 1, MPI_DOUBLE, MPI_MAX, this->mpi_comm);
+		time_reversal = deviation <= 1e-10 * std::max(scale, 1.0);
+		GlobalV::ofs_running << " EXX SOC time reversal: deviation " << deviation << " max|D| " << scale
+		                     << (time_reversal ? ", contracting uu and ud only" : ", contracting all four blocks")
+		                     << std::endl;
+	}
+#endif
+
 	struct ChannelSpec
 	{
 		std::string cv_suffix;
@@ -2597,6 +2702,13 @@ void Exx_LRI<Tdata>::cal_exx_elec_soc(
 		for (int is = 0; is < 4; ++is)
 		{
 			ds_suffix[is] = std::to_string(is) + channel.ds_tail;
+			if (time_reversal && is >= 2)
+			{
+				// dd from uu, du from ud; keep the density for the energy below.
+				this->exx_lri.post_2D.saves["Ds_" + ds_suffix[is]] = this->exx_lri.post_2D.set_tensors_map2(Ds[is]);
+				Hs_irreducible[is] = ExxLriDetail::conj_blocks(Hs_irreducible[is == 3 ? 0 : 1], is == 3 ? 1.0 : -1.0);
+				continue;
+			}
 #ifdef __GDLA
             if (this->gdla_)
             {

@@ -75,6 +75,11 @@ class HamiltHSMatrix : public hsolver::HSMatrix<T>
         hm_->matrix(hk, sk);
     }
 
+    bool hs_at_ks(const std::vector<int>& iks, std::vector<T>& hk, std::vector<T>& sk) override
+    {
+        return hm_->updateHks(iks, hk, sk);
+    }
+
   private:
     Hamilt<T>* hm_ = nullptr;
 };

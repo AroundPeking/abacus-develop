@@ -6,6 +6,15 @@
 #include "source_base/constants.h"
 #include "source_base/timer.h"
 #include "source_cell/klist.h"
+#ifdef __ROCM
+#include "source_hamilt/module_hcontainer/hcontainer_fold.h"
+
+#include <cstdio>
+#include <exception>
+#ifdef __MPI
+#include <mpi.h>
+#endif
+#endif
 
 namespace module_dm
 {
@@ -76,6 +85,79 @@ void accumulate_dmr(
 }
 
 // calculate DMR from DMK using blas for multi-k calculation
+#ifdef __ROCM
+namespace
+{
+inline bool holds_complex(const double*)
+{
+    return false;
+}
+inline bool holds_complex(const std::complex<double>*)
+{
+    return true;
+}
+} // namespace
+
+/**
+ * @brief DM(R) from DM(k) of all k points on the DCU (ABACUS_HIP_FOLD=1), as accumulate_dmr does.
+ *
+ * Returns false on every process, leaving DM(R) to the CPU code, when any of them cannot.
+ */
+template <typename TR_out>
+bool unfold_dmr_hip(const int spin_mult,
+                    const int nspin,
+                    const int nk,
+                    const std::vector<ModuleBase::Vector3<double>>& kvec_d,
+                    const std::vector<std::vector<std::complex<double>>>& dmk,
+                    const Parallel_Orbitals* pv,
+                    std::vector<hamilt::HContainer<TR_out>*>& dmR_out)
+{
+    int failed = spin_mult != 1 || (nspin != 1 && nspin != 4) || dmR_out.size() != 1;
+    std::vector<hamilt::FoldHip::Pair> pairs;
+    std::vector<int> R;
+    hamilt::HContainer<TR_out>* dmr = failed ? nullptr : dmR_out[0];
+    if (!failed)
+    {
+        failed = !hamilt::fold_layout(*dmr, pairs, R);
+        for (const hamilt::FoldHip::Pair& p : pairs)
+        {
+            // the spin blocks of nspin=4 must not be split
+            failed = failed || (nspin == 4 && (p.rows % 2 != 0 || p.cols % 2 != 0));
+        }
+    }
+    if (!failed)
+    {
+        std::vector<double> kvec;
+        std::vector<const std::complex<double>*> dk;
+        for (int ik = 0; ik < nk; ++ik)
+        {
+            kvec.push_back(kvec_d[ik].x);
+            kvec.push_back(kvec_d[ik].y);
+            kvec.push_back(kvec_d[ik].z);
+            dk.push_back(dmk[ik].data());
+        }
+        const bool complex_out = holds_complex(dmr->get_wrapper());
+        const hamilt::FoldHip::Store store
+            = nspin == 4 ? (complex_out ? hamilt::FoldHip::Store::soc_complex : hamilt::FoldHip::Store::soc_real)
+                            : (complex_out ? hamilt::FoldHip::Store::complex : hamilt::FoldHip::Store::real);
+        try
+        {
+            hamilt::FoldHip::unfold(pairs, R, dk, kvec, pv->get_row_size(), pv->get_col_size(),
+                                    dmr->get_wrapper(), dmr->get_nnr(), store);
+        }
+        catch (const std::exception& error)
+        {
+            std::fprintf(stderr, "%s\n", error.what());
+            failed = 1;
+        }
+    }
+#ifdef __MPI
+    MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, pv->comm());
+#endif
+    return !failed;
+}
+#endif
+
 template <typename TK, typename TR_in, typename TR_out>
 void cal_dmr(
     DensityMatrix<TK, TR_in>& dm,
@@ -99,6 +181,15 @@ void cal_dmr(
                                  "ik_in out of range: must be -1 (all k) or 0 <= ik_in < nk");
     }
 
+#ifdef __ROCM
+    if (ik_in == -1 && hamilt::hip_fold_enabled()
+        && unfold_dmr_hip(dm.spin_mult, dm.nspin, dm._nk, dm._kvec_d, dm.dmk, dm.pv, dmR_out))
+    {
+        dm._dmr_ready = true;
+        ModuleBase::timer::end("DensityMatrix", "cal_dmr");
+        return;
+    }
+#endif
     const std::map<ModuleBase::Vector3<int>, std::complex<double>> no_hybrid_phase;
     accumulate_dmr(dm, dmR_out, no_hybrid_phase, ik_in, "module_dm::cal_dmr");
     dm._dmr_ready = true;

@@ -142,23 +142,27 @@ void merge_hr_part_to_hR(const std::vector<hamilt::HContainer<double>>& hr_gint_
     ModuleBase::timer::start("Gint_k", "transfer_pvpR");
 
     const UnitCell* ucell_in = gint_info.get_ucell();
+    // Both work containers hold only the (i, j, R) set of the grid integral. hR can hold many
+    // more R (with hybrid functionals it covers the EXX supercell); Veff is the first operator,
+    // so hR is zero there and only the grid R are written.
+    hamilt::HContainer<std::complex<double>> serial(ucell_in->nat);
+    serial.insert_ijrs(&(gint_info.get_ijr_info()), *(ucell_in));
+    serial.allocate(nullptr, true);
+#ifdef __MPI
     int mg = hR->get_paraV()->get_global_row_size()/2;
     int ng = hR->get_paraV()->get_global_col_size()/2;
     int nb = hR->get_paraV()->get_block_size()/2;
-    hamilt::HContainer<std::complex<double>>* hR_tmp;
-
-
-#ifdef __MPI
     int blacs_ctxt = hR->get_paraV()->blacs_ctxt;
     std::vector<int> iat2iwt(ucell_in->nat);
     for (int iat = 0; iat < ucell_in->nat; iat++) {
         iat2iwt[iat] = ucell_in->get_iat2iwt()[iat]/2;
     }
-    Parallel_Orbitals *pv = new Parallel_Orbitals();
-    pv->set(mg, ng, nb, blacs_ctxt);
-    pv->set_atomic_trace(iat2iwt.data(), ucell_in->nat, mg);
-    auto ijr_info = hR->get_ijr_info();
-    hR_tmp = new hamilt::HContainer<std::complex<double>>(pv, nullptr, &ijr_info);
+    Parallel_Orbitals pv;
+    pv.set(mg, ng, nb, blacs_ctxt);
+    pv.set_atomic_trace(iat2iwt.data(), ucell_in->nat, mg);
+    hamilt::HContainer<std::complex<double>> block(&pv, nullptr, &(gint_info.get_ijr_info()));
+#else
+    hamilt::HContainer<std::complex<double>>& block = serial;
 #endif
 
     //select hr_gint_tmp 
@@ -179,20 +183,16 @@ void merge_hr_part_to_hR(const std::vector<hamilt::HContainer<double>>& hr_gint_
     std::vector<int> clx_j = {0, -1, 1, 0};
     for (int is = 0; is < 4; is++){
         if(!gint_info.get_domag() && (is==1 || is==2)) continue;
-        hR_tmp->set_zero();
-        hamilt::HContainer<std::complex<double>>* hRGint_tmpCd = new hamilt::HContainer<std::complex<double>>(ucell_in->nat);
-        hRGint_tmpCd->insert_ijrs( &(gint_info.get_ijr_info()), *(ucell_in));
-        hRGint_tmpCd->allocate(nullptr, true);
-        hRGint_tmpCd->set_zero();
-        for (int iap = 0; iap < hRGint_tmpCd->size_atom_pairs(); iap++)
+        serial.set_zero();
+        for (int iap = 0; iap < serial.size_atom_pairs(); iap++)
         {
-            auto* ap = &hRGint_tmpCd->get_atom_pair(iap);
+            auto* ap = &serial.get_atom_pair(iap);
             const int iat1 = ap->get_atom_i();
             const int iat2 = ap->get_atom_j();
             if (iat1 <= iat2)
             {
                 hamilt::AtomPair<std::complex<double>>* upper_ap = ap;
-                hamilt::AtomPair<std::complex<double>>* lower_ap = hRGint_tmpCd->find_pair(iat2, iat1);
+                hamilt::AtomPair<std::complex<double>>* lower_ap = serial.find_pair(iat2, iat1);
                 const hamilt::AtomPair<double>* ap_nspin1 = hr_gint_tmp [first[is]].find_pair(iat1, iat2);
                 const hamilt::AtomPair<double>* ap_nspin2 = hr_gint_tmp [second[is]].find_pair(iat1, iat2);
                 for (int ir = 0; ir < upper_ap->get_R_size(); ir++)
@@ -229,24 +229,29 @@ void merge_hr_part_to_hR(const std::vector<hamilt::HContainer<double>>& hr_gint_
                 }
             }
         }
-        // transfer hRGint_tmpCd to parallel hR_tmp
 #ifdef __MPI
-        hamilt::transferSerials2Parallels( *hRGint_tmpCd, hR_tmp);
-#else
-        hR_tmp = hRGint_tmpCd;
+        // transfer the serial grid part to its 2D-block-distributed copy
+        block.set_zero();
+        hamilt::transferSerials2Parallels(serial, &block);
 #endif
-        // merge hR_tmp to hR
-        for (int iap = 0; iap < hR->size_atom_pairs(); iap++)
+        // write this spin block into the spinor matrix of hR
+        for (int iap = 0; iap < block.size_atom_pairs(); iap++)
         {
-            auto* ap = &hR->get_atom_pair(iap);
-            const int iat1 = ap->get_atom_i();
-            const int iat2 = ap->get_atom_j();
-            auto* ap_nspin = hR_tmp ->find_pair(iat1, iat2);
-            for (int ir = 0; ir < ap->get_R_size(); ir++)
-            {   
-                const auto R_index = ap->get_R_index(ir);
-                auto upper_mat = ap->find_matrix(R_index);
-                auto mat_nspin = ap_nspin->find_matrix(R_index);
+            const auto& ap = block.get_atom_pair(iap);
+            hamilt::AtomPair<std::complex<double>>* target = hR->find_pair(ap.get_atom_i(), ap.get_atom_j());
+            if (target == nullptr)
+            {
+                continue;
+            }
+            for (int ir = 0; ir < ap.get_R_size(); ir++)
+            {
+                const auto R_index = ap.get_R_index(ir);
+                auto upper_mat = target->find_matrix(R_index);
+                if (upper_mat == nullptr)
+                {
+                    continue;
+                }
+                const auto* mat_nspin = ap.find_matrix(R_index);
                 // The row size and the col size of upper_matrix is double that of matrix_nspin_0
                 for (int irow = 0; irow < mat_nspin->get_row_size(); ++irow)
                 {
@@ -258,7 +263,6 @@ void merge_hr_part_to_hR(const std::vector<hamilt::HContainer<double>>& hr_gint_
                 }
             }
         }
-        delete hRGint_tmpCd;
     }
     ModuleBase::timer::end("Gint_k", "transfer_pvpR");
     return;

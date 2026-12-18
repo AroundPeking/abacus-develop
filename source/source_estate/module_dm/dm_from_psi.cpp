@@ -8,6 +8,16 @@
 #include "source_base/module_external/scalapack_connector.h"
 #include "source_base/timer.h"
 #include "source_psi/psi.h"
+#if defined(__ROCM) && defined(__MPI)
+#include "source_hamilt/module_hcontainer/hcontainer_fold.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <exception>
+#include <limits>
+#include <mpi.h>
+#endif
 
 namespace module_dm
 {
@@ -280,6 +290,144 @@ void dm_from_psi(const Parallel_Orbitals* ParaV,
     ModuleBase::timer::end("elecstate", "dm_from_psi");
 }
 
+#if defined(__ROCM) && defined(__MPI)
+namespace
+{
+/**
+ * @brief dm_from_psi on the DCU (ABACUS_HIP_FOLD=1)
+ *
+ * Every process gathers all eigenvectors whole (they are small next to D(k)) and then builds its
+ * own block of every D(k) in one batched product. Returns false on every process, with D(k)
+ * untouched, when any of them cannot.
+ */
+template <typename TR>
+bool dm_from_psi_hip(const Parallel_Orbitals* pv,
+                     const ModuleBase::matrix& wg,
+                     const psi::Psi<std::complex<double>>& wfc,
+                     module_dm::DensityMatrix<std::complex<double>, TR>& DM)
+{
+    using Z = std::complex<double>;
+    const MPI_Comm comm = pv->comm();
+    int nproc = 1;
+    MPI_Comm_size(comm, &nproc);
+    const int nk = wfc.get_nk();
+    const int n = pv->get_global_row_size();
+    const int nb = pv->desc_wfc[3];
+    const int nrow = wfc.get_nbasis();
+    const int nband = wfc.get_nbands();
+    int failed = nk == 0 || nb > wg.nc || nk > wg.nr || nrow != pv->get_row_size() || nband > pv->get_col_size()
+                 || 2.0 * nk * n * nb > static_cast<double>(std::numeric_limits<int>::max());
+    MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, comm);
+    if (failed)
+    {
+        return false;
+    }
+
+    // every process's rows (basis) and columns (bands) of the eigenvectors, and its values
+    std::vector<int> mine(nrow + nband);
+    for (int i = 0; i < nrow; ++i)
+    {
+        mine[i] = pv->local2global_row(i);
+    }
+    for (int b = 0; b < nband; ++b)
+    {
+        mine[nrow + b] = pv->local2global_col(b);
+    }
+    const int sizes[2] = {nrow, nband};
+    std::vector<int> all_sizes(2 * nproc);
+    MPI_Allgather(sizes, 2, MPI_INT, all_sizes.data(), 2, MPI_INT, comm);
+    std::vector<int> index_count(nproc), index_begin(nproc, 0), value_count(nproc), value_begin(nproc, 0);
+    for (int q = 0; q < nproc; ++q)
+    {
+        index_count[q] = all_sizes[2 * q] + all_sizes[2 * q + 1];
+        value_count[q] = 2 * nk * all_sizes[2 * q] * all_sizes[2 * q + 1];
+        if (q > 0)
+        {
+            index_begin[q] = index_begin[q - 1] + index_count[q - 1];
+            value_begin[q] = value_begin[q - 1] + value_count[q - 1];
+        }
+    }
+    std::vector<int> indices(index_begin.back() + index_count.back());
+    MPI_Allgatherv(mine.data(), nrow + nband, MPI_INT, indices.data(), index_count.data(), index_begin.data(),
+                   MPI_INT, comm);
+    std::vector<Z> local(static_cast<size_t>(nk) * nband * nrow);
+    for (int ik = 0; ik < nk; ++ik)
+    {
+        for (int b = 0; b < nband; ++b)
+        {
+            std::copy_n(&wfc(ik, b, 0), nrow, &local[(static_cast<size_t>(ik) * nband + b) * nrow]);
+        }
+    }
+    std::vector<double> values(static_cast<size_t>(value_begin.back()) + value_count.back());
+    MPI_Allgatherv(reinterpret_cast<double*>(local.data()), 2 * static_cast<int>(local.size()), MPI_DOUBLE,
+                   values.data(), value_count.data(), value_begin.data(), MPI_DOUBLE, comm);
+    std::vector<Z>().swap(local);
+
+    // V_k (n x nb) of every k point, and the band weights
+    std::vector<Z> v(static_cast<size_t>(nk) * n * nb, Z(0.0, 0.0));
+    for (int q = 0; q < nproc; ++q)
+    {
+        const int qrow = all_sizes[2 * q];
+        const int qband = all_sizes[2 * q + 1];
+        const int* rows = &indices[index_begin[q]];
+        const int* bands = rows + qrow;
+        const Z* src = reinterpret_cast<const Z*>(values.data() + value_begin[q]);
+        for (int ik = 0; ik < nk; ++ik)
+        {
+            for (int b = 0; b < qband; ++b)
+            {
+                if (bands[b] >= nb)
+                {
+                    continue;
+                }
+                Z* dst = &v[(static_cast<size_t>(ik) * nb + bands[b]) * n];
+                const Z* column = src + (static_cast<size_t>(ik) * qband + b) * qrow;
+                for (int r = 0; r < qrow; ++r)
+                {
+                    dst[rows[r]] = column[r];
+                }
+            }
+        }
+    }
+    std::vector<double>().swap(values);
+    std::vector<double> w(static_cast<size_t>(nk) * nb);
+    for (int ik = 0; ik < nk; ++ik)
+    {
+        for (int b = 0; b < nb; ++b)
+        {
+            w[static_cast<size_t>(ik) * nb + b] = wg(ik, b);
+        }
+    }
+    std::vector<int> rows(pv->get_row_size());
+    std::vector<int> cols(pv->get_col_size());
+    for (size_t i = 0; i < rows.size(); ++i)
+    {
+        rows[i] = pv->local2global_row(static_cast<int>(i));
+    }
+    for (size_t j = 0; j < cols.size(); ++j)
+    {
+        cols[j] = pv->local2global_col(static_cast<int>(j));
+    }
+    std::vector<Z*> out(nk);
+    for (int ik = 0; ik < nk; ++ik)
+    {
+        out[ik] = DM.get_dmk_ptr(ik);
+    }
+    try
+    {
+        hamilt::FoldHip::density(v.data(), w.data(), n, nb, rows, cols, out);
+    }
+    catch (const std::exception& error)
+    {
+        std::fprintf(stderr, "%s\n", error.what());
+        failed = 1;
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, comm);
+    return !failed;
+}
+} // namespace
+#endif
+
 template <typename TR>
 void dm_from_psi(const Parallel_Orbitals* ParaV,
                 const ModuleBase::matrix& wg,
@@ -289,6 +437,13 @@ void dm_from_psi(const Parallel_Orbitals* ParaV,
     assert(ParaV != nullptr);
     ModuleBase::TITLE("elecstate", "dm_from_psi");
     ModuleBase::timer::start("elecstate", "dm_from_psi");
+#if defined(__ROCM) && defined(__MPI)
+    if (hamilt::hip_fold_enabled() && dm_from_psi_hip(ParaV, wg, wfc, DM))
+    {
+        ModuleBase::timer::end("elecstate", "dm_from_psi");
+        return;
+    }
+#endif
 
     const int nbands_local = wfc.get_nbands();
     const int nbasis_local = wfc.get_nbasis();

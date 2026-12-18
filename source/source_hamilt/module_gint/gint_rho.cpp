@@ -22,13 +22,16 @@ void Gint_rho::cal_gint()
     case GintPrecision::fp64:
     default:
 #ifdef __ROCM
-        if (nspin_ == 1 && is_dm_symm_)
+        if ((nspin_ == 1 || nspin_ == 4) && is_dm_symm_)
         {
             if (auto* grid = gint_info_->hip_grid())
             {
                 auto dm = init_dm_gint_<double>();
                 dm_2d_to_gint(*gint_info_, dm_vec_, dm);
-                HipGrid::density(*grid, dm.front().get_wrapper(), rho_[0]);
+                for (int is = 0; is < nspin_; ++is)
+                {
+                    HipGrid::density(*grid, dm[is].get_wrapper(), rho_[is]);
+                }
                 break;
             }
         }

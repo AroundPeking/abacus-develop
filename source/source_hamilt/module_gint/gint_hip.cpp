@@ -115,7 +115,7 @@ HipGrid::Plan* GintInfo::hip_grid()
     {
         hip_grid_checked_ = true;
         const char* enabled = std::getenv("ABACUS_HIP_GINT");
-        if (enabled && std::strcmp(enabled, "1") == 0 && use_gpu_ && nspin_ == 1
+        if (enabled && std::strcmp(enabled, "1") == 0 && use_gpu_ && (nspin_ == 1 || nspin_ == 4)
             && !gamma_only_ && !biggrids_.empty())
         {
             hip_grid_ = build_plan(*this);

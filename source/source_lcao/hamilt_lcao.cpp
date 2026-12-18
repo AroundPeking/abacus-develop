@@ -19,6 +19,14 @@
 
 #include "module_operator_lcao/operator_lcao.h"
 #include "module_operator_lcao/overlap.h"
+#ifdef __ROCM
+#include "source_hamilt/module_hcontainer/hcontainer_fold.h"
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <exception>
 
 
 namespace hamilt
@@ -236,6 +244,109 @@ void HamiltLCAO<TK, TR>::refresh(bool yes)
             this->hR->allocate(this->hRS2.data(), 0);
         }
     }
+}
+
+namespace
+{
+#ifdef __ROCM
+inline bool holds_complex(const double*)
+{
+    return false;
+}
+inline bool holds_complex(const std::complex<double>*)
+{
+    return true;
+}
+
+// X(k) = sum_R exp(2 pi i k.R) X(R) for every k of kvec on the DCU, local column-major blocks.
+template <typename TR>
+bool fold_to_k(const HContainer<TR>& c, const std::vector<double>& kvec, const int nrow, const int ncol,
+               std::complex<double>* out)
+{
+    std::vector<FoldHip::Pair> pairs;
+    std::vector<int> R;
+    if (!fold_layout(c, pairs, R))
+    {
+        return false;
+    }
+    FoldHip::fold(pairs, R, c.get_wrapper(), holds_complex(c.get_wrapper()), c.get_nnr(), kvec, nrow, ncol, out);
+    return true;
+}
+
+// Gamma-only H(k) is real; that path keeps updateHk.
+template <typename TR>
+bool fold_to_k(const HContainer<TR>&, const std::vector<double>&, const int, const int, double*)
+{
+    return false;
+}
+
+template <typename T>
+double max_difference(const T* a, const T* b, const size_t n, double* scale)
+{
+    double diff = 0.0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        diff = std::max(diff, static_cast<double>(std::abs(a[i] - b[i])));
+        *scale = std::max(*scale, static_cast<double>(std::abs(b[i])));
+    }
+    return diff;
+}
+#endif
+} // namespace
+
+template <typename TK, typename TR>
+bool HamiltLCAO<TK, TR>::updateHks(const std::vector<int>& iks, std::vector<TK>& hk, std::vector<TK>& sk)
+{
+#ifdef __ROCM
+    if (iks.empty() || !hip_fold_enabled() || (this->nspin != 1 && this->nspin != 4) || !this->hR || !this->sR || !this->hsk)
+    {
+        return false;
+    }
+    ModuleBase::timer::start("HamiltLCAO", "updateHks");
+    // H(R) and the reference H(k), S(k) of the first k point, as every operator builds them
+    this->updateHk(iks[0]);
+    const Parallel_Orbitals* pv = this->hsk->get_pv();
+    const int nrow = pv->get_row_size();
+    const int ncol = pv->get_col_size();
+    const size_t nloc = static_cast<size_t>(nrow) * ncol;
+    std::vector<double> kvec;
+    kvec.reserve(3 * iks.size());
+    for (const int ik: iks)
+    {
+        const ModuleBase::Vector3<double>& k = this->kv->kvec_d[ik];
+        kvec.push_back(k.x);
+        kvec.push_back(k.y);
+        kvec.push_back(k.z);
+    }
+    hk.resize(nloc * iks.size());
+    sk.resize(nloc * iks.size());
+    bool ok = false;
+    try
+    {
+        ok = fold_to_k(*this->hR, kvec, nrow, ncol, hk.data()) && fold_to_k(*this->sR, kvec, nrow, ncol, sk.data());
+    }
+    catch (const std::exception& error)
+    {
+        std::fprintf(stderr, "%s\n", error.what());
+        ok = false;
+    }
+    if (ok)
+    {
+        // Operators that add to H(k) itself, or another H(k) layout, show up here.
+        double scale = 0.0;
+        const double diff = std::max(max_difference(hk.data(), this->hsk->get_hk(), nloc, &scale),
+                                     max_difference(sk.data(), this->hsk->get_sk(), nloc, &scale));
+        ok = diff <= 1e-10 * std::max(1.0, scale);
+        if (!ok)
+        {
+            std::fprintf(stderr, "HIP fold: H(k) differs from updateHk by %.3e, using updateHk\n", diff);
+        }
+    }
+    ModuleBase::timer::end("HamiltLCAO", "updateHks");
+    return ok;
+#else
+    return false;
+#endif
 }
 
 // get Operator base class pointer

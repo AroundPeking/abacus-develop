@@ -139,6 +139,11 @@ class HamiltLCAO : public Hamilt<TK>
     // for target K point, update consequence of hPsi() and matrix()
     void updateHk(const int ik) override;
 
+    /// On the DCU (ABACUS_HIP_FOLD=1): H(k) and S(k) of all iks folded from H(R) and S(R) in one
+    /// pass. Builds H(R) and H(k) of iks[0] the usual way first and refuses (false) unless the
+    /// folded H(k), S(k) of that k agree with them, e.g. when an operator adds to H(k) directly.
+    bool updateHks(const std::vector<int>& iks, std::vector<TK>& hk, std::vector<TK>& sk) override;
+
     /**
      * @brief special for LCAO, update SK only
      *

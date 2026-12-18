@@ -16,8 +16,10 @@ export ABACUS_ELPA_CPU=1
   its current GPU. The implementation uses hipBLAS for the batched products.
   Check for `HIP Gint FP64 ready` on each rank. Unsupported grid sizes and
   insufficient memory for the initial workspace use the CPU implementation.
-  Other precisions, spin modes, Gamma-only calculations and force and stress
-  kernels keep their existing paths.
+  It covers `nspin 1` and `nspin 4` (spin-orbit coupling and noncollinear
+  spin), one spin component at a time. Other precisions, `nspin 2`,
+  Gamma-only calculations and force and stress kernels keep their existing
+  paths.
 * `ABACUS_ELPA_CPU=1` keeps the native `ks_solver elpa` diagonalization on
   the CPU in a build with AMD GPU ELPA. Grid integration and GDLA exchange
   can still use the GPU. Compare this setting with GPU diagonalization for
@@ -71,7 +73,7 @@ The default build does not require the rocSOLVER batched API. The feature
 needs rocBLAS and rocSOLVER CMake packages and
 `rocsolver_zhegvdj_strided_batched`.
 
-Use `device gpu`, `ks_solver elpa`, `nspin 1` and one MPI rank per k pool
+Use `device gpu`, `ks_solver elpa`, `nspin 1` or `nspin 4` and one MPI rank per k pool
 with a separate device for each rank. Set `kpar` to the number of MPI ranks
 (greater than one). Pass the following variables to the ranks.
 
@@ -89,7 +91,7 @@ at a time. Unset `ABACUS_K_BATCH` or set it to `off` for the normal
 solver. `ABACUS_ELPA_CPU` only controls ELPA when the normal solver runs.
 
 Check for `K batch solver=jacobi` on each rank. The original solver handles
-real matrices, multi-rank pools, matrices above order 512, and cases
+real matrices, multi-rank pools, matrices above order 1024, and cases
 where no pool owns multiple k points. A failed initial device allocation
 selects the original solver on all ranks. Memory for two complex panels
 scales as 32 times the batch width times the squared matrix order in bytes,
@@ -105,3 +107,27 @@ Compare total time and `HSolverLCAO::parakSolve` with identical inputs,
 rank binding and grid settings. The nested `KBatch::solve_dcu` includes
 panel transfers and the eigensolver. Distribution, packing and wave
 function collection are part of the enclosing parallel solve.
+
+## Per-k folds and density matrices on ROCm
+
+Set `ABACUS_HIP_FOLD=1` on every rank to move three per-k loops of a complex
+LCAO calculation with `nspin 1` or `nspin 4` to the GPU. All of them run once
+per SCF iteration.
+
+* With the batched eigensolver above, H(k) and S(k) of all k points in a panel are
+  folded from H(R) and S(R) in one GPU call on every rank. One `MPI_Alltoallv`
+  then sends each matrix to the rank that owns its pool. The first k point is
+  also folded on the CPU, and any difference above `1e-10` relative to the
+  largest entry selects the original per-k path on all ranks.
+* The density matrix D(k) of every k point is built from the eigenvectors
+  and band weights in one batched product. Each rank first gathers all
+  eigenvectors whole.
+* D(R) is accumulated from D(k) of all k points with the same phases as the CPU code.
+  For `nspin 4`, the 2x2 spin blocks are converted to charge and magnetization
+  channels as on the CPU.
+
+Phases and products are FP64. Work is split into k chunks to fit in half
+of the free device memory. Each call that cannot run, such as a split spin
+block or a failed allocation, falls back to the CPU on all ranks.
+Compare `HamiltLCAO::updateHks`, `elecstate::dm_from_psi` and
+`DensityMatrix::cal_dmr` with the timers of a run without the variable.

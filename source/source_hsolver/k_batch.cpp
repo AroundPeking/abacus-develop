@@ -1,6 +1,7 @@
 #include "k_batch.h"
 #include "parallel_k2d.h"
 #include "k_batch_check.h"
+#include "hs_matrix.h"
 #include "source_base/matrix.h"
 #include "source_base/module_external/scalapack_connector.h"
 #include "source_base/parallel_common.h"
@@ -8,6 +9,7 @@
 #include "source_base/timer.h"
 #include "source_base/tool_quit.h"
 
+#include <mpi.h>
 #include <hip/hip_runtime_api.h>
 #include <rocsolver/rocsolver.h>
 #include <algorithm>
@@ -125,6 +127,131 @@ int solve_dcu(DevicePanel& device, Panel& p)
     return status;
 }
 
+// The global 2D layout of every process (its local rows and columns) and the pool it is in.
+struct Layouts
+{
+    std::vector<int> nrow;
+    std::vector<int> ncol;
+    std::vector<int> row_begin;
+    std::vector<int> col_begin;
+    std::vector<int> rows;
+    std::vector<int> cols;
+    std::vector<int> pool;
+};
+
+std::vector<int> gather_ints(const std::vector<int>& mine, const std::vector<int>& counts, std::vector<int>& begin)
+{
+    begin.assign(counts.size(), 0);
+    for (size_t q = 1; q < counts.size(); ++q)
+    {
+        begin[q] = begin[q - 1] + counts[q - 1];
+    }
+    std::vector<int> all(begin.back() + counts.back());
+    MPI_Allgatherv(mine.data(), static_cast<int>(mine.size()), MPI_INT, all.data(), counts.data(), begin.data(),
+                   MPI_INT, MPI_COMM_WORLD);
+    return all;
+}
+
+Layouts gather_layouts(const Parallel_2D& global, int my_pool)
+{
+    int nproc = 1;
+    MPI_Comm_size(MPI_COMM_WORLD, &nproc);
+    Layouts lay;
+    std::vector<int> rows(global.get_row_size());
+    std::vector<int> cols(global.get_col_size());
+    for (size_t i = 0; i < rows.size(); ++i)
+    {
+        rows[i] = global.local2global_row(static_cast<int>(i));
+    }
+    for (size_t i = 0; i < cols.size(); ++i)
+    {
+        cols[i] = global.local2global_col(static_cast<int>(i));
+    }
+    const int sizes[3] = {static_cast<int>(rows.size()), static_cast<int>(cols.size()), my_pool};
+    std::vector<int> all(3 * nproc);
+    MPI_Allgather(sizes, 3, MPI_INT, all.data(), 3, MPI_INT, MPI_COMM_WORLD);
+    for (int q = 0; q < nproc; ++q)
+    {
+        lay.nrow.push_back(all[3 * q]);
+        lay.ncol.push_back(all[3 * q + 1]);
+        lay.pool.push_back(all[3 * q + 2]);
+    }
+    lay.rows = gather_ints(rows, lay.nrow, lay.row_begin);
+    lay.cols = gather_ints(cols, lay.ncol, lay.col_begin);
+    return lay;
+}
+
+// H(k) and S(k) of the panel's k points iks (grouped by pool, owner[j] the pool of iks[j]) built
+// together on every process from H(R), S(R), then sent whole to the process of their pool, which
+// stores its own in slot order. False on every process when any of them cannot build them so.
+bool gather_panel(HSMatrix<Z>& matrices, const Layouts& lay, const std::vector<int>& iks,
+                  const std::vector<int>& owner, int me, int order, Panel& p)
+{
+    int nproc = 1;
+    int rank = 0;
+    MPI_Comm_size(MPI_COMM_WORLD, &nproc);
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    const size_t nloc = static_cast<size_t>(lay.nrow[rank]) * lay.ncol[rank];
+    std::vector<Z> hk;
+    std::vector<Z> sk;
+    int failed = !matrices.hs_at_ks(iks, hk, sk) || hk.size() != nloc * iks.size()
+                 || 2 * hk.size() > static_cast<size_t>(std::numeric_limits<int>::max());
+    MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (failed)
+    {
+        return false;
+    }
+    ModuleBase::timer::start("KBatch", "gather_panel");
+    std::vector<int> send_count(nproc, 0);
+    std::vector<int> send_begin(nproc, 0);
+    std::vector<int> recv_count(nproc, 0);
+    std::vector<int> recv_begin(nproc, 0);
+    const int mine = static_cast<int>(std::count(owner.begin(), owner.end(), me));
+    for (int q = 0; q < nproc; ++q)
+    {
+        const auto first = std::find(owner.begin(), owner.end(), lay.pool[q]);
+        const int count = static_cast<int>(std::count(owner.begin(), owner.end(), lay.pool[q]));
+        send_begin[q] = static_cast<int>(2 * nloc * (first - owner.begin()));
+        send_count[q] = static_cast<int>(2 * nloc * count);
+        recv_count[q] = 2 * lay.nrow[q] * lay.ncol[q] * mine;
+        recv_begin[q] = q == 0 ? 0 : recv_begin[q - 1] + recv_count[q - 1];
+    }
+    const size_t total = static_cast<size_t>(recv_begin[nproc - 1]) + recv_count[nproc - 1];
+    const int ld = order * order;
+    for (int which = 0; which < 2; ++which)
+    {
+        std::vector<Z>& local = which == 0 ? hk : sk;
+        std::vector<Z>& full = which == 0 ? p.h : p.s;
+        std::vector<double> received(total);
+        MPI_Alltoallv(reinterpret_cast<double*>(local.data()), send_count.data(), send_begin.data(), MPI_DOUBLE,
+                      received.data(), recv_count.data(), recv_begin.data(), MPI_DOUBLE, MPI_COMM_WORLD);
+        std::vector<Z>().swap(local);
+        for (int q = 0; q < nproc; ++q)
+        {
+            const int nr = lay.nrow[q];
+            const int nc = lay.ncol[q];
+            const int* rows = &lay.rows[lay.row_begin[q]];
+            const int* cols = &lay.cols[lay.col_begin[q]];
+            const Z* block = reinterpret_cast<const Z*>(received.data() + recv_begin[q]);
+            for (int m = 0; m < mine; ++m)
+            {
+                Z* dst = &full[static_cast<size_t>(m) * ld];
+                const Z* src = block + static_cast<size_t>(m) * nr * nc;
+                for (int c = 0; c < nc; ++c)
+                {
+                    for (int r = 0; r < nr; ++r)
+                    {
+                        dst[static_cast<size_t>(cols[c]) * order + rows[r]] = src[static_cast<size_t>(c) * nr + r];
+                    }
+                }
+            }
+        }
+    }
+    p.count = mine;
+    ModuleBase::timer::end("KBatch", "gather_panel");
+    return true;
+}
+
 bool valid(const Panel& p)
 {
     for (int j = 0; j < p.count; ++j)
@@ -163,7 +290,7 @@ bool try_k_batch(Parallel_K2D<Z>& layout, HSMatrix<Z>& matrices, psi::Psi<Z>& wa
     const int me = layout.get_my_pool();
     const int max_count = layout.get_pKpoints()->get_max_nks_pool();
     const int nk = wave.get_nk();
-    if (order <= 0 || order > 512 || bands < 1 || bands > order || max_count < 2
+    if (order <= 0 || order > 1024 || bands < 1 || bands > order || max_count < 2
         || nk > std::numeric_limits<int>::max() / bands || nk < layout.get_kpar()
         || energies.nc < bands || energies.nr < nk)
     {
@@ -202,11 +329,26 @@ bool try_k_batch(Parallel_K2D<Z>& layout, HSMatrix<Z>& matrices, psi::Psi<Z>& wa
     std::vector<double> spectrum(static_cast<size_t>(nk) * bands, 0.);
     double residual = 0;
     double orthogonality = 0;
+    // Build each panel's H(k), S(k) together and move them in one exchange when the
+    // Hamiltonian can (ABACUS_HIP_FOLD); otherwise one k point at a time.
+    bool together = true;
+    const Layouts lay = gather_layouts(*layout.get_p2D_global(), me);
     for (int first = 0; first < max_count; first += width)
     {
         const int end = std::min(max_count, first + width);
         p.count = 0;
-        for (int slot = first; slot < end; ++slot)
+        std::vector<int> iks;
+        std::vector<int> owner;
+        for (int pool = 0; pool < layout.get_kpar(); ++pool)
+        {
+            for (int slot = first; slot < std::min(end, kp->nks_pool[pool]); ++slot)
+            {
+                iks.push_back(kp->startk_pool[pool] + slot);
+                owner.push_back(pool);
+            }
+        }
+        together = together && gather_panel(matrices, lay, iks, owner, me, order, p);
+        for (int slot = first; slot < end && !together; ++slot)
         {
             std::vector<int> points;
             for (int pool = 0; pool < layout.get_kpar(); ++pool)
