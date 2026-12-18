@@ -26,6 +26,9 @@ class Center2_Orb::Orb21
           const ORB_gaunt_table& MGT_in);
 
     void init_radial_table();
+#ifdef __ROCM
+    void prepare_radial_batch(const Orb21* previous, std::vector<Orb11*>& pairs);
+#endif
     void init_radial_table(const std::set<size_t>& radials); // unit: Bohr/MOT.dr
 
     double cal_overlap(const ModuleBase::Vector3<double>& RA,
@@ -41,6 +44,7 @@ class Center2_Orb::Orb21
                                                  const int& mB) const;
 
   private:
+    void build_product();
     const Numerical_Orbital_Lm& nA1;
     const Numerical_Orbital_Lm& nA2;
     const Numerical_Orbital_Lm& nB;

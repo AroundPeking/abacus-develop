@@ -6,6 +6,9 @@
 #include "matrix_orbs11.h"
 
 #include "exx_abfs_ctor_orbs.h"
+#ifdef __ROCM
+#include "ri_radial_batch.h"
+#endif
 #include "source_base/timer.h"
 #include "source_base/tool_title.h"
 
@@ -94,12 +97,23 @@ void Matrix_Orbs11::init_radial_table()
 {
     ModuleBase::TITLE("Matrix_Orbs11", "init_radial_table");
     ModuleBase::timer::start("Matrix_Orbs11", "init_radial_table");
+#ifdef __ROCM
+    const bool batch = RiRadial::enabled();
+    std::vector<Center2_Orb::Orb11*> pairs;
+#endif
     for (auto& coA: center2_orb11_s) {
         for (auto& coB: coA.second) {
             for (auto& coC: coB.second) {
                 for (auto& coD: coC.second) {
                     for (auto& coE: coD.second) {
                         for (auto& coF: coE.second) {
+#ifdef __ROCM
+                            if (batch)
+                            {
+                                pairs.push_back(&coF.second);
+                                continue;
+                            }
+#endif
                             coF.second.init_radial_table();
                         }
                     }
@@ -107,6 +121,12 @@ void Matrix_Orbs11::init_radial_table()
             }
         }
     }
+#ifdef __ROCM
+    if (!pairs.empty())
+    {
+        Center2_Orb::Orb11::init_radial_batch(pairs);
+    }
+#endif
     ModuleBase::timer::end("Matrix_Orbs11", "init_radial_table");
 }
 

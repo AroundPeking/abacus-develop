@@ -44,6 +44,25 @@ auto RI_2D_Comm::split_m2D_ktoR(const UnitCell& ucell,
                                 const bool spgsym)
 -> std::vector<std::map<TA,std::map<TAC,RI::Tensor<Tdata>>>>
 {
+    return split_m2D_ktoR<Tdata>(ucell, kv, mks_2D, pv, nspin, spgsym, false);
+}
+
+template <typename Tdata, typename Tmatrix>
+auto RI_2D_Comm::split_m2D_ktoR(const UnitCell& ucell, const K_Vectors& kv,
+                                const std::vector<const Tmatrix*>& mks_2D,
+                                const Parallel_2D& pv, int nspin, bool spgsym, bool use_fft)
+    -> std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>>
+{
+    if (use_fft)
+    {
+        std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>> result;
+        const bool column_major = ModuleBase::GlobalFunc::IS_COLUMN_MAJOR_KS_SOLVER(PARAM.inp.ks_solver);
+        const bool ok = try_exx_fft(ucell, kv, mks_2D, pv, nspin, spgsym, column_major, result);
+        if (ok)
+        {
+            return result;
+        }
+    }
 	ModuleBase::TITLE("RI_2D_Comm","split_m2D_ktoR");
 	ModuleBase::timer::start("RI_2D_Comm", "split_m2D_ktoR");
 	const TC period = RI_Util::get_Born_vonKarmen_period(kv);
@@ -65,7 +84,8 @@ auto RI_2D_Comm::split_m2D_ktoR_gamma(const UnitCell& ucell,
 	ModuleBase::TITLE("RI_2D_Comm","split_m2D_ktoR_gamma");
 	ModuleBase::timer::start("RI_2D_Comm", "split_m2D_ktoR_gamma");
 
-	const std::map<int,int> nspin_k = {{1,1}, {2,2}, {4,1}};
+	const bool column_major = ModuleBase::GlobalFunc::IS_COLUMN_MAJOR_KS_SOLVER(PARAM.inp.ks_solver);
+    const std::map<int,int> nspin_k = {{1,1}, {2,2}, {4,1}};
     const double SPIN_multiple = std::map<int, double>{ {1,0.5}, {2,1}, {4,1} }.at(nspin);							// why?
     const TC cell = {0, 0, 0};
 
@@ -95,7 +115,7 @@ auto RI_2D_Comm::split_m2D_ktoR_gamma(const UnitCell& ucell,
         #endif
         for (int iwt0_2D = 0; iwt0_2D != mR_2D.shape[0]; ++iwt0_2D)
         {
-            const int iwt0 = ModuleBase::GlobalFunc::IS_COLUMN_MAJOR_KS_SOLVER(PARAM.inp.ks_solver)
+            const int iwt0 = column_major
                 ? pv.local2global_col(iwt0_2D)
                 : pv.local2global_row(iwt0_2D);
             int iat0, iw0_b, is0_b;
@@ -103,7 +123,7 @@ auto RI_2D_Comm::split_m2D_ktoR_gamma(const UnitCell& ucell,
             const int it0 = ucell.iat2it[iat0];
             for (int iwt1_2D = 0; iwt1_2D != mR_2D.shape[1]; ++iwt1_2D)
             {
-                const int iwt1 = ModuleBase::GlobalFunc::IS_COLUMN_MAJOR_KS_SOLVER(PARAM.inp.ks_solver)
+                const int iwt1 = column_major
                     ? pv.local2global_row(iwt1_2D)
                     : pv.local2global_col(iwt1_2D);
                 int iat1, iw1_b, is1_b;
@@ -161,7 +181,8 @@ auto RI_2D_Comm::split_m2D_ktoR_k(const UnitCell& ucell,
 	ModuleBase::timer::start("RI_2D_Comm", "split_m2D_ktoR_k");
 
 	const TC period = RI_Util::get_Born_vonKarmen_period(kv);
-	const std::map<int,int> nspin_k = {{1,1}, {2,2}, {4,1}};
+	const bool column_major = ModuleBase::GlobalFunc::IS_COLUMN_MAJOR_KS_SOLVER(PARAM.inp.ks_solver);
+    const std::map<int,int> nspin_k = {{1,1}, {2,2}, {4,1}};
     const double SPIN_multiple = std::map<int, double>{ {1,0.5}, {2,1}, {4,1} }.at(nspin);							// why?
 
     std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>> mRs_a2D(nspin);
@@ -216,7 +237,7 @@ auto RI_2D_Comm::split_m2D_ktoR_k(const UnitCell& ucell,
                 } // end for ik
                 for(int iwt0_2D=0; iwt0_2D!=mR_2D.shape[0]; ++iwt0_2D)
                 {
-                    const int iwt0 =ModuleBase::GlobalFunc::IS_COLUMN_MAJOR_KS_SOLVER(PARAM.inp.ks_solver)
+                    const int iwt0 =column_major
                         ? pv.local2global_col(iwt0_2D)
                         : pv.local2global_row(iwt0_2D);
                     int iat0, iw0_b, is0_b;
@@ -224,7 +245,7 @@ auto RI_2D_Comm::split_m2D_ktoR_k(const UnitCell& ucell,
                     const int it0 = ucell.iat2it[iat0];
                     for(int iwt1_2D=0; iwt1_2D!=mR_2D.shape[1]; ++iwt1_2D)
                     {
-                        const int iwt1 =ModuleBase::GlobalFunc::IS_COLUMN_MAJOR_KS_SOLVER(PARAM.inp.ks_solver)
+                        const int iwt1 =column_major
                             ? pv.local2global_row(iwt1_2D)
                             : pv.local2global_col(iwt1_2D);
                         int iat1, iw1_b, is1_b;

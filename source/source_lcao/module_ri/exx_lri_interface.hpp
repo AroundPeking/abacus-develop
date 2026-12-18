@@ -225,7 +225,8 @@ void Exx_LRI_Interface<T, Tdata>::exx_eachiterinit(const int istep,
                         this->mix_DMk_2D.get_DMk_out(),
                         pv,
                         PARAM.inp.nspin,
-                        this->exx_spacegroup_symmetry);
+                        this->exx_spacegroup_symmetry,
+                        this->exx_ptr->info.exx_k2r_fft);
                 if(this->exx_spacegroup_symmetry && this->exx_ptr->info.exx_symmetry_realspace)
                     { this->cal_exx_elec(Ds, ucell, pv, &this->symrot_); }
                 else
@@ -441,7 +442,8 @@ bool Exx_LRI_Interface<T, Tdata>::exx_after_converge(
                     this->mix_DMk_2D.get_DMk_out(),
                     pv,
                     nspin,
-                    this->exx_spacegroup_symmetry);
+                    this->exx_spacegroup_symmetry,
+                    this->exx_ptr->info.exx_k2r_fft);
             if(this->exx_spacegroup_symmetry && this->exx_ptr->info.exx_symmetry_realspace)
                 { this->cal_exx_elec(Ds, ucell, pv, &this->symrot_); }
             else

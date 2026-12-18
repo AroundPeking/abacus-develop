@@ -1502,6 +1502,34 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
 	const std::array<Tcell,Ndim> period = {this->p_kv->nmp[0], this->p_kv->nmp[1], this->p_kv->nmp[2]};
 
 	this->exx_lri.set_parallel(this->mpi_comm, atoms_pos, latvec, period);
+#ifdef __GDLA
+    if (this->info.exx_backend != "libri")
+    {
+        if (this->use_rotated_n0_long_range)
+        {
+            ModuleBase::WARNING_QUIT("Exx_LRI", "GDLA requires a single HSE channel");
+        }
+        typename GdlaExchange<Tdata>::Basis ao;
+        typename GdlaExchange<Tdata>::Basis aux;
+        for (int iat = 0; iat < ucell.nat; ++iat)
+        {
+            const int it = ucell.iat2it[iat];
+            ao[iat] = ucell.atoms[it].nw;
+            for (std::size_t l = 0; l < this->abfs[it].size(); ++l)
+            {
+                aux[iat] += (2 * l + 1) * this->abfs[it][l].size();
+            }
+        }
+        const bool gpu = this->info.exx_backend == "gdla_gpu";
+        this->gdla_ = std::make_shared<GdlaExchange<Tdata>>(
+            ao, aux, gpu, this->mpi_comm, atoms_pos, latvec, period);
+        if (this->runtime.rank == 0)
+        {
+            std::cout << "HSE exchange backend " << this->info.exx_backend
+                      << " compact_gpu=" << this->gdla_->compact() << std::endl;
+        }
+    }
+#endif
 
 	// std::max(3) for gamma_only, list_A2 should contain cell {-1,0,1}. In the future distribute will be neighbour.
 	std::array<Tcell,Ndim> period_Vs
@@ -1695,7 +1723,17 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
 			Vs_long);
 	}
 	const double V_threshold_short = this->info.V_threshold;
-	this->exx_lri.set_Vs(std::move(Vs), V_threshold_short, this->use_rotated_n0_long_range ? "short" : "");
+#ifdef __GDLA
+    if (this->gdla_)
+    {
+        this->gdla_->set_Vs(Vs, V_threshold_short);
+        Vs.clear();
+    }
+    else
+#endif
+    {
+        this->exx_lri.set_Vs(std::move(Vs), V_threshold_short, this->use_rotated_n0_long_range ? "short" : "");
+    }
 	if (this->use_rotated_n0_long_range)
 	{
 		this->exx_lri.set_Vs(std::move(Vs_long), this->info.V_threshold_long, "long");
@@ -1774,7 +1812,17 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
 			"Cs_long");
 		this->exx_lri.flag_finish.Cs = true;
 	}
-	this->exx_lri.set_Cs(std::move(Cs), this->info.C_threshold, this->use_rotated_n0_long_range ? "short" : "");
+#ifdef __GDLA
+    if (this->gdla_)
+    {
+        this->gdla_->set_Cs(Cs, this->info.C_threshold);
+        Cs.clear();
+    }
+    else
+#endif
+    {
+        this->exx_lri.set_Cs(std::move(Cs), this->info.C_threshold, this->use_rotated_n0_long_range ? "short" : "");
+    }
     ExxLriDetail::maybe_set_weighted_short_config(this->exx_lri, this->info, this->runtime.rank);
 
 	if(this->runtime.cal_force || this->runtime.cal_stress)
@@ -2348,6 +2396,28 @@ void Exx_LRI<Tdata>::cal_ewald_coulomb(std::map<TA, std::map<TAC, RI::Tensor<Tda
 	ModuleBase::timer::end("Exx_LRI", "cal_ewald_coulomb");
 }
 
+#ifdef __GDLA
+template <typename Tdata>
+void Exx_LRI<Tdata>::gdla_contract(
+    const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& density,
+    const std::string& suffix, bool restore)
+{
+    ModuleBase::timer::start("Exx_LRI", "gdla_contract");
+    // Energy uses the unscreened density. For SOC the four raw blocks must
+    // be restored together before taking the trace with the density.
+    auto& post = this->exx_lri.post_2D;
+    auto& saved = post.saves["Ds_" + suffix];
+    saved = post.set_tensors_map2(density);
+    this->exx_lri.Hs = this->gdla_->contract(density, this->info.dm_threshold);
+    if (!restore)
+    {
+        const auto h = post.set_tensors_map2(this->exx_lri.Hs);
+        this->exx_lri.energy = post.cal_energy(saved, h);
+    }
+    ModuleBase::timer::end("Exx_LRI", "gdla_contract");
+}
+#endif
+
 template<typename Tdata>
 void Exx_LRI<Tdata>::cal_exx_elec(const std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>>& Ds,
 	const UnitCell& ucell,
@@ -2359,14 +2429,22 @@ void Exx_LRI<Tdata>::cal_exx_elec(const std::vector<std::map<TA, std::map<TAC, R
 
 	const std::vector<std::tuple<std::set<TA>, std::set<TA>>> judge = RI_2D_Comm::get_2D_judge(ucell,pv);
 
-	if(p_symrot)
-		{
-            this->exx_lri.set_symmetry(true, p_symrot->get_irreducible_sector());
-        }
-	else
-	{
-            this->exx_lri.set_symmetry(false, {});
-        }
+#ifdef __GDLA
+    if (this->gdla_)
+    {
+        const auto* sectors = p_symrot ? &p_symrot->get_irreducible_sector() : nullptr;
+        this->gdla_->set_sectors(sectors);
+    }
+    else
+#endif
+    if (p_symrot)
+    {
+        this->exx_lri.set_symmetry(true, p_symrot->get_irreducible_sector());
+    }
+    else
+    {
+        this->exx_lri.set_symmetry(false, {});
+    }
 
 	double full_cal_hs_time = 0.0;
 	double short_cal_hs_time = 0.0;
@@ -2381,9 +2459,20 @@ void Exx_LRI<Tdata>::cal_exx_elec(const std::vector<std::map<TA, std::map<TAC, R
 		    const std::string& v_suffix,
 		    double& cal_hs_time_acc) -> std::pair<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>, double>
 	{
-		exx_channel.set_Ds(D_in, this->info.dm_threshold, ds_suffix);
-		const auto cal_hs_t0 = std::chrono::steady_clock::now();
-		exx_channel.cal_Hs({c_suffix, v_suffix, ds_suffix});
+        auto cal_hs_t0 = std::chrono::steady_clock::now();
+#ifdef __GDLA
+        if (this->gdla_)
+        {
+            const bool restore = p_symrot != nullptr;
+            this->gdla_contract(D_in, ds_suffix, restore);
+        }
+        else
+#endif
+        {
+            exx_channel.set_Ds(D_in, this->info.dm_threshold, ds_suffix);
+            cal_hs_t0 = std::chrono::steady_clock::now();
+            exx_channel.cal_Hs({c_suffix, v_suffix, ds_suffix});
+        }
 		const auto cal_hs_t1 = std::chrono::steady_clock::now();
         cal_hs_time_acc += std::chrono::duration<double>(cal_hs_t1 - cal_hs_t0).count();
         ExxLriDetail::maybe_print_weighted_short_stats(
@@ -2508,8 +2597,17 @@ void Exx_LRI<Tdata>::cal_exx_elec_soc(
 		for (int is = 0; is < 4; ++is)
 		{
 			ds_suffix[is] = std::to_string(is) + channel.ds_tail;
-			this->exx_lri.set_Ds(Ds[is], this->info.dm_threshold, ds_suffix[is]);
-			this->exx_lri.cal_Hs({channel.cv_suffix, channel.cv_suffix, ds_suffix[is]});
+#ifdef __GDLA
+            if (this->gdla_)
+            {
+                this->gdla_contract(Ds[is], ds_suffix[is], true);
+            }
+            else
+#endif
+            {
+                this->exx_lri.set_Ds(Ds[is], this->info.dm_threshold, ds_suffix[is]);
+                this->exx_lri.cal_Hs({channel.cv_suffix, channel.cv_suffix, ds_suffix[is]});
+            }
 			ExxLriDetail::maybe_print_weighted_short_stats(
 				this->exx_lri, this->info, ds_suffix[is], channel.cv_suffix, this->runtime.rank);
 			Hs_irreducible[is] = this->exx_lri.post_2D.set_tensors_map2(this->exx_lri.Hs);

@@ -28,6 +28,26 @@ static const size_t Ndim = 3;
 using TC = std::array<Tcell, Ndim>;
 using TAC = std::pair<TA, TC>;
 
+// The extra argument opts into the EXX FFT. Other consumers retain the
+// original direct-sum interface and its default behavior.
+template <typename Tdata, typename Tmatrix>
+std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>> split_m2D_ktoR(
+    const UnitCell& ucell, const K_Vectors& kv, const std::vector<const Tmatrix*>& mks_2D,
+    const Parallel_2D& pv, int nspin, bool spgsym, bool use_fft);
+
+using ComplexBlocks = std::vector<std::map<TA, std::map<TAC, RI::Tensor<std::complex<double>>>>>;
+bool try_exx_fft(const UnitCell& ucell, const K_Vectors& kv,
+                 const std::vector<const std::vector<std::complex<double>>*>& matrices,
+                 const Parallel_2D& pv, int nspin, bool spgsym, bool column_major, ComplexBlocks& result);
+
+template <typename Tmatrix, typename Tdata>
+bool try_exx_fft(const UnitCell&, const K_Vectors&, const std::vector<const Tmatrix*>&,
+                 const Parallel_2D&, int, bool, bool,
+                 std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>>&)
+{
+    return false;
+}
+
 // public:
 template <typename Tdata, typename Tmatrix>
 extern std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>> split_m2D_ktoR(

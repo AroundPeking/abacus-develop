@@ -2,6 +2,12 @@ abacus_disable_feature_definitions(__CUDA)
 abacus_disable_feature_definitions(__ROCM)
 abacus_disable_feature_definitions(__EXX)
 
+if(ENABLE_LCAO)
+  add_executable(MODULE_HSOLVER_k_batch_check test_k_batch_check.cpp ../k_batch_check.cpp)
+  target_link_libraries(MODULE_HSOLVER_k_batch_check PRIVATE abacus_compile_requirements abacus_linalg_libs)
+  add_test(NAME MODULE_HSOLVER_k_batch_check COMMAND MODULE_HSOLVER_k_batch_check)
+endif()
+
 set(TD_LINEAR_TEST_SOURCES
   ../hsolver_linear.cpp
   ../linear_bicgstab.cpp

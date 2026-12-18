@@ -342,6 +342,8 @@
     - [rpa\_ccp\_rmesh\_times](#rpa_ccp_rmesh_times)
     - [rpa\_abfs\_preorth](#rpa_abfs_preorth)
     - [rpa\_abfs\_preorth\_threshold](#rpa_abfs_preorth_threshold)
+    - [exx\_backend](#exx_backend)
+    - [exx\_k2r\_fft](#exx_k2r_fft)
     - [exx\_symmetry\_realspace](#exx_symmetry_realspace)
     - [out\_ri\_cv](#out_ri_cv)
   - [Exact Exchange (PW)](#exact-exchange-pw)
@@ -1261,7 +1263,8 @@
   - scalapack_gvx: Use Scalapack to diagonalize the Hamiltonian.
   - cusolver: Use CUSOLVER to diagonalize the Hamiltonian, at least one GPU is needed.
   - cusolvermp: Use CUSOLVER to diagonalize the Hamiltonian, supporting multi-GPU devices. Note that you should set the number of MPI processes equal to the number of GPUs.
-  - elpa: The ELPA solver supports both CPU and GPU. By setting the `device` to GPU, you can launch the ELPA solver with GPU acceleration (provided that you have installed a GPU-supported version of ELPA, which requires you to manually compile and install ELPA, and the ABACUS should be compiled with -DENABLE_ELPA=ON and -DUSE_CUDA=ON). The ELPA solver also supports multi-GPU acceleration.
+  - ddla: Optional LibDDLA eigensolver for MPI LCAO with kpar=1. Requires ENABLE_DDLA and a matching CPU or GPU backend.
+  - elpa: The ELPA solver supports both CPU and GPU. By setting the `device` to GPU, you can launch the ELPA solver with GPU acceleration (provided that you have installed a GPU-supported version of ELPA, which requires you to manually compile and install ELPA, and the ABACUS should be compiled with -DENABLE_ELPA=ON and either -DUSE_CUDA=ON or -DUSE_ROCM=ON with AMD ELPA API &gt;= 20241103). The ELPA solver also supports multi-GPU acceleration.
 
   If you set ks_solver=`genelpa` for basis_type=`pw`, the program will stop with an error message:
 
@@ -3455,6 +3458,18 @@
 - **Type**: Real
 - **Description**: Squared residual on-site Coulomb norm at or below which a radial auxiliary function is rejected when `rpa_abfs_preorth=onsite_coulomb`. The value must be finite and strictly inside `(0,1)`. The validated molecular starting value is `1e-2`.
 - **Default**: 1e-2
+
+### exx_backend
+
+- **Type**: String
+- **Description**: Choose libri, gdla_cpu or gdla_gpu. GDLA requires ENABLE_GDLA and supports energy-only LCAO HSE SCF with standard screening.
+- **Default**: libri
+
+### exx_k2r_fft
+
+- **Type**: Boolean
+- **Description**: Use a batched FFT on complete unshifted k meshes for nspin 1 or 4. Other inputs use the direct sum.
+- **Default**: False
 
 ### exx_symmetry_realspace
 

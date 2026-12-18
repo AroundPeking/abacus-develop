@@ -20,7 +20,7 @@ Center2_Orb::Orb21::Orb21(const Numerical_Orbital_Lm& nA1_in,
 {
 }
 
-void Center2_Orb::Orb21::init_radial_table()
+void Center2_Orb::Orb21::build_product()
 {
     const Numerical_Orbital_Lm& nA_short = (this->nA1.getNr() <= this->nA2.getNr()) ? this->nA1 : this->nA2;
 
@@ -55,52 +55,52 @@ void Center2_Orb::Orb21::init_radial_table()
                                       true,
                                       PARAM.inp.cal_force); // mohan add 2021-05-07
 
-        this->orb11s.insert(std::make_pair(LA, Center2_Orb::Orb11(this->nA[LA], nB, psb_, this->MGT)));
+    }
+}
 
-        this->orb11s.at(LA).init_radial_table();
+void Center2_Orb::Orb21::init_radial_table()
+{
+    build_product();
+    for (auto& entry : nA)
+    {
+        const int l = entry.first;
+        orb11s.emplace(l, Orb11(entry.second, nB, psb_, MGT));
+        orb11s.at(l).init_radial_table();
     }
 }
 
 void Center2_Orb::Orb21::init_radial_table(const std::set<size_t>& radials)
 {
-    const Numerical_Orbital_Lm& nA_short = (this->nA1.getNr() <= this->nA2.getNr()) ? this->nA1 : this->nA2;
-
-    std::vector<double> nA_tmp(nA_short.getNr());
-    for (size_t ir = 0; ir != nA_tmp.size(); ++ir)
+    build_product();
+    for (auto& entry : nA)
     {
-        nA_tmp[ir] = this->nA1.getPsi(ir) * this->nA2.getPsi(ir);
-    }
-
-    const int LA1 = this->nA1.getL();
-    const int LA2 = this->nA2.getL();
-    for (int LA = std::abs(LA1 - LA2); LA <= LA1 + LA2; ++LA)
-    {
-        if ((LA - std::abs(LA1 - LA2)) % 2 == 1) // if LA+LB-LAB == odd, then Gaunt_Coefficients = 0
-        {
-            continue;
-        }
-
-        this->nA[LA].set_orbital_info(nA_short.getLabel(),
-                                      nA_short.getType(),
-                                      LA,
-                                      1, // N?
-                                      nA_short.getNr(),
-                                      nA_short.getRab(),
-                                      nA_short.getRadial(),
-                                      Numerical_Orbital_Lm::Psi_Type::Psi,
-                                      nA_tmp.data(),
-                                      nA_short.getNk(),
-                                      nA_short.getDk(),
-                                      nA_short.getDruniform(),
-                                      false,
-                                      true,
-                                      PARAM.inp.cal_force); // mohan add 2021-05-07
-
-        this->orb11s.insert(std::make_pair(LA, Center2_Orb::Orb11(this->nA[LA], nB, psb_, this->MGT)));
-
-        this->orb11s.at(LA).init_radial_table(radials);
+        const int l = entry.first;
+        orb11s.emplace(l, Orb11(entry.second, nB, psb_, MGT));
+        orb11s.at(l).init_radial_table(radials);
     }
 }
+
+#ifdef __ROCM
+void Center2_Orb::Orb21::prepare_radial_batch(const Orb21* previous, std::vector<Orb11*>& pairs)
+{
+    // The Fourier transform of A1*A2 is independent of B. Own the copy so
+    // Orb11 references remain valid when another shell is destroyed.
+    if (previous && &previous->nA1 == &nA1 && &previous->nA2 == &nA2 && nA.empty())
+    {
+        nA = previous->nA;
+    }
+    else
+    {
+        build_product();
+    }
+    for (auto& entry : nA)
+    {
+        const int l = entry.first;
+        const auto inserted = orb11s.emplace(l, Orb11(entry.second, nB, psb_, MGT));
+        pairs.push_back(&inserted.first->second);
+    }
+}
+#endif
 
 double Center2_Orb::Orb21::cal_overlap(const ModuleBase::Vector3<double>& RA,
                                        const ModuleBase::Vector3<double>& RB,

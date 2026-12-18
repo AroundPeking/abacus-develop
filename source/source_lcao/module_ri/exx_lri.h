@@ -12,6 +12,9 @@
 #include "source_basis/module_ao/orb_atomic_lm.h"
 #include "source_base/matrix.h"
 #include <RI/physics/Exx.h>
+#ifdef __GDLA
+#include "gdla_exchange.h"
+#endif
 
 #include <vector>
 #include <array>
@@ -183,6 +186,11 @@ private:
 	std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>> abfs;
 	std::map<Conv_Coulomb_Pot_K::Coulomb_Method, Exx_Obj<Tdata>> exx_objs;
 	RI::Exx<TA,Tcell,Ndim,Tdata> exx_lri;
+#ifdef __GDLA
+    std::shared_ptr<GdlaExchange<Tdata>> gdla_;
+    void gdla_contract(const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& density,
+                       const std::string& suffix, bool restore);
+#endif
 	std::map<Conv_Coulomb_Pot_K::Coulomb_Method,
         std::pair<bool,
             std::map<Conv_Coulomb_Pot_K::Coulomb_Type,

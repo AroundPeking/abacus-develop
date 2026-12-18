@@ -79,6 +79,22 @@ add_library(
     ${objects}
 )
 
+if(ENABLE_ROCSOLVER_K_BATCH)
+  target_sources(hsolver PRIVATE k_batch.cpp k_batch_check.cpp)
+  target_compile_definitions(hsolver PRIVATE ABACUS_ROCSOLVER_K_BATCH)
+  target_link_libraries(hsolver PRIVATE roc::rocsolver roc::rocblas)
+endif()
+
+if(ENABLE_DDLA)
+  target_sources(hsolver PRIVATE diago_ddla.cpp)
+  target_link_libraries(hsolver PRIVATE ddla::ddla)
+  if(BUILD_TESTING)
+    AddTest(TARGET MODULE_HSOLVER_diago_ddla
+      LIBS parameter base device container psi ddla::ddla
+      SOURCES test/test_diago_ddla.cpp diago_ddla.cpp diago_lapack.cpp)
+  endif()
+endif()
+
 if(ENABLE_COVERAGE)
   add_coverage(hsolver)
 endif()

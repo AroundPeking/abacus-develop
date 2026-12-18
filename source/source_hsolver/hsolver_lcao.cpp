@@ -4,6 +4,9 @@
 
 #ifdef __MPI
 #include "diago_scalapack.h"
+#ifdef __DDLA
+#include "diago_ddla.h"
+#endif
 #include "source_base/module_external/scalapack_connector.h"
 #endif
 
@@ -34,6 +37,9 @@
 #include "source_estate/module_dm/dm_from_psi.h"
 #include "source_estate/module_dm/density_matrix.h"
 #include "source_hsolver/parallel_k2d.h"
+#ifdef ABACUS_ROCSOLVER_K_BATCH
+#include "k_batch.h"
+#endif
 
 namespace hsolver
 {
@@ -152,6 +158,13 @@ void HSolverLCAO<T>::hamiltSolvePsiK(ModuleBase::MatrixBlock<T>& hk,
         sa.diag(hk, sk, psi, eigenvalue);
 #endif
     }
+#ifdef __DDLA
+    else if (this->method == "ddla")
+    {
+        DiagoDdla<T> solver(this->nlocal, this->nbands, this->use_gpu);
+        solver.diag(hk, sk, psi, eigenvalue);
+    }
+#endif
 #ifdef __ELPA
     else if (this->method == "genelpa")
     {
@@ -208,6 +221,15 @@ void HSolverLCAO<T>::parakSolve(HSMatrix<T>& hs,
     int nrow = this->ParaV->get_global_row_size();
     int nb2d = this->ParaV->get_block_size();
     k2d.set_para_env(psi.get_nk(), nrow, nb2d, this->world_nproc, this->world_rank, nspin);
+#ifdef ABACUS_ROCSOLVER_K_BATCH
+    if (this->method == "elpa" && this->use_gpu && kpar == this->world_nproc && nspin == 1
+        && try_k_batch(k2d, hs, psi, pes->ekb, nrow, nbands))
+    {
+        k2d.unset_para_env();
+        ModuleBase::timer::end("HSolverLCAO", "parakSolve");
+        return;
+    }
+#endif
     /// set psi_pool
     const int zero = 0;
     int coord_col = k2d.get_p2D_pool()->get_coord_col();

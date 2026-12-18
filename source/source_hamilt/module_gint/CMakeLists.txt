@@ -28,6 +28,9 @@ list(APPEND objects
     gint_interface.cpp
     gint_prec_ctrl.cpp
     )
+if(USE_ROCM)
+  list(APPEND objects gint_hip.cpp)
+endif()
 if(USE_CUDA)
   list(APPEND objects
       kernel/gint_gpu_vars.cpp

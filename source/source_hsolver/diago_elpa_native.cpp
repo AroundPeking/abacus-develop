@@ -1,6 +1,7 @@
 #include "diago_elpa_native.h"
 
 #include "source_base/global_function.h"
+#include "source_base/module_device/device.h"
 #include "source_base/module_external/blas_connector.h"
 #include "source_base/module_external/blacs_connector.h"
 #include "source_base/module_external/scalapack_connector.h"
@@ -8,6 +9,9 @@
 #include "source_base/tool_quit.h"
 #include "source_hsolver/module_genelpa/elpa_new.h"
 #include "omp.h"
+#include <cstdlib>
+#include <cstring>
+#include <cstdio>
 
 namespace hsolver
 {
@@ -178,12 +182,43 @@ void DiagoElpaNative<T>::diag_pool(ModuleBase::MatrixBlock<T>& h_mat,
     #define ELPA_WITH_AMD_GPU_VERSION 0
     #define ELPA_WITH_SYCL_GPU_VERSION 0
  */
-#if ELPA_WITH_NVIDIA_GPU_VERSION
-    if (this->use_gpu)
+#if ELPA_WITH_NVIDIA_GPU_VERSION || (defined(__ROCM) && ELPA_WITH_AMD_GPU_VERSION && ELPA_API_VERSION >= 20241103)
+    bool accelerate = this->use_gpu;
+#if defined(__ROCM) && ELPA_WITH_AMD_GPU_VERSION
+    // Keep the device context available for grid integration and EXX.
+    const char* cpu_only = std::getenv("ABACUS_ELPA_CPU");
+    if (accelerate && cpu_only && std::strcmp(cpu_only, "1") == 0)
     {
+        accelerate = false;
+        static const bool reported = []() {
+            std::fprintf(stdout, "ELPA using CPU (ABACUS_ELPA_CPU=1)\n");
+            return true;
+        }();
+        (void)reported;
+    }
+#endif
+    if (accelerate)
+    {
+#if ELPA_WITH_NVIDIA_GPU_VERSION
         elpa_set(handle, "nvidia-gpu", 1, &success);
         elpa_set(handle, "real_kernel", ELPA_2STAGE_REAL_NVIDIA_GPU, &success);
+#else
+        elpa_set(handle, "amd-gpu", 1, &success);
+        if (success != ELPA_OK)
+        {
+            ModuleBase::WARNING_QUIT("DiagoElpaNative", "ELPA rejected the AMD GPU backend");
+        }
+#endif
+        const int device_id = base_device::DeviceContext::instance().get_device_id();
+        elpa_set(handle, "use_gpu_id", device_id, &success);
+#if defined(__ROCM) && ELPA_WITH_AMD_GPU_VERSION
+        if (success != ELPA_OK || elpa_setup_gpu(handle) != ELPA_OK)
+        {
+            ModuleBase::WARNING_QUIT("DiagoElpaNative", "ELPA failed to initialize the selected DCU");
+        }
+#else
         elpa_setup_gpu(handle);
+#endif
     }
 #endif
 
@@ -194,6 +229,10 @@ void DiagoElpaNative<T>::diag_pool(ModuleBase::MatrixBlock<T>& h_mat,
                                   eigenvectors.data(),
                                   decomposed_state,
                                   &success);
+    if (success != ELPA_OK)
+    {
+        ModuleBase::WARNING_QUIT("DiagoElpaNative", "ELPA generalized eigensolver failed");
+    }
     elpa_deallocate(handle, &success);
     elpa_uninit(&success);
 

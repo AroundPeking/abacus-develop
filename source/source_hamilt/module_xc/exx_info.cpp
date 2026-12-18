@@ -254,6 +254,8 @@ bool init_exx_info(Exx_Info& exx_info, const Input_para& inp)
         exx_info.info_ri.ewald_tail_guard_cells = inp.exx_ewald_tail_guard_cells;
         exx_info.info_ri.ewald_tail_max_expansions = inp.exx_ewald_tail_max_expansions;
         exx_info.info_ri.ewald_dimension = inp.exx_ewald_dimension;
+        exx_info.info_ri.exx_backend = inp.exx_backend;
+        exx_info.info_ri.exx_k2r_fft = inp.exx_k2r_fft;
         exx_info.info_ri.exx_symmetry_realspace = inp.exx_symmetry_realspace;
         exx_info.info_ri.Cs_inv_thr = inp.exx_cs_inv_thr;
         exx_info.info_ri.shrink_abfs_pca_thr = inp.shrink_abfs_pca_thr;

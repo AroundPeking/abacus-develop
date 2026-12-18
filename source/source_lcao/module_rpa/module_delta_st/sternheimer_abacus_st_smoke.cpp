@@ -41,7 +41,6 @@
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_weak_q_dispatch.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_weak_q_reference.h"
 #include <fftw3.h>
-#include <mkl.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -1941,7 +1940,7 @@ std::vector<SternheimerDeltaGridFunction> build_lcao_grid_functions_from_coeffic
         const int ny_nz = grid.ny * grid.nz;
 #pragma omp parallel
         {
-            mkl_set_num_threads_local(1);
+            sternheimer_weak_q_detail::InnerThreadsGuard inner_threads(1);
             std::vector<int> active_local;
             std::vector<ModuleGint::Vec3d> active_coords;
             std::vector<double> active_vals;
@@ -1994,9 +1993,9 @@ std::vector<SternheimerDeltaGridFunction> build_lcao_grid_functions_from_coeffic
                         sampler.set_phi(active_coords, K, active_vals.data());
                         buf_re.resize(static_cast<std::size_t>(M) * nstates);
                         buf_im.resize(static_cast<std::size_t>(M) * nstates);
-                        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K,
+                        BlasConnector::gemm('N', 'N', M, N, K,
                                     1.0, active_vals.data(), K, fi.C_re.data(), N, 0.0, buf_re.data(), N);
-                        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K,
+                        BlasConnector::gemm('N', 'N', M, N, K,
                                     1.0, active_vals.data(), K, fi.C_im.data(), N, 0.0, buf_im.data(), N);
                         for (std::size_t s = 0; s != nstates; ++s)
                         {
@@ -2012,7 +2011,6 @@ std::vector<SternheimerDeltaGridFunction> build_lcao_grid_functions_from_coeffic
                     }
                 }
             }
-            mkl_set_num_threads_local(0);
         }
         return functions;
     }

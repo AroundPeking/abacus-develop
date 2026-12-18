@@ -21,9 +21,26 @@
 namespace ModuleGint
 {
 
+#ifdef __ROCM
+namespace HipGrid
+{
+struct Plan;
+}
+#endif
+
 class GintInfo
 {
     public:
+#ifdef __ROCM
+    // Owned by this geometry. Replacing GintInfo invalidates orbital samples and pair offsets.
+    HipGrid::Plan* hip_grid();
+
+  private:
+    std::shared_ptr<HipGrid::Plan> hip_grid_;
+    bool hip_grid_checked_ = false;
+
+  public:
+#endif
     // constructor
     GintInfo(
         int nbx, int nby, int nbz,

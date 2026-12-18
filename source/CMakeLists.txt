@@ -39,6 +39,8 @@ set(_abacus_feature_definitions
   $<$<BOOL:${WIN32}>:NOMINMAX>
   $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
   $<$<BOOL:${ENABLE_LCAO}>:__LCAO>
+  $<$<BOOL:${ENABLE_DDLA}>:__DDLA>
+  $<$<BOOL:${ENABLE_GDLA}>:__GDLA>
   $<$<BOOL:${ENABLE_ELPA}>:__ELPA>
   $<$<BOOL:${ENABLE_FFT_TWO_CENTER}>:__FFT_TWO_CENTER>
   $<$<BOOL:${ENABLE_PEXSI}>:__PEXSI>
@@ -251,6 +253,8 @@ endif()
 
 set(_abacus_feature_libs
   $<$<BOOL:${ENABLE_JSON}>:nlohmann_json::nlohmann_json>
+  $<$<BOOL:${ENABLE_DDLA}>:ddla::ddla>
+  $<$<BOOL:${ENABLE_GDLA}>:gdla::gdla>
   $<$<BOOL:${ENABLE_ELPA}>:ELPA::ELPA>
   $<$<BOOL:${ENABLE_PEXSI}>:PEXSI::PEXSI>
   $<$<BOOL:${ENABLE_CNPY}>:cnpy>
@@ -351,10 +355,12 @@ endif()
 if(USE_ROCM)
   list(APPEND _abacus_feature_libs
     hip::host
-    hip::device
     hip::hipfft
     roc::hipblas
     roc::hipsolver)
+  if(ENABLE_ROCSOLVER_K_BATCH)
+    list(APPEND _abacus_feature_libs roc::rocsolver roc::rocblas)
+  endif()
   list(APPEND _abacus_feature_include_dirs ${ROCM_PATH}/include)
 endif()
 
@@ -390,7 +396,6 @@ foreach(_abacus_feature_target IN ITEMS
     cusolverMp::cusolverMp
     cublasMp::cublasMp
     hip::host
-    hip::device
     hip::hipfft
     roc::hipblas
     roc::hipsolver)
@@ -649,7 +654,11 @@ if(USE_CUDA)
 endif()
 
 if(USE_ROCM)
+  if(ENABLE_LCAO)
+    list(APPEND rocm_lcao_sources source_hamilt/module_gint/kernel/gint_hip.hip.cu)
+  endif()
   hip_add_library(device_rocm STATIC
+    ${rocm_lcao_sources}
     source_pw/module_pwdft/kernels/rocm/projector_gradient_op.hip.cu
     source_pw/module_pwdft/kernels/rocm/nonlocal_op.hip.cu
     source_pw/module_pwdft/kernels/rocm/veff_op.hip.cu
@@ -663,6 +672,7 @@ if(USE_ROCM)
     source_hsolver/kernels/rocm/linear_op.hip.cu
     source_estate/kernels/rocm/elecstate_op.hip.cu
     source_base/module_device/rocm/memory_op.hip.cu
+    source_pw/module_pwdft/kernels/rocm/exx_pw_op.hip.cu
     source_pw/module_pwdft/kernels/rocm/force_op.hip.cu
     source_pw/module_pwdft/kernels/rocm/stress_op.hip.cu
     source_pw/module_pwdft/kernels/rocm/wf_op.hip.cu
@@ -670,7 +680,8 @@ if(USE_ROCM)
     source_base/kernels/rocm/math_kernel_op.hip.cu
     source_base/kernels/rocm/math_kernel_op_vec.hip.cu
     source_base/kernels/rocm/math_ylm_op.hip.cu
-    source_hamilt/module_xc/kernels/rocm/xc_functional_op.hip.cu)
+    source_hamilt/module_xc/kernels/rocm/xc_functional_op.hip.cu
+    HIPCC_OPTIONS -fno-gpu-rdc --std=c++${CMAKE_CXX_STANDARD})
 endif()
 
 if(USE_DSP)
@@ -691,7 +702,6 @@ elseif(USE_ROCM)
   target_link_libraries(device PRIVATE
     device_rocm
     hip::host
-    hip::device
     hip::hipfft
     roc::hipblas
     roc::hipsolver)

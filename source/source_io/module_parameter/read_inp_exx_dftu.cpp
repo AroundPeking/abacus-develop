@@ -886,6 +886,48 @@ void ReadInput::item_exx()
         this->add_item(item);
     }
     {
+        Input_Item item("exx_backend");
+        item.annotation = "LCAO HSE exchange contraction backend";
+        item.category = "Exact Exchange (LCAO)";
+        item.type = "String";
+        item.description = "Choose libri, gdla_cpu or gdla_gpu. GDLA requires ENABLE_GDLA and supports energy-only LCAO HSE SCF with standard screening.";
+        item.default_value = "libri";
+        item.unit = "";
+        read_sync_string(input.exx_backend);
+        item.check_value = [](const Input_Item&, const Parameter& para) {
+            const auto& in = para.input;
+            if (in.exx_backend == "libri")
+            {
+                return;
+            }
+            if (in.exx_backend != "gdla_cpu" && in.exx_backend != "gdla_gpu")
+            {
+                ModuleBase::WARNING_QUIT("ReadInput", "exx_backend must be libri, gdla_cpu or gdla_gpu");
+            }
+#ifndef __GDLA
+            ModuleBase::WARNING_QUIT("ReadInput", "GDLA exchange requires ENABLE_GDLA=ON");
+#endif
+            if (in.calculation != "scf" || in.basis_type != "lcao" || in.dft_functional != "hse"
+                || in.cal_force || in.cal_stress || in.rpa || in.exx_vcd_threshold > 0
+                || in.exx_rotate_abfs || in.out_sternheimer_librpa)
+            {
+                ModuleBase::WARNING_QUIT("ReadInput", "GDLA requires energy-only LCAO HSE SCF with standard RI screening");
+            }
+        };
+        this->add_item(item);
+    }
+    {
+        Input_Item item("exx_k2r_fft");
+        item.annotation = "FFT of mixed multi-k EXX density matrices";
+        item.category = "Exact Exchange (LCAO)";
+        item.type = "Boolean";
+        item.description = "Use a batched FFT on complete unshifted k meshes for nspin 1 or 4. Other inputs use the direct sum.";
+        item.default_value = "False";
+        item.unit = "";
+        read_sync_bool(input.exx_k2r_fft);
+        this->add_item(item);
+    }
+    {
         Input_Item item("exx_symmetry_realspace");
         item.annotation = "whether to reduce real-space sector in Hexx calculation";
         item.category = "Exact Exchange (LCAO)";

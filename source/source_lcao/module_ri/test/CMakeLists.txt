@@ -108,3 +108,16 @@ add_test(
   COMMAND ./MODULE_RI_exx_abfs_ctor_orbs_test
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
 )
+
+add_executable(MODULE_RI_exx_k2r_test test_exx_k2r.cpp ../exx_k2r.cpp)
+target_link_libraries(MODULE_RI_exx_k2r_test PRIVATE abacus_linalg_libs)
+add_test(NAME MODULE_RI_exx_k2r_test COMMAND MODULE_RI_exx_k2r_test)
+
+if(ENABLE_GDLA)
+  add_executable(MODULE_RI_gdla_exchange_test test_gdla_exchange.cpp ../gdla_exchange.cpp)
+  target_link_libraries(MODULE_RI_gdla_exchange_test PRIVATE base device gdla::gdla abacus::link_libs)
+  add_test(NAME MODULE_RI_gdla_exchange_test COMMAND MODULE_RI_gdla_exchange_test)
+endif()
+
+add_executable(test_ri_radial_batch test_ri_radial_batch.cpp)
+add_test(NAME MODULE_RI_radial_batch COMMAND test_ri_radial_batch)
