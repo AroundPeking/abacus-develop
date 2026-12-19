@@ -153,6 +153,69 @@ std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> conj_blocks(
     return out;
 }
 
+// sum of conj(D) * H over all blocks of one spin channel, without moving any block.
+// D_t is this rank's share of the density in the transposed spin channel, as
+// split_m2D_ktoR returns it: the shares of all ranks add up to the density, and a block
+// is keyed by (column atom, row atom) of this rank's 2D elements. H holds the complete
+// blocks keyed by (row atom, column atom) of the same elements. Since D is Hermitian,
+// conj(D^{st}_{AB}(R)_{pq}) = D^{ts}_{BA}(-R)_{qp}, so each H block pairs with a D_t block
+// that this rank already has. Cells of D_t are folded into [-period/2, period/2).
+template <typename TA, typename TAC, typename Tdata>
+Tdata split_energy(const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& D_t,
+                   const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& H,
+                   const std::array<int, 3>& period,
+                   const MPI_Comm& comm)
+{
+    std::vector<std::pair<const RI::Tensor<Tdata>*, const RI::Tensor<Tdata>*>> jobs;
+    for (const auto& outer : H)
+    {
+        for (const auto& inner : outer.second)
+        {
+            const auto row = D_t.find(inner.first.first);
+            if (row == D_t.end()) { continue; }
+            TAC key = inner.first;
+            key.first = outer.first;
+            for (int i = 0; i < 3; ++i)
+                { key.second[i] = RI_Util::fold_cell_centered(-key.second[i], period[i]); }
+            const auto block = row->second.find(key);
+            if (block == row->second.end()) { continue; }
+            const auto& d = block->second;
+            const auto& h = inner.second;
+            if (d.shape.size() == 2 && h.shape.size() == 2 && d.shape[0] == h.shape[1] && d.shape[1] == h.shape[0])
+                { jobs.emplace_back(&d, &h); }
+        }
+    }
+    std::vector<Tdata> partial(jobs.size(), Tdata(0));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+    for (long j = 0; j < static_cast<long>(jobs.size()); ++j)
+    {
+        const RI::Tensor<Tdata>& d = *jobs[j].first;
+        const RI::Tensor<Tdata>& h = *jobs[j].second;
+        const std::size_t np = h.shape[0];
+        const std::size_t nq = h.shape[1];
+        const Tdata* dp = d.ptr();
+        const Tdata* hp = h.ptr();
+        Tdata sum = 0;
+        for (std::size_t p = 0; p < np; ++p)
+            for (std::size_t q = 0; q < nq; ++q)
+                { sum += dp[q * np + p] * hp[p * nq + q]; }
+        partial[j] = sum;
+    }
+    Tdata energy = 0;
+    for (const Tdata& value : partial) { energy += value; }
+    MPI_Allreduce(MPI_IN_PLACE, &energy, static_cast<int>(sizeof(Tdata) / sizeof(double)),
+                  MPI_DOUBLE, MPI_SUM, comm);
+    return energy;
+}
+
+// spin channel with the two spinor indices swapped (ud <-> du); the identity unless nspin = 4
+inline int transposed_spin_channel(const int is, const int nspin)
+{
+    return nspin == 4 ? (is % 2) * 2 + is / 2 : is;
+}
+
 using CoulombParam
     = std::map<Conv_Coulomb_Pot_K::Coulomb_Type, std::vector<std::map<std::string, std::string>>>;
 
@@ -2496,20 +2559,18 @@ void Exx_LRI<Tdata>::cal_ewald_coulomb(std::map<TA, std::map<TAC, RI::Tensor<Tda
 template <typename Tdata>
 void Exx_LRI<Tdata>::gdla_contract(
     const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& density,
-    const std::string& suffix, bool restore)
+    const std::string& suffix)
 {
     ModuleBase::timer::start("Exx_LRI", "gdla_contract");
-    // Energy uses the unscreened density. For SOC the four raw blocks must
-    // be restored together before taking the trace with the density.
-    auto& post = this->exx_lri.post_2D;
-    auto& saved = post.saves["Ds_" + suffix];
-    saved = post.set_tensors_map2(density);
-    this->exx_lri.Hs = this->gdla_->contract(density, this->info.dm_threshold);
-    if (!restore)
+    // The caller takes the energy from the unscreened 2D-split density and the
+    // exchange blocks once they are back in the 2D layout (split_energy).
+    // Only forces and stresses need the density in LibRI's layout.
+    if (this->runtime.cal_force || this->runtime.cal_stress)
     {
-        const auto h = post.set_tensors_map2(this->exx_lri.Hs);
-        this->exx_lri.energy = post.cal_energy(saved, h);
+        auto& post = this->exx_lri.post_2D;
+        post.saves["Ds_" + suffix] = post.set_tensors_map2(density);
     }
+    this->exx_lri.Hs = this->gdla_->contract(density, this->info.dm_threshold);
     ModuleBase::timer::end("Exx_LRI", "gdla_contract");
 }
 #endif
@@ -2559,8 +2620,7 @@ void Exx_LRI<Tdata>::cal_exx_elec(const std::vector<std::map<TA, std::map<TAC, R
 #ifdef __GDLA
         if (this->gdla_)
         {
-            const bool restore = p_symrot != nullptr;
-            this->gdla_contract(D_in, ds_suffix, restore);
+            this->gdla_contract(D_in, ds_suffix);
         }
         else
 #endif
@@ -2574,28 +2634,32 @@ void Exx_LRI<Tdata>::cal_exx_elec(const std::vector<std::map<TA, std::map<TAC, R
         ExxLriDetail::maybe_print_weighted_short_stats(
             exx_channel, this->info, ds_suffix, v_suffix, this->runtime.rank);
 
-        if (!p_symrot)
+        bool gdla = false;
+#ifdef __GDLA
+        gdla = static_cast<bool>(this->gdla_);
+#endif
+        auto Hs_a2D = p_symrot ? exx_channel.post_2D.set_tensors_map2(exx_channel.Hs) : std::move(exx_channel.Hs);
+        if (p_symrot)
         {
-            return std::make_pair(
-                RI::Communicate_Tensors_Map_Judge::comm_map2_first(
-                    this->mpi_comm,
-                    std::move(exx_channel.Hs),
-                    std::get<0>(judge[spin_index]),
-                    std::get<1>(judge[spin_index])),
-                std::real(exx_channel.energy));
+            Hs_a2D = p_symrot->restore_HR(ucell.symm, ucell.atoms, ucell.st, 'H', Hs_a2D);
+            if (!gdla)
+            {
+                exx_channel.energy = exx_channel.post_2D.cal_energy(exx_channel.post_2D.saves["Ds_" + ds_suffix],
+                                                                    exx_channel.post_2D.set_tensors_map2(Hs_a2D));
+            }
         }
-
-        auto Hs_a2D = exx_channel.post_2D.set_tensors_map2(exx_channel.Hs);
-        Hs_a2D = p_symrot->restore_HR(ucell.symm, ucell.atoms, ucell.st, 'H', Hs_a2D);
-        exx_channel.energy = exx_channel.post_2D.cal_energy(exx_channel.post_2D.saves["Ds_" + ds_suffix],
-                                                            exx_channel.post_2D.set_tensors_map2(Hs_a2D));
-        return std::make_pair(
-            RI::Communicate_Tensors_Map_Judge::comm_map2_first(
-                this->mpi_comm,
-                std::move(Hs_a2D),
-                std::get<0>(judge[spin_index]),
-                std::get<1>(judge[spin_index])),
-            std::real(exx_channel.energy));
+        auto Hs_2D = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
+            this->mpi_comm,
+            std::move(Hs_a2D),
+            std::get<0>(judge[spin_index]),
+            std::get<1>(judge[spin_index]));
+        if (gdla)
+        {
+            // nspin 1 or 2: the transposed spin channel is the channel itself
+            exx_channel.energy = ExxLriDetail::split_energy(
+                D_in, Hs_2D, RI_Util::get_Born_vonKarmen_period(*this->p_kv), this->mpi_comm);
+        }
+        return std::make_pair(std::move(Hs_2D), std::real(exx_channel.energy));
     };
 
 	// (nspin=4) the spinor H(R) rotation mixes the 4 spin channels, so they cannot be rotated
@@ -2714,15 +2778,16 @@ void Exx_LRI<Tdata>::cal_exx_elec_soc(
 			ds_suffix[is] = std::to_string(is) + channel.ds_tail;
 			if (time_reversal && is >= 2)
 			{
-				// dd from uu, du from ud; keep the density for the energy below.
-				this->exx_lri.post_2D.saves["Ds_" + ds_suffix[is]] = this->exx_lri.post_2D.set_tensors_map2(Ds[is]);
+				// dd from uu, du from ud; forces and stresses still need the density.
+				if (this->runtime.cal_force || this->runtime.cal_stress)
+					{ this->exx_lri.post_2D.saves["Ds_" + ds_suffix[is]] = this->exx_lri.post_2D.set_tensors_map2(Ds[is]); }
 				Hs_irreducible[is] = ExxLriDetail::conj_blocks(Hs_irreducible[is == 3 ? 0 : 1], is == 3 ? 1.0 : -1.0);
 				continue;
 			}
 #ifdef __GDLA
             if (this->gdla_)
             {
-                this->gdla_contract(Ds[is], ds_suffix[is], true);
+                this->gdla_contract(Ds[is], ds_suffix[is]);
             }
             else
 #endif
@@ -2732,21 +2797,38 @@ void Exx_LRI<Tdata>::cal_exx_elec_soc(
             }
 			ExxLriDetail::maybe_print_weighted_short_stats(
 				this->exx_lri, this->info, ds_suffix[is], channel.cv_suffix, this->runtime.rank);
+			ModuleBase::timer::start("Exx_LRI", "Hs_to_post2D");
 			Hs_irreducible[is] = this->exx_lri.post_2D.set_tensors_map2(this->exx_lri.Hs);
+			ModuleBase::timer::end("Exx_LRI", "Hs_to_post2D");
 		}
 
 		auto Hs_full = p_symrot->restore_HR_nspin4(
 			ucell.symm, ucell.atoms, ucell.st, 'H', Hs_irreducible);
+		bool gdla = false;
+#ifdef __GDLA
+		gdla = static_cast<bool>(this->gdla_);
+#endif
 		for (int is = 0; is < 4; ++is)
 		{
-			this->exx_lri.energy = this->exx_lri.post_2D.cal_energy(
-				this->exx_lri.post_2D.saves["Ds_" + ds_suffix[is]],
-				this->exx_lri.post_2D.set_tensors_map2(Hs_full[is]));
+			if (!gdla)
+			{
+				this->exx_lri.energy = this->exx_lri.post_2D.cal_energy(
+					this->exx_lri.post_2D.saves["Ds_" + ds_suffix[is]],
+					this->exx_lri.post_2D.set_tensors_map2(Hs_full[is]));
+			}
+			ModuleBase::timer::start("Exx_LRI", "Hs_to_2D");
 			auto Hs_channel = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
 				this->mpi_comm,
 				std::move(Hs_full[is]),
 				std::get<0>(judge[is]),
 				std::get<1>(judge[is]));
+			ModuleBase::timer::end("Exx_LRI", "Hs_to_2D");
+			if (gdla)
+			{
+				this->exx_lri.energy = ExxLriDetail::split_energy(
+					Ds[ExxLriDetail::transposed_spin_channel(is, 4)], Hs_channel,
+					RI_Util::get_Born_vonKarmen_period(*this->p_kv), this->mpi_comm);
+			}
 			this->Hexxs[is] = this->Hexxs[is].empty()
 				? std::move(Hs_channel)
 				: LRI_CV_Tools::add(this->Hexxs[is], Hs_channel);

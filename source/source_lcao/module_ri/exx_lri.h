@@ -189,7 +189,7 @@ private:
 #ifdef __GDLA
     std::shared_ptr<GdlaExchange<Tdata>> gdla_;
     void gdla_contract(const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& density,
-                       const std::string& suffix, bool restore);
+                       const std::string& suffix);
 #endif
 	std::map<Conv_Coulomb_Pot_K::Coulomb_Method,
         std::pair<bool,
