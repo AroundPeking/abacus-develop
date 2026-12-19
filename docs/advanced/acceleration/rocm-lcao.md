@@ -160,13 +160,16 @@ last density and then runs an inner SCF to `scf_thr`. Only the last of these
 inner SCFs needs that precision: an earlier one just has to be clearly more
 accurate than the change that the next exchange update brings.
 
-Set `ABACUS_EXX_INNER_THR=r` (off by default) to stop each inner SCF once
-`drho` falls below `max(scf_thr, r * drho1)`. Here `drho1` is the `drho` of
+ABACUS therefore stops each inner SCF once `drho` falls below
+`max(scf_thr, r * drho1)`, with `r = 0.1` by default. Here `drho1` is the `drho` of
 that inner SCF's first iteration, which measures how far the update moved
 the density. `scf_ene_thr` is scaled by the same factor. When the outer loop
 meets its criterion after a shortened inner SCF, that SCF continues with the
 same exchange until `drho < scf_thr`, so the final density keeps the
 requested precision.
+
+* `ABACUS_EXX_INNER_THR=r` sets the factor. `ABACUS_EXX_INNER_THR=0` runs
+  every inner SCF to `scf_thr`, as before.
 
 For Mo2C with HSE on 4 DCUs, `r = 0.1` kept six exchange updates and changed
 the final energy by at most 2e-8 eV:

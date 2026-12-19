@@ -158,7 +158,7 @@ public:
     void set_hybrid_step(size_t s) { hybrid_step_ = s; }
 
     /// @brief density threshold of the current inner SCF iteration of the separate loop.
-    /// With ABACUS_EXX_INNER_THR=r > 0 (off by default), the inner SCF of an outer step stops at
+    /// With ABACUS_EXX_INNER_THR=r > 0 (default 0.1; 0 turns it off), the inner SCF of an outer step stops at
     /// max(scf_thr, r * drho of its first iteration); the outer step that meets the outer
     /// criterion then continues its inner SCF to scf_thr before the loop ends.
     double inner_scf_thr(const int iter, const double drho, const double scf_thr);
@@ -169,7 +169,7 @@ private:
     Mix_DMk_2D<T> mix_DMk_2D;
     Exx_Info_Global info_global;
     size_t hybrid_step_ = 1;
-    double inner_ratio_ = 0.0;  // ABACUS_EXX_INNER_THR; 0 keeps every inner SCF at scf_thr
+    double inner_ratio_ = 0.1;  // ABACUS_EXX_INNER_THR; 0 keeps every inner SCF at scf_thr
     double inner_drho1_ = 0.0;  // drho of the first iteration of the current inner SCF
     bool inner_loose_ = false;  // the current iteration uses a threshold above scf_thr
     bool inner_tight_ = false;  // the outer loop has converged: finish at scf_thr
