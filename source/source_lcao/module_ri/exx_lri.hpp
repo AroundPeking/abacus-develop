@@ -125,19 +125,29 @@ template <typename TA, typename TAC, typename Tdata>
 std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> conj_blocks(
     const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& h, const double sign)
 {
+    // Allocate the output blocks in order, then fill them in parallel.
     std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> out;
+    std::vector<std::pair<const RI::Tensor<Tdata>*, RI::Tensor<Tdata>*>> jobs;
     for (const auto& outer : h)
     {
+        auto& row = out[outer.first];
         for (const auto& inner : outer.second)
         {
-            RI::Tensor<Tdata> t = inner.second.copy();
-            const std::size_t n = t.get_shape_all();
-            Tdata* p = n ? t.ptr() : nullptr;
-            for (std::size_t i = 0; i < n; ++i)
-            {
-                p[i] = sign * conj_value(p[i]);
-            }
-            out[outer.first].emplace(inner.first, std::move(t));
+            auto it = row.emplace_hint(row.end(), inner.first, RI::Tensor<Tdata>(inner.second.shape));
+            jobs.emplace_back(&inner.second, &it->second);
+        }
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+    for (long j = 0; j < static_cast<long>(jobs.size()); ++j)
+    {
+        const std::size_t n = jobs[j].first->get_shape_all();
+        const Tdata* src = n ? jobs[j].first->ptr() : nullptr;
+        Tdata* p = n ? jobs[j].second->ptr() : nullptr;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            p[i] = sign * conj_value(src[i]);
         }
     }
     return out;
@@ -2756,10 +2766,19 @@ void Exx_LRI<Tdata>::post_process_Hexx( std::map<TA, std::map<TAC, RI::Tensor<Td
 {
 	ModuleBase::TITLE("Exx_LRI","post_process_Hexx");
 	constexpr Tdata frac = -1 * 2;								// why?	Hartree to Ry?
-	const std::function<void(RI::Tensor<Tdata>&)>
-		multiply_frac = [&frac](RI::Tensor<Tdata> &t)
-		{ t = t*frac; };
-	RI::Map_Operator::for_each( Hexxs_io, multiply_frac );
+	// A block may share its storage with another map, so each one is replaced by a new tensor.
+	std::vector<RI::Tensor<Tdata>*> blocks;
+	for (auto& outer : Hexxs_io)
+	{
+		for (auto& inner : outer.second) { blocks.push_back(&inner.second); }
+	}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+	for (long ib = 0; ib < static_cast<long>(blocks.size()); ++ib)
+	{
+		*blocks[ib] = *blocks[ib] * frac;
+	}
 }
 
 template<typename Tdata>

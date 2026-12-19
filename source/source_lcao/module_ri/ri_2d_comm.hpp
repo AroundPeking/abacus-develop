@@ -411,35 +411,51 @@ void RI_2D_Comm::add_HexxR(
     ModuleBase::TITLE("RI_2D_Comm", "add_HexxR");
     ModuleBase::timer::start("RI_2D_Comm", "add_HexxR");
     const std::map<int, std::vector<int>> is_list = { {1,{0}}, {2,{current_spin}}, {4,{0,1,2,3}} };
+    // Every (iat0, iat1, cell) block of one spin channel lands in its own BaseMatrix, so the
+    // blocks of a channel are added in parallel. Channels stay sequential: with npol 2 they
+    // interleave in the same matrices. The products alpha*H are formed element by element,
+    // in the same order and with the same rounding as the former scaled tensor copy.
+    using Block = std::pair<const TA, std::map<TAC, RI::Tensor<Tdata>>>;
+    std::vector<std::pair<const Block*, const std::pair<const TAC, RI::Tensor<Tdata>>*>> blocks;
     for (const int is_hs : is_list.at(PARAM.inp.nspin))
     {
         int is0_b = 0, is1_b = 0;
         std::tie(is0_b, is1_b) = RI_2D_Comm::split_is_block(is_hs);
+        blocks.clear();
         for (const auto& Hs_tmpA : Hs[is_hs])
         {
-            const TA& iat0 = Hs_tmpA.first;
             for (const auto& Hs_tmpB : Hs_tmpA.second)
             {
-                const TA& iat1 = Hs_tmpB.first.first;
-                const TC& cell = Hs_tmpB.first.second;
-                const Abfs::Vector3_Order<int> R = RI_Util::array3_to_Vector3(
-                    (cell_nearest ?
-                        cell_nearest->get_cell_nearest_discrete(iat0, iat1, cell)
-                        : cell));
-                hamilt::BaseMatrix<TR>* HlocR = hR.find_matrix(iat0, iat1, R.x, R.y, R.z);
-                auto row_indexes = pv.get_indexes_row(iat0);
-                auto col_indexes = pv.get_indexes_col(iat1);
-                const RI::Tensor<Tdata>& HexxR = (Tdata)alpha * Hs_tmpB.second;
-                for (int lw0_b = 0;lw0_b < row_indexes.size();lw0_b += npol)    // block
+                blocks.emplace_back(&Hs_tmpA, &Hs_tmpB);
+            }
+        }
+        const Tdata scale = static_cast<Tdata>(alpha);
+        #pragma omp parallel for schedule(dynamic)
+        for (long ib = 0; ib < static_cast<long>(blocks.size()); ++ib)
+        {
+            const TA& iat0 = blocks[ib].first->first;
+            const TA& iat1 = blocks[ib].second->first.first;
+            const TC& cell = blocks[ib].second->first.second;
+            const RI::Tensor<Tdata>& H = blocks[ib].second->second;
+            const Abfs::Vector3_Order<int> R = RI_Util::array3_to_Vector3(
+                (cell_nearest ?
+                    cell_nearest->get_cell_nearest_discrete(iat0, iat1, cell)
+                    : cell));
+            hamilt::BaseMatrix<TR>* HlocR = hR.find_matrix(iat0, iat1, R.x, R.y, R.z);
+            const std::vector<int> row_indexes = pv.get_indexes_row(iat0);
+            const std::vector<int> col_indexes = pv.get_indexes_col(iat1);
+            const std::size_t ncol_h = H.shape[1];
+            const Tdata* const h = H.ptr();
+            for (int lw0_b = 0;lw0_b < row_indexes.size();lw0_b += npol)    // block
+            {
+                const int gw0 = row_indexes[lw0_b] / npol;
+                const int lw0 = (npol == 2) ? (lw0_b + is0_b) : lw0_b;
+                const Tdata* const hrow = h + static_cast<std::size_t>(gw0) * ncol_h;
+                for (int lw1_b = 0;lw1_b < col_indexes.size();lw1_b += npol)
                 {
-                    const int& gw0 = row_indexes[lw0_b] / npol;
-                    const int& lw0 = (npol == 2) ? (lw0_b + is0_b) : lw0_b;
-                    for (int lw1_b = 0;lw1_b < col_indexes.size();lw1_b += npol)
-                    {
-                        const int& gw1 = col_indexes[lw1_b] / npol;
-                        const int& lw1 = (npol == 2) ? (lw1_b + is1_b) : lw1_b;
-                        HlocR->add_element(lw0, lw1, RI::Global_Func::convert<TR>(HexxR(gw0, gw1)));
-                    }
+                    const int gw1 = col_indexes[lw1_b] / npol;
+                    const int lw1 = (npol == 2) ? (lw1_b + is1_b) : lw1_b;
+                    HlocR->add_element(lw0, lw1, RI::Global_Func::convert<TR>(scale * hrow[gw1]));
                 }
             }
         }

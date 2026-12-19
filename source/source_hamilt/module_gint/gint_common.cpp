@@ -349,6 +349,11 @@ void dm_2d_to_gint(
         dm2d_tmp -> allocate(nullptr, true);
 #endif
          for (int is = 0; is < 4; is++){
+            ModuleBase::timer::start("Gint", "dm_2d_to_gint_split");
+            // Every atom pair writes its own matrices.
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
             for (int iap = 0; iap < dm[0]->size_atom_pairs(); ++iap) {
                 auto& ap = dm[0]->get_atom_pair(iap);
                 int iat1 = ap.get_atom_i();
@@ -370,6 +375,7 @@ void dm_2d_to_gint(
                     }
                 }
             }
+            ModuleBase::timer::end("Gint", "dm_2d_to_gint_split");
 #ifdef __MPI
             gather_dm(dm2d_tmp, dm_gint[is], gint_info);
 #else
