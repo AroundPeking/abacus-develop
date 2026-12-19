@@ -151,7 +151,8 @@ class HamiltLCAO : public Hamilt<TK>
     /// On the DCU (ABACUS_HIP_FOLD=1): H(k) and S(k) of all iks folded from H(R) and S(R) in one
     /// pass. Builds H(R) and H(k) of iks[0] the usual way first and refuses (false) unless the
     /// folded H(k), S(k) of that k agree with them, e.g. when an operator adds to H(k) directly.
-    bool updateHks(const std::vector<int>& iks, std::vector<TK>& hk, std::vector<TK>& sk) override;
+    bool updateHks(const std::vector<int>& iks, std::vector<TK>& hk, std::vector<TK>& sk,
+                   bool* sk_same = nullptr) override;
 
     /**
      * @brief special for LCAO, update SK only
@@ -201,6 +202,10 @@ class HamiltLCAO : public Hamilt<TK>
     //! updateHks: H(k) of the operators' separate H(R) terms by k-point list, for separate_version_
     std::map<std::vector<int>, std::vector<TK>> separate_hk_;
     int separate_version_ = -1;
+
+    //! updateHks: S(k) of the first k point of every k-point list whose S(k) was returned, to
+    //! tell a caller that still holds them whether they changed
+    std::map<std::vector<int>, std::vector<TK>> sk_returned_;
 
     //! current_spin for NSPIN=2 case 
     //! 0: Hamiltonian for spin up, 

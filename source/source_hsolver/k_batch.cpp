@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -38,6 +39,12 @@ struct Panel
     std::vector<Z> vectors;
     std::vector<double> values;
     std::vector<int> status;
+    const Z* s_held = nullptr; // S of this panel kept from an earlier SCF step, used instead of s
+
+    const Z* s_data() const
+    {
+        return s_held != nullptr ? s_held : s.data();
+    }
 
     Panel(int order, int nev, int capacity) : n(order), bands(nev), count(0)
     {
@@ -96,7 +103,7 @@ struct DevicePanel
         const int lz = n * p.bands;
         const size_t bytes = m * ld * sizeof(Z);
         if (hipMemcpy(h, p.h.data(), bytes, hipMemcpyHostToDevice) != hipSuccess
-            || hipMemcpy(s, p.s.data(), bytes, hipMemcpyHostToDevice) != hipSuccess)
+            || hipMemcpy(s, p.s_data(), bytes, hipMemcpyHostToDevice) != hipSuccess)
         {
             return -2;
         }
@@ -194,10 +201,26 @@ bool gather_panel(HSMatrix<Z>& matrices, const Layouts& lay, const std::vector<i
     const size_t nloc = static_cast<size_t>(lay.nrow[rank]) * lay.ncol[rank];
     std::vector<Z> hk;
     std::vector<Z> sk;
-    int failed = !matrices.hs_at_ks(iks, hk, sk) || hk.size() != nloc * iks.size()
-                 || 2 * hk.size() > static_cast<size_t>(std::numeric_limits<int>::max());
-    MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if (failed)
+    // S(k) does not change during the SCF: keep this panel's S, ordered as in p.s, by its k points
+    // and their pools, and build and send it again only when the Hamiltonian reports a change.
+    static std::map<std::vector<int>, std::vector<Z>> held;
+    std::vector<int> key(iks);
+    key.push_back(-1);
+    key.insert(key.end(), owner.begin(), owner.end());
+    const auto found = held.find(key);
+    bool same = false;
+    int flags[3] = {0, 0, 0}; // failed, S unchanged, S rebuilt
+    flags[0] = !matrices.hs_at_ks(iks, hk, sk, found != held.end() ? &same : nullptr) || hk.size() != nloc * iks.size()
+               || 2 * hk.size() > static_cast<size_t>(std::numeric_limits<int>::max());
+    flags[1] = same ? 1 : 0;
+    flags[2] = same ? 0 : 1;
+    MPI_Allreduce(MPI_IN_PLACE, flags, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (flags[1] && flags[2])
+    {
+        held.erase(key); // the processes disagree: rebuild everything next time
+        flags[0] = 1;
+    }
+    if (flags[0])
     {
         return false;
     }
@@ -218,7 +241,7 @@ bool gather_panel(HSMatrix<Z>& matrices, const Layouts& lay, const std::vector<i
     }
     const size_t total = static_cast<size_t>(recv_begin[nproc - 1]) + recv_count[nproc - 1];
     const int ld = order * order;
-    for (int which = 0; which < 2; ++which)
+    for (int which = 0; which < (same ? 1 : 2); ++which)
     {
         std::vector<Z>& local = which == 0 ? hk : sk;
         std::vector<Z>& full = which == 0 ? p.h : p.s;
@@ -248,6 +271,25 @@ bool gather_panel(HSMatrix<Z>& matrices, const Layouts& lay, const std::vector<i
         }
     }
     p.count = mine;
+    if (same)
+    {
+        p.s_held = found->second.data();
+    }
+    else
+    {
+        // keep at most one panel's worth of S
+        held.erase(key);
+        const size_t size = static_cast<size_t>(mine) * ld;
+        size_t kept = size;
+        for (const auto& entry: held)
+        {
+            kept += entry.second.size();
+        }
+        if (kept <= p.s.size())
+        {
+            held[key].assign(p.s.begin(), p.s.begin() + size);
+        }
+    }
     ModuleBase::timer::end("KBatch", "gather_panel");
     return true;
 }
@@ -335,6 +377,7 @@ bool try_k_batch(Parallel_K2D<Z>& layout, HSMatrix<Z>& matrices, psi::Psi<Z>& wa
     const Layouts lay = gather_layouts(*layout.get_p2D_global(), me);
     for (int first = 0; first < max_count; first += width)
     {
+        p.s_held = nullptr;
         const int end = std::min(max_count, first + width);
         p.count = 0;
         std::vector<int> iks;
@@ -375,7 +418,7 @@ bool try_k_batch(Parallel_K2D<Z>& layout, HSMatrix<Z>& matrices, psi::Psi<Z>& wa
         {
             for (int j = 0; j < p.count; ++j)
             {
-                const auto check = check_k_eigenpairs(order, bands, &p.h[j * ld], &p.s[j * ld],
+                const auto check = check_k_eigenpairs(order, bands, &p.h[j * ld], p.s_data() + j * ld,
                                                       &p.vectors[j * lz], &p.values[j * order]);
                 residual = std::max(residual, check.relative);
                 orthogonality = std::max(orthogonality, check.orthogonality);

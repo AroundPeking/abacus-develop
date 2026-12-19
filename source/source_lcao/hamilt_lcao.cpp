@@ -301,7 +301,8 @@ double max_difference(const T* a, const T* b, const size_t n, double* scale)
 } // namespace
 
 template <typename TK, typename TR>
-bool HamiltLCAO<TK, TR>::updateHks(const std::vector<int>& iks, std::vector<TK>& hk, std::vector<TK>& sk)
+bool HamiltLCAO<TK, TR>::updateHks(const std::vector<int>& iks, std::vector<TK>& hk, std::vector<TK>& sk,
+                                   bool* sk_same)
 {
 #ifdef __ROCM
     if (iks.empty() || !hip_fold_enabled() || (this->nspin != 1 && this->nspin != 4) || !this->hR || !this->sR || !this->hsk)
@@ -325,11 +326,33 @@ bool HamiltLCAO<TK, TR>::updateHks(const std::vector<int>& iks, std::vector<TK>&
         kvec.push_back(k.z);
     }
     hk.resize(nloc * iks.size());
-    sk.resize(nloc * iks.size());
+    if (sk_same != nullptr)
+    {
+        *sk_same = false;
+    }
+    // S(R) does not change while this Hamiltonian lives: a caller that still holds the S(k) of iks
+    // returned before gets none, once the S(k) of the first k point matches what was returned.
+    bool reuse_sk = false;
+    const auto returned = this->sk_returned_.find(iks);
+    if (sk_same != nullptr && returned != this->sk_returned_.end() && returned->second.size() == nloc)
+    {
+        double scale = 0.0;
+        const double diff = max_difference(returned->second.data(), this->hsk->get_sk(), nloc, &scale);
+        reuse_sk = diff <= 1e-10 * std::max(1.0, scale);
+    }
+    if (reuse_sk)
+    {
+        std::vector<TK>().swap(sk);
+    }
+    else
+    {
+        sk.resize(nloc * iks.size());
+    }
     bool ok = false;
     try
     {
-        ok = fold_to_k(*this->hR, kvec, nrow, ncol, hk.data()) && fold_to_k(*this->sR, kvec, nrow, ncol, sk.data());
+        ModuleBase::timer::start("HamiltLCAO", "fold_hk");
+        ok = fold_to_k(*this->hR, kvec, nrow, ncol, hk.data());
         // Terms kept apart from H(R) (exact exchange on the BvK cells) change only between
         // outer steps: fold them once per change and k-point list, keep at most their own size.
         for (OperatorLCAO<TK, TR>* op = this->getOperatorLCAO(); ok && op != nullptr;
@@ -376,6 +399,13 @@ bool HamiltLCAO<TK, TR>::updateHks(const std::vector<int>& iks, std::vector<TK>&
                 hk[i] += (*add)[i];
             }
         }
+        ModuleBase::timer::end("HamiltLCAO", "fold_hk");
+        if (ok && !reuse_sk)
+        {
+            ModuleBase::timer::start("HamiltLCAO", "fold_sk");
+            ok = fold_to_k(*this->sR, kvec, nrow, ncol, sk.data());
+            ModuleBase::timer::end("HamiltLCAO", "fold_sk");
+        }
     }
     catch (const std::exception& error)
     {
@@ -386,12 +416,23 @@ bool HamiltLCAO<TK, TR>::updateHks(const std::vector<int>& iks, std::vector<TK>&
     {
         // Operators that add to H(k) itself, or another H(k) layout, show up here.
         double scale = 0.0;
-        const double diff = std::max(max_difference(hk.data(), this->hsk->get_hk(), nloc, &scale),
-                                     max_difference(sk.data(), this->hsk->get_sk(), nloc, &scale));
+        double diff = max_difference(hk.data(), this->hsk->get_hk(), nloc, &scale);
+        if (!reuse_sk)
+        {
+            diff = std::max(diff, max_difference(sk.data(), this->hsk->get_sk(), nloc, &scale));
+        }
         ok = diff <= 1e-10 * std::max(1.0, scale);
         if (!ok)
         {
             std::fprintf(stderr, "HIP fold: H(k) differs from updateHk by %.3e, using updateHk\n", diff);
+        }
+        else if (reuse_sk)
+        {
+            *sk_same = true;
+        }
+        else if ((this->sk_returned_.size() + 1) * nloc * sizeof(TK) <= this->sR->get_memory_size())
+        {
+            this->sk_returned_[iks].assign(sk.begin(), sk.begin() + nloc);
         }
     }
     ModuleBase::timer::end("HamiltLCAO", "updateHks");
