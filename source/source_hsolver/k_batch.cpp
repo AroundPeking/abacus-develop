@@ -40,6 +40,7 @@ struct Panel
     std::vector<double> values;
     std::vector<int> status;
     const Z* s_held = nullptr; // S of this panel kept from an earlier SCF step, used instead of s
+    long s_id = 0;             // id of the kept S that s_data() holds, 0 if it is not kept
 
     const Z* s_data() const
     {
@@ -56,12 +57,28 @@ struct Panel
     }
 };
 
+// Cholesky factor U (S = U^H U) of the S of a panel, kept on the device between SCF steps while
+// that S is kept unchanged (Panel::s_id). Lives as long as the process.
+struct Factor
+{
+    RZ* u = nullptr;
+    size_t capacity = 0;
+    long id = 0;
+    int count = 0;
+    int n = 0;
+};
+
+Factor& kept_factor()
+{
+    static Factor* factor = new Factor;
+    return *factor;
+}
+
 struct DevicePanel
 {
     rocblas_handle handle = nullptr;
     void* storage = nullptr;
     RZ* h = nullptr;
-    RZ* s = nullptr;
     double* w = nullptr;
     int* info = nullptr;
 
@@ -80,21 +97,55 @@ struct DevicePanel
     bool prepare(const Panel& p)
     {
         const size_t span = p.values.size();
-        const size_t bytes = 2 * p.h.size() * sizeof(Z) + span * sizeof(double) + p.status.size() * sizeof(int);
+        const size_t bytes = p.h.size() * sizeof(Z) + span * sizeof(double) + p.status.size() * sizeof(int);
+        Factor& f = kept_factor();
+        const size_t grow = f.capacity < p.s.size() ? p.s.size() * sizeof(Z) : 0;
         size_t available = 0;
         size_t total = 0;
-        if (hipMemGetInfo(&available, &total) != hipSuccess || bytes > available / 4) return false;
+        if (hipMemGetInfo(&available, &total) != hipSuccess || bytes + grow > available / 4) return false;
+        if (grow > 0)
+        {
+            if (f.u != nullptr && hipFree(f.u) != hipSuccess) return false;
+            f = Factor();
+            if (hipMalloc(&f.u, grow) != hipSuccess)
+            {
+                f.u = nullptr;
+                return false;
+            }
+            f.capacity = p.s.size();
+        }
         if (rocblas_create_handle(&handle) != rocblas_status_success || hipMalloc(&storage, bytes) != hipSuccess)
         {
             return false;
         }
         h = static_cast<RZ*>(storage);
-        s = h + p.h.size();
-        w = reinterpret_cast<double*>(s + p.s.size());
+        w = reinterpret_cast<double*>(h + p.h.size());
         info = reinterpret_cast<int*>(w + span);
         return true;
     }
 
+    // statuses of the panel; false when any is not zero
+    bool statuses(Panel& p, const int offset)
+    {
+        if (hipMemcpy(p.status.data(), info, p.count * sizeof(int), hipMemcpyDeviceToHost) != hipSuccess)
+        {
+            p.status.assign(p.status.size(), -1);
+            return false;
+        }
+        bool fine = true;
+        for (int j = 0; j < p.count; ++j)
+        {
+            if (p.status[j] != 0)
+            {
+                p.status[j] += offset;
+                fine = false;
+            }
+        }
+        return fine;
+    }
+
+    // The generalized problem H x = e S x as rocsolver_zhegvdj solves it (S = U^H U, reduce,
+    // solve, x = U^-1 y), with U kept while S is, and x formed for the lowest bands only.
     int run(Panel& p)
     {
         const int n = p.n;
@@ -102,21 +153,41 @@ struct DevicePanel
         const int ld = n * n;
         const int lz = n * p.bands;
         const size_t bytes = m * ld * sizeof(Z);
-        if (hipMemcpy(h, p.h.data(), bytes, hipMemcpyHostToDevice) != hipSuccess
-            || hipMemcpy(s, p.s_data(), bytes, hipMemcpyHostToDevice) != hipSuccess)
+        Factor& f = kept_factor();
+        if (p.s_id == 0 || f.id != p.s_id || f.count != m || f.n != n)
         {
-            return -2;
+            f.id = 0;
+            if (hipMemcpy(f.u, p.s_data(), bytes, hipMemcpyHostToDevice) != hipSuccess) return -2;
+            const auto rc = rocsolver_zpotrf_strided_batched(handle, rocblas_fill_upper, n, f.u, n, ld, info, m);
+            if (rc != rocblas_status_success) return 100 + static_cast<int>(rc);
+            // S not positive definite: hegvdj reports n + the potrf info
+            if (!statuses(p, n)) return 0;
+            f.id = p.s_id;
+            f.count = m;
+            f.n = n;
         }
-        const auto rc = rocsolver_zhegvdj_strided_batched(handle, rocblas_eform_ax, rocblas_evect_original,
-                                                         rocblas_fill_upper, n, h, n, ld, s, n, ld, w, n, info, m);
-        if (rc != rocblas_status_success) return 100 + static_cast<int>(rc);
-        if (hipMemcpy(p.status.data(), info, m * sizeof(int), hipMemcpyDeviceToHost) != hipSuccess
-            || hipMemcpy(p.values.data(), w, m * n * sizeof(double), hipMemcpyDeviceToHost) != hipSuccess)
+        if (hipMemcpy(h, p.h.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) return -2;
+        auto rc = rocsolver_zhegst_strided_batched(handle, rocblas_eform_ax, rocblas_fill_upper, n, h, n, ld, f.u, n,
+                                                   ld, m);
+        if (rc != rocblas_status_success) return 200 + static_cast<int>(rc);
+        // heevd (divide and conquer) is 2x faster at n = 536, but on the Mo2C SOC panels it gave
+        // eigenvectors with residual 2e-3 (rocSOLVER 3.20, DTK 25.04): keep heevdj.
+        rc = rocsolver_zheevdj_strided_batched(handle, rocblas_evect_original, rocblas_fill_upper, n, h, n, ld, w, n,
+                                               info, m);
+        if (rc != rocblas_status_success) return 300 + static_cast<int>(rc);
+        if (!statuses(p, 0)) return 0;
+        const RZ one{1.0, 0.0};
+        if (rocblas_ztrsm_strided_batched(handle, rocblas_side_left, rocblas_fill_upper, rocblas_operation_none,
+                                          rocblas_diagonal_non_unit, n, p.bands, &one, f.u, n, ld, h, n, ld, m)
+            != rocblas_status_success)
+        {
+            return -4;
+        }
+        if (hipMemcpy(p.values.data(), w, m * n * sizeof(double), hipMemcpyDeviceToHost) != hipSuccess)
         {
             return -3;
         }
-        // rocSOLVER overwrites H with the full basis. Keep the lowest
-        // bands from each matrix, skipping the unused trailing columns.
+        // Keep the lowest bands from each matrix, skipping the unused trailing columns.
         const size_t row = lz * sizeof(Z);
         if (hipMemcpy2D(p.vectors.data(), row, h, ld * sizeof(Z), row, m, hipMemcpyDeviceToHost) != hipSuccess)
         {
@@ -203,7 +274,13 @@ bool gather_panel(HSMatrix<Z>& matrices, const Layouts& lay, const std::vector<i
     std::vector<Z> sk;
     // S(k) does not change during the SCF: keep this panel's S, ordered as in p.s, by its k points
     // and their pools, and build and send it again only when the Hamiltonian reports a change.
-    static std::map<std::vector<int>, std::vector<Z>> held;
+    struct Held
+    {
+        std::vector<Z> s;
+        long id = 0;
+    };
+    static std::map<std::vector<int>, Held> held;
+    static long next_id = 0;
     std::vector<int> key(iks);
     key.push_back(-1);
     key.insert(key.end(), owner.begin(), owner.end());
@@ -273,7 +350,8 @@ bool gather_panel(HSMatrix<Z>& matrices, const Layouts& lay, const std::vector<i
     p.count = mine;
     if (same)
     {
-        p.s_held = found->second.data();
+        p.s_held = found->second.s.data();
+        p.s_id = found->second.id;
     }
     else
     {
@@ -283,11 +361,14 @@ bool gather_panel(HSMatrix<Z>& matrices, const Layouts& lay, const std::vector<i
         size_t kept = size;
         for (const auto& entry: held)
         {
-            kept += entry.second.size();
+            kept += entry.second.s.size();
         }
         if (kept <= p.s.size())
         {
-            held[key].assign(p.s.begin(), p.s.begin() + size);
+            Held& entry = held[key];
+            entry.s.assign(p.s.begin(), p.s.begin() + size);
+            entry.id = ++next_id;
+            p.s_id = entry.id; // p.s holds it too: the solver may keep its factor
         }
     }
     ModuleBase::timer::end("KBatch", "gather_panel");
@@ -378,6 +459,7 @@ bool try_k_batch(Parallel_K2D<Z>& layout, HSMatrix<Z>& matrices, psi::Psi<Z>& wa
     for (int first = 0; first < max_count; first += width)
     {
         p.s_held = nullptr;
+        p.s_id = 0;
         const int end = std::min(max_count, first + width);
         p.count = 0;
         std::vector<int> iks;
