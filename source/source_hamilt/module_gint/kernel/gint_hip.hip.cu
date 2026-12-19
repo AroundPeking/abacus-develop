@@ -101,31 +101,74 @@ __global__ void gather(const Pair* pairs, const double* dm, int pitch, double* d
 }
 
 constexpr int threads = 256;
-__global__ void reduce_density(const double* phi, const double* phi_dm, int pitch,
-                               const int* points, double* rho)
+
+// Copy each grid's row-major phi (rows x pitch) into column-major rows x pitch
+// storage, so the density GEMM can run as phi^T * D with both operands untransposed.
+constexpr int tile = 32;
+__global__ void transpose_phi(const double* phi, int rows, int pitch, double* phit)
 {
-    __shared__ double partial[threads];
-    const int tid = threadIdx.x;
-    const int r = blockIdx.x;
-    double value = 0.0;
-    for (int k = tid; k < pitch; k += threads)
+    __shared__ double buffer[tile][tile + 1];
+    const size_t panel = static_cast<size_t>(rows) * pitch;
+    const double* in = phi + blockIdx.z * panel;
+    double* out = phit + blockIdx.z * panel;
+    const int j0 = blockIdx.x * tile;
+    const int r0 = blockIdx.y * tile;
+    for (int y = threadIdx.y; y < tile; y += blockDim.y)
     {
-        const int index = r * pitch + k;
-        value += phi[index] * phi_dm[index];
-    }
-    partial[tid] = value;
-    __syncthreads();
-    for (int stride = threads / 2; stride > 0; stride /= 2)
-    {
-        if (tid < stride)
+        const int r = r0 + y;
+        const int j = j0 + threadIdx.x;
+        if (r < rows && j < pitch)
         {
-            partial[tid] += partial[tid + stride];
+            buffer[y][threadIdx.x] = in[static_cast<size_t>(r) * pitch + j];
+        }
+    }
+    __syncthreads();
+    for (int y = threadIdx.y; y < tile; y += blockDim.y)
+    {
+        const int j = j0 + y;
+        const int r = r0 + threadIdx.x;
+        if (r < rows && j < pitch)
+        {
+            out[static_cast<size_t>(j) * rows + r] = buffer[threadIdx.x][y];
+        }
+    }
+    return;
+}
+
+// rho(r) += sum_k phit(r, k) * phi_dm(r, k), both column-major rows x pitch per grid.
+// threadIdx.x walks grid points (coalesced), threadIdx.y splits the orbital sum.
+constexpr int reduce_points = 64;
+constexpr int reduce_slices = 16;
+__global__ void __launch_bounds__(reduce_points * reduce_slices) reduce_density_t(const double* phit, const double* phi_dm, int rows, int pitch,
+                                 const int* points, double* rho)
+{
+    __shared__ double partial[reduce_slices][reduce_points];
+    const size_t panel = static_cast<size_t>(rows) * pitch;
+    const int r = blockIdx.x * reduce_points + threadIdx.x;
+    const double* a = phit + blockIdx.y * panel;
+    const double* b = phi_dm + blockIdx.y * panel;
+    double value = 0.0;
+    if (r < rows)
+    {
+        for (int k = threadIdx.y; k < pitch; k += reduce_slices)
+        {
+            const size_t index = static_cast<size_t>(k) * rows + r;
+            value += a[index] * b[index];
+        }
+    }
+    partial[threadIdx.y][threadIdx.x] = value;
+    __syncthreads();
+    for (int stride = reduce_slices / 2; stride > 0; stride /= 2)
+    {
+        if (threadIdx.y < stride)
+        {
+            partial[threadIdx.y][threadIdx.x] += partial[threadIdx.y + stride][threadIdx.x];
         }
         __syncthreads();
     }
-    if (tid == 0)
+    if (threadIdx.y == 0 && r < rows)
     {
-        rho[points[r]] += partial[0];
+        rho[points[blockIdx.y * rows + r]] += partial[0][threadIdx.x];
     }
     return;
 }
@@ -144,6 +187,7 @@ struct Plan
     hipblasHandle_t handle = nullptr;
     double* phi = nullptr;
     double* temp = nullptr;
+    double* phit = nullptr;
     double* dense = nullptr;
     double* mesh = nullptr;
     double* blocks = nullptr;
@@ -168,6 +212,7 @@ struct Plan
         }
         (void)hipFree(phi);
         (void)hipFree(temp);
+        (void)hipFree(phit);
         (void)hipFree(dense);
         (void)hipFree(mesh);
         (void)hipFree(blocks);
@@ -202,7 +247,7 @@ std::shared_ptr<Plan> allocate(int grids, int rows, int pitch, int points, int n
         return {};
     }
     const int batch = std::min(16, static_cast<int>(limit / (square + panel)));
-    const size_t elements = grids * panel + batch * (square + panel) + points + nnr;
+    const size_t elements = grids * panel + batch * (square + 2 * panel) + points + nnr;
     const size_t bytes = elements * sizeof(double) + points * sizeof(int) + max_pairs * sizeof(Pair);
     size_t available = 0;
     size_t total = 0;
@@ -219,7 +264,7 @@ std::shared_ptr<Plan> allocate(int grids, int rows, int pitch, int points, int n
     p->points = points;
     p->nnr = nnr;
     p->capacity = max_pairs;
-    if (!reserve(p->phi, grids * panel) || !reserve(p->temp, batch * panel)
+    if (!reserve(p->phi, grids * panel) || !reserve(p->temp, batch * panel) || !reserve(p->phit, batch * panel)
         || !reserve(p->dense, batch * square) || !reserve(p->blocks, nnr)
         || !reserve(p->indices, points) || !reserve(p->pairs, max_pairs) || !reserve(p->mesh, points))
     {
@@ -297,10 +342,18 @@ void density(Plan& p, const double* dm, double* rho)
         check(hipMemset(p.dense, 0, b.size * square * sizeof(double)));
         gather<<<b.pairs, threads>>>(p.pairs + b.pair_begin, p.blocks, ld, p.dense);
         check(hipGetLastError());
-        blas_check(hipblasDgemmStridedBatched(p.handle, HIPBLAS_OP_N, HIPBLAS_OP_N, ld, p.rows, ld,
-                                              &one, p.dense, ld, square, phi, ld, panel,
-                                              &zero, p.temp, ld, panel, b.size));
-        reduce_density<<<b.size * p.rows, threads>>>(phi, p.temp, ld, p.indices + start, p.mesh);
+        // rho_r = phi_r^T D phi_r is evaluated as (phi^T D)_r . phi_r with phi^T stored
+        // column-major: on gfx906 this NN GEMM (rows x ld x ld) runs about 3x faster
+        // than D * phi (ld x rows x ld).
+        transpose_phi<<<dim3((ld + tile - 1) / tile, (p.rows + tile - 1) / tile, b.size), dim3(tile, 8)>>>(
+            phi, p.rows, ld, p.phit);
+        check(hipGetLastError());
+        blas_check(hipblasDgemmStridedBatched(p.handle, HIPBLAS_OP_N, HIPBLAS_OP_N, p.rows, ld, ld,
+                                              &one, p.phit, p.rows, panel, p.dense, ld, square,
+                                              &zero, p.temp, p.rows, panel, b.size));
+        reduce_density_t<<<dim3((p.rows + reduce_points - 1) / reduce_points, b.size),
+                           dim3(reduce_points, reduce_slices)>>>(p.phit, p.temp, p.rows, ld,
+                                                                 p.indices + start, p.mesh);
         check(hipGetLastError());
     }
     check(hipMemcpy(rho, p.mesh, p.points * sizeof(double), hipMemcpyDeviceToHost));

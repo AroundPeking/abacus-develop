@@ -539,7 +539,10 @@ void AtomPair<T>::merge(const AtomPair<T>& other, bool skip_R)
             rz = other.R_index[i].z;
         }
         const BaseMatrix<T>& matrix_tmp = other.get_HR_values(i);
-        const int r_index = this->find_R(rx, ry, rz);
+        // pairs copied from one another keep their R order: try the same position first
+        const bool same_slot = i < static_cast<int>(this->R_index.size()) && this->R_index[i].x == rx
+                               && this->R_index[i].y == ry && this->R_index[i].z == rz;
+        const int r_index = same_slot ? i : this->find_R(rx, ry, rz);
         //if not found, push_back this BaseMatrix to this->values
         if (r_index == -1)
         {
