@@ -72,6 +72,11 @@ cmake_dependent_option(ENABLE_GREENX_MINIMAX
                        "Enable the external GreenX minimax API for Delta-Sternheimer"
                        OFF "ENABLE_LCAO;ENABLE_MPI;ENABLE_LIBRI" OFF)
 set(GREENX_DIR "" CACHE PATH "GreenX installation prefix or CMake package directory")
+cmake_dependent_option(ENABLE_DELTA_ST_HIP
+                       "Enable HIP/DCU GPU acceleration for FE Delta-Sternheimer"
+                       OFF "ENABLE_LCAO;ENABLE_MPI;ENABLE_LIBRI" OFF)
+set(DELTA_ST_HIP_ARCH "gfx906" CACHE STRING "AMDGPU/DCU offload architecture for Delta-Sternheimer HIP kernels")
+set(DELTA_ST_HIP_FLAGS "" CACHE STRING "Extra flags passed to hipcc for Delta-Sternheimer HIP kernels")
 cmake_dependent_option(ENABLE_PEXSI "Enable PEXSI for LCAO" OFF "ENABLE_LCAO;ENABLE_MPI" OFF)
 cmake_dependent_option(ENABLE_MLALGO "Enable the machine learning algorithms"
                        OFF "ENABLE_LCAO;ENABLE_MPI" OFF)

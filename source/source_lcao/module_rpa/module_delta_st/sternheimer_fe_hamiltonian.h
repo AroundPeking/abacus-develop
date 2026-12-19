@@ -75,7 +75,6 @@ class SternheimerFEHamiltonian
     // used by the partition-of-unity validation.
     std::vector<double> nonlocal_channel_sums() const;
 
-  private:
     struct SparseChannel
     {
         std::vector<int> indices;
@@ -98,6 +97,23 @@ class SternheimerFEHamiltonian
         // J^{-1} rows: inv_j[a][d] = d(xi_a)/d(x_d).
         double inv_j[3][3] = {{0.0}};
     };
+
+    // Read-only accessors for GPU/HIP matrix-free & nonlocal backends.
+    int order() const { return order_; }
+    int poly_p() const { return p_; }
+    int quad_n() const { return qn_; }
+    int num_elements() const { return num_elements_; }
+    bool matrix_free_ready() const { return matrix_free_ready_; }
+    bool nonlocal_is_complex() const { return nonlocal_is_complex_; }
+    const std::vector<double>& b1d() const { return b1d_; }
+    const std::vector<double>& d1d() const { return d1d_; }
+    const std::vector<double>& w3d() const { return w3d_; }
+    const std::vector<int>& elem_dofs() const { return elem_dofs_; }
+    const std::vector<ElementMetric>& elem_metrics() const { return elem_metrics_; }
+    const std::vector<double>& elem_vloc_w() const { return elem_vloc_w_; }
+    const std::vector<AtomNonlocal>& nonlocal_atoms() const { return nonlocal_atoms_; }
+
+  private:
 
     void apply_shifted_matrix_free(const double k[3], Complex shift_s,
                                    const std::vector<Complex>& x,

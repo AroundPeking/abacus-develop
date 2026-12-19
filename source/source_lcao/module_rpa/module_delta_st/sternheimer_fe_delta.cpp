@@ -4,6 +4,9 @@
 #endif
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_delta.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_basis.h"
+#ifdef __DELTA_ST_HIP
+#include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_hip.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -1625,6 +1628,15 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
     result.external_flat.assign(static_cast<std::size_t>(ndof) * static_cast<std::size_t>(nbatch), Complex(0.0, 0.0));
     result.coefficients_flat.assign(static_cast<std::size_t>(nretained) * static_cast<std::size_t>(nbatch), Complex(0.0, 0.0));
     if (nbatch <= 0 || ndof <= 0) { return result; }
+
+#ifdef __DELTA_ST_HIP
+    if (solve_sternheimer_fe_delta_prepared_batch_hip(
+            hamiltonian, k, prepared, omega, nbatch, sources_flat, options,
+            v_override_flat, initial_guess_flat, epsilon_occupied_override, workspace, result))
+    {
+        return result;
+    }
+#endif
 
 #ifndef __MKL
     // Fallback to single-RHS loop when MKL is unavailable.

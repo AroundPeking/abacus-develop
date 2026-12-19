@@ -71,6 +71,54 @@ if(ENABLE_GREENX_MINIMAX)
   target_link_libraries(delta_st PRIVATE GreenX::MiniMax)
 endif()
 
+if(ENABLE_DELTA_ST_HIP)
+  if(NOT DEFINED ROCM_PATH OR "${ROCM_PATH}" STREQUAL "")
+    if(DEFINED ENV{ROCM_PATH})
+      set(ROCM_PATH "$ENV{ROCM_PATH}")
+    else()
+      set(ROCM_PATH "/opt/rocm")
+    endif()
+  endif()
+  find_program(DELTA_ST_HIPCC hipcc HINTS "${ROCM_PATH}/bin" REQUIRED)
+  find_library(DELTA_ST_AMDHIP64_LIB amdhip64 HINTS "${ROCM_PATH}/lib" "${ROCM_PATH}/lib64" REQUIRED)
+  find_library(DELTA_ST_HIPBLAS_LIB hipblas HINTS "${ROCM_PATH}/lib" "${ROCM_PATH}/lib64" REQUIRED)
+  set(_delta_st_hip_src "${CMAKE_CURRENT_SOURCE_DIR}/sternheimer_fe_hip.hip")
+  set(_delta_st_hip_obj "${CMAKE_CURRENT_BINARY_DIR}/sternheimer_fe_hip.hip.o")
+  set(_delta_st_hip_extra_flags "")
+  if(NOT "${DELTA_ST_HIP_FLAGS}" STREQUAL "")
+    separate_arguments(_delta_st_hip_extra_flags UNIX_COMMAND "${DELTA_ST_HIP_FLAGS}")
+  endif()
+  add_custom_command(
+    OUTPUT "${_delta_st_hip_obj}"
+    COMMAND "${DELTA_ST_HIPCC}"
+      -x hip -O3 -std=c++17 -fPIC
+      "--offload-arch=${DELTA_ST_HIP_ARCH}"
+      -D__HIP_PLATFORM_AMD__
+      ${_delta_st_hip_extra_flags}
+      -I "${ABACUS_SOURCE_DIR}"
+      -I "${ABACUS_SOURCE_DIR}/source_lcao/module_rpa/module_delta_st"
+      -c "${_delta_st_hip_src}"
+      -o "${_delta_st_hip_obj}"
+    DEPENDS
+      "${_delta_st_hip_src}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/sternheimer_fe_hip.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/sternheimer_fe_delta.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/sternheimer_fe_hamiltonian.h"
+    COMMENT "Compiling FE Delta-Sternheimer HIP kernel (arch=${DELTA_ST_HIP_ARCH})"
+    VERBATIM
+  )
+  add_library(delta_st_hip STATIC "${_delta_st_hip_obj}")
+  set_target_properties(delta_st_hip PROPERTIES LINKER_LANGUAGE CXX)
+  target_link_libraries(delta_st_hip INTERFACE
+    "${DELTA_ST_HIPBLAS_LIB}"
+    "${DELTA_ST_AMDHIP64_LIB}"
+    "-Wl,-rpath,${ROCM_PATH}/lib"
+    "-Wl,--allow-shlib-undefined"
+  )
+  target_compile_definitions(delta_st PRIVATE __DELTA_ST_HIP)
+  target_link_libraries(delta_st PRIVATE delta_st_hip)
+endif()
+
 if(ENABLE_COVERAGE)
   add_coverage(delta_st)
 endif()

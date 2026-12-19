@@ -1546,10 +1546,11 @@ SternheimerPeriodicABFGridData build_abfs_full_coulomb_bloch_grid_channels(
                                          && std::abs(qpoint[0]) <= 1.0e-10
                                          && std::abs(qpoint[1]) <= 1.0e-10
                                          && std::abs(qpoint[2]) <= 1.0e-10);
-    if (sternheimer_grid_coulomb_diagnostic_enabled(static_cast<int>(result.potentials.size()))
-        || strict2d_gamma_matched
-        || env_is_true("ABACUS_STERNHEIMER_WRITE_MATCHED_COULOMB")
-        || env_is_true("ABACUS_STERNHEIMER_MATCHED_COULOMB_ONLY"))
+    if (!env_is_true("ABACUS_STERNHEIMER_SKIP_DENSITIES_COPY")
+        && (sternheimer_grid_coulomb_diagnostic_enabled(static_cast<int>(result.potentials.size()))
+            || (strict2d_gamma_matched && runtime.rank == 0)
+            || env_is_true("ABACUS_STERNHEIMER_WRITE_MATCHED_COULOMB")
+            || env_is_true("ABACUS_STERNHEIMER_MATCHED_COULOMB_ONLY")))
     {
         result.densities = result.potentials;
     }

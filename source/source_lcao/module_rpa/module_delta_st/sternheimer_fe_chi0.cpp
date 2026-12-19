@@ -1,6 +1,9 @@
 #include <chrono>
 #include <cstdio>
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_chi0.h"
+#ifdef __DELTA_ST_HIP
+#include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_hip.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -165,11 +168,18 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
         if (parsed <= 0.0) { svd_tol = 0.0; }
         else if (parsed < 1.0) { svd_tol = parsed; }
     }
+    bool hip_active = false;
+#ifdef __DELTA_ST_HIP
+    hip_active = sternheimer_fe_hip_enabled();
+#endif
     int band_group = 1;
-    if (const char* bg_env = std::getenv("ABACUS_STERNHEIMER_FE_BAND_GROUP"))
+    if (!hip_active)
     {
-        const int parsed = std::atoi(bg_env);
-        if (parsed > 1) { band_group = std::min(parsed, std::max(1, prof_max_n)); }
+        if (const char* bg_env = std::getenv("ABACUS_STERNHEIMER_FE_BAND_GROUP"))
+        {
+            const int parsed = std::atoi(bg_env);
+            if (parsed > 1) { band_group = std::min(parsed, std::max(1, prof_max_n)); }
+        }
     }
     std::vector<SternheimerFEBatchWorkspace> thread_ws(static_cast<std::size_t>(omp_threads));
     double t_contract_all = 0.0;
@@ -649,11 +659,14 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
         svd_rank_sum += solve_ch;
         ++svd_n_count;
 
-        int outer_threads = omp_threads;
-        if (const char* ot_env = std::getenv("ABACUS_STERNHEIMER_FE_OUTER_THREADS"))
+        int outer_threads = hip_active ? 1 : omp_threads;
+        if (!hip_active)
         {
-            const int parsed = std::atoi(ot_env);
-            if (parsed > 0 && parsed < outer_threads) { outer_threads = parsed; }
+            if (const char* ot_env = std::getenv("ABACUS_STERNHEIMER_FE_OUTER_THREADS"))
+            {
+                const int parsed = std::atoi(ot_env);
+                if (parsed > 0 && parsed < outer_threads) { outer_threads = parsed; }
+            }
         }
         int inner_threads = std::max(1, omp_threads / std::max(1, outer_threads));
         if (const char* it_env = std::getenv("ABACUS_STERNHEIMER_FE_INNER_THREADS"))
@@ -667,25 +680,37 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
         int nbatches_n = 1;
         if (solve_ch > 0)
         {
-            const bool explicit_lb = (std::getenv("ABACUS_STERNHEIMER_FE_LOCAL_BATCH") != nullptr
-                                      && std::atoi(std::getenv("ABACUS_STERNHEIMER_FE_LOCAL_BATCH")) > 0);
-            if (explicit_lb)
+            if (hip_active)
             {
-                int lb_n = local_batch;
-                if (outer_threads > 1)
-                {
-                    while (lb_n > 1 && (solve_ch + lb_n - 1) / lb_n < outer_threads)
-                    {
-                        lb_n = std::max(1, lb_n / 2);
-                    }
-                }
-                nbatches_n = (solve_ch + lb_n - 1) / std::max(1, lb_n);
+                int gpu_bs = 64;
+#ifdef __DELTA_ST_HIP
+                gpu_bs = sternheimer_fe_hip_batch_size();
+#endif
+                local_batch = gpu_bs;
+                nbatches_n = std::max(1, (solve_ch + gpu_bs - 1) / std::max(1, gpu_bs));
             }
             else
             {
-                // Exact balanced wave partitioning: eliminate partial tail waves completely
-                const int waves = (solve_ch > outer_threads * 48) ? 2 : 1;
-                nbatches_n = std::min(solve_ch, std::max(1, waves * outer_threads));
+                const bool explicit_lb = (std::getenv("ABACUS_STERNHEIMER_FE_LOCAL_BATCH") != nullptr
+                                          && std::atoi(std::getenv("ABACUS_STERNHEIMER_FE_LOCAL_BATCH")) > 0);
+                if (explicit_lb)
+                {
+                    int lb_n = local_batch;
+                    if (outer_threads > 1)
+                    {
+                        while (lb_n > 1 && (solve_ch + lb_n - 1) / lb_n < outer_threads)
+                        {
+                            lb_n = std::max(1, lb_n / 2);
+                        }
+                    }
+                    nbatches_n = (solve_ch + lb_n - 1) / std::max(1, lb_n);
+                }
+                else
+                {
+                    // Exact balanced wave partitioning: eliminate partial tail waves completely
+                    const int waves = (solve_ch > outer_threads * 48) ? 2 : 1;
+                    nbatches_n = std::min(solve_ch, std::max(1, waves * outer_threads));
+                }
             }
         }
 
@@ -787,16 +812,28 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
             const std::complex<double> zero(0.0, 0.0);
             if (!used_svd)
             {
+                bool gpu_contracted = false;
+#ifdef __DELTA_ST_HIP
+                if (hip_active)
+                {
+                    gpu_contracted = contract_sternheimer_fe_chi0_hip(
+                        nchannel, total_ch, ndof, nfreq, occ,
+                        b_flat.data(), x_all, channel_begin, partials);
+                }
+#endif
                 for (int ifreq = 0; ifreq < nfreq; ++ifreq)
                 {
                     std::complex<double>* p_tile
                         = partials[static_cast<std::size_t>(ifreq)].data()
                           + static_cast<std::size_t>(channel_begin) * static_cast<std::size_t>(nchannel);
-                    cblas_zgemm(CblasColMajor, CblasConjTrans, CblasNoTrans,
-                                nchannel, total_ch, ndof,
-                                &minus_occ, b_flat.data(), ndof,
-                                x_all[static_cast<std::size_t>(ifreq)].data(), ndof,
-                                &one, p_tile, nchannel);
+                    if (!gpu_contracted)
+                    {
+                        cblas_zgemm(CblasColMajor, CblasConjTrans, CblasNoTrans,
+                                    nchannel, total_ch, ndof,
+                                    &minus_occ, b_flat.data(), ndof,
+                                    x_all[static_cast<std::size_t>(ifreq)].data(), ndof,
+                                    &one, p_tile, nchannel);
+                    }
                     if (use_v_override && nretained > 0)
                     {
                         cblas_zgemm(CblasColMajor, CblasConjTrans, CblasNoTrans,
