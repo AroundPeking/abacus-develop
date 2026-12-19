@@ -2123,7 +2123,8 @@ SternheimerFEBatchSolveResult solve_sternheimer_fe_delta_prepared_batch(
 
     const char* solver_env = std::getenv("ABACUS_STERNHEIMER_FE_SOLVER");
     const bool force_gmres = (solver_env != nullptr && std::strcmp(solver_env, "gmres") == 0);
-    const bool try_cocg = is_gamma && prepared.real_block && !force_gmres;
+    const bool force_cocg = (solver_env != nullptr && std::strcmp(solver_env, "cocg") == 0);
+    const bool try_cocg = is_gamma && prepared.real_block && (force_cocg || (!force_gmres && !use_fp32_proj));
     double tol = options.tolerance;
     if (const char* tol_env = std::getenv("ABACUS_STERNHEIMER_FE_TOL"))
     {

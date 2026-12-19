@@ -156,6 +156,8 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
     const bool do_prof = (std::getenv("ABACUS_STERNHEIMER_FE_PROFILE") != nullptr);
     int prof_max_n = nocc;
     if (const char* pmn = std::getenv("ABACUS_STERNHEIMER_FE_PROFILE_MAX_N")) { const int v = std::atoi(pmn); if (v > 0 && v < prof_max_n) prof_max_n = v; }
+    int prof_min_n = 0;
+    if (const char* pmin = std::getenv("ABACUS_STERNHEIMER_FE_PROFILE_MIN_N")) { const int v = std::atoi(pmin); if (v > 0 && v < prof_max_n) prof_min_n = v; }
     double svd_tol = 0.0;
     if (const char* svd_env = std::getenv("ABACUS_STERNHEIMER_FE_CHANNEL_SVD_TOL"))
     {
@@ -176,6 +178,7 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
     int svd_n_count = 0;
     const auto t_chi0_0 = std::chrono::steady_clock::now();
 
+
     if (band_group > 1 && total_ch == nchannel && total_ch > 0)
     {
         // Cap default local_batch on large FE meshes so thread_ws (omp_threads * cur_b * m * ndof)
@@ -191,8 +194,11 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
         std::vector<double> evals_buf;
         std::vector<std::complex<double>> tmp_nr_buf;
 
-        for (int n0 = 0; n0 < prof_max_n; n0 += band_group)
+        for (int n0 = prof_min_n; n0 < prof_max_n; n0 += band_group)
         {
+            const auto t_bg0 = std::chrono::steady_clock::now();
+            int bg_max_it = 0;
+            double bg_max_res = 0.0;
             struct BandGroupEntry
             {
                 int n = 0;
@@ -435,6 +441,8 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
 #pragma omp critical
                 {
                     if (!local_conv) { all_converged = false; }
+                    bg_max_it = std::max(bg_max_it, local_max_it);
+                    bg_max_res = std::max(bg_max_res, local_max_res);
                     max_iterations = std::max(max_iterations, local_max_it);
                     max_relative_residual = std::max(max_relative_residual, local_max_res);
                 }
@@ -483,6 +491,13 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
             }
             mkl_set_num_threads_local(prev_mkl);
             t_contract_all += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_c0).count();
+            if (do_prof)
+            {
+                const double bg_wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_bg0).count();
+                std::fprintf(stderr, "[FE-BG] bands=%d..%d wall=%.2fs max_iter=%d max_res=%.2e\n",
+                             n0, n_end - 1, bg_wall, bg_max_it, bg_max_res);
+                std::fflush(stderr);
+            }
         }
     }
     else
@@ -1018,6 +1033,20 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
                     = a + std::conj(b);
             }
         }
+    }
+    if (std::getenv("ABACUS_STERNHEIMER_FE_PROFILE") != nullptr && nfreq > 0 && nchannel > 0)
+    {
+        double tr0 = 0.0, frob2 = 0.0;
+        for (int r = 0; r < nchannel; ++r)
+        {
+            tr0 += result.chi0[0][static_cast<std::size_t>(r)][static_cast<std::size_t>(r)].real();
+            for (int c = 0; c < nchannel; ++c)
+            {
+                frob2 += std::norm(result.chi0[0][static_cast<std::size_t>(r)][static_cast<std::size_t>(c)]);
+            }
+        }
+        std::fprintf(stderr, "[FE-CHI0-CHECK] ifreq=0 tr=%.12e frob=%.12e\n", tr0, std::sqrt(frob2));
+        std::fflush(stderr);
     }
     return result;
 }

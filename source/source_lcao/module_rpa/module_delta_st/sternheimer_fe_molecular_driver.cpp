@@ -1095,7 +1095,16 @@ SternheimerFEMolecularResult run_sternheimer_fe_periodic(const SternheimerFEPeri
         }
         orthonormalize_sternheimer_fe_block(system, target_occ_fe);
 
-        std::vector<std::vector<std::complex<double>>> target_ret_fe(pair.target_retained.size());
+        std::size_t n_target_ret = pair.target_retained.size();
+        if (const char* mr_env = std::getenv("ABACUS_STERNHEIMER_FE_MAX_RETAINED"))
+        {
+            const int parsed = std::atoi(mr_env);
+            if (parsed >= 0 && static_cast<std::size_t>(parsed) < n_target_ret)
+            {
+                n_target_ret = static_cast<std::size_t>(parsed);
+            }
+        }
+        std::vector<std::vector<std::complex<double>>> target_ret_fe(n_target_ret);
 #pragma omp parallel
         {
             SternheimerFEGridFunction w_re, w_im;
@@ -1103,7 +1112,7 @@ SternheimerFEMolecularResult run_sternheimer_fe_periodic(const SternheimerFEPeri
             std::vector<std::complex<double>> u_quad(nquad_total);
             std::vector<std::complex<double>> rhs;
 #pragma omp for schedule(dynamic)
-            for (std::size_t i = 0; i < pair.target_retained.size(); ++i)
+            for (std::size_t i = 0; i < n_target_ret; ++i)
             {
                 strip_bloch_phase_to_cell_periodic(pair.target_retained[i], input.local_potential.dims,
                                                    input.local_potential.cell, pair.target_k_reduced, w_re, w_im);
