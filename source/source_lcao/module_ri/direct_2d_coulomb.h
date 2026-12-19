@@ -261,7 +261,8 @@ void build_gram_matrix_distributed(DistributedResult& result,
                                      double alpha,
                                      MPI_Comm comm,
                                      int preferred_block_size,
-                                     std::size_t panel_cols);
+                                     std::size_t panel_cols,
+                                     bool real_symmetric_halfspace = false);
 
 void add_gamma_zero_line_exact_distributed(DistributedResult& result,
                                            const std::vector<BasisFunction>& basis,

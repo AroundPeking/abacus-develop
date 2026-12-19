@@ -6,6 +6,7 @@
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
+#include <set>
 #include <vector>
 
 template <typename Tdata>
@@ -156,8 +157,41 @@ void Ewald_Vq<Tdata>::output_direct_2d_coulomb(const UnitCell& ucell,
                 regular_lines.push_back(line);
             }
         }
+        bool use_gamma_halfspace = false;
+        std::vector<Direct2dCoulomb::ReciprocalLine2D> active_lines;
+        if (is_gamma && !regular_lines.empty() && (regular_lines.size() % 2 == 0))
+        {
+            std::set<std::pair<int, int>> line_set;
+            for (const auto& line: regular_lines)
+            {
+                line_set.insert({line.g_direct[0], line.g_direct[1]});
+            }
+            bool symmetric_pairs = (line_set.size() == regular_lines.size());
+            if (symmetric_pairs)
+            {
+                active_lines.reserve(regular_lines.size() / 2);
+                for (const auto& line: regular_lines)
+                {
+                    const int gx = line.g_direct[0];
+                    const int gy = line.g_direct[1];
+                    if (line_set.find({-gx, -gy}) == line_set.end())
+                    {
+                        symmetric_pairs = false;
+                        break;
+                    }
+                    if (gx > 0 || (gx == 0 && gy > 0))
+                    {
+                        active_lines.push_back(line);
+                    }
+                }
+            }
+            if (symmetric_pairs && active_lines.size() * 2 == regular_lines.size())
+            {
+                use_gamma_halfspace = true;
+            }
+        }
         const auto points = Direct2dCoulomb::expand_mixed_fourier_points(
-            regular_lines, ucell.tpiba, kz_order);
+            use_gamma_halfspace ? active_lines : regular_lines, ucell.tpiba, kz_order);
         Direct2dCoulomb::build_gram_matrix_distributed(
             result,
             basis,
@@ -167,7 +201,8 @@ void Ewald_Vq<Tdata>::output_direct_2d_coulomb(const UnitCell& ucell,
             alpha,
             this->mpi_comm,
             preferred_block_size,
-            panel_cols);
+            panel_cols,
+            use_gamma_halfspace);
         if (is_gamma)
         {
             Direct2dCoulomb::add_gamma_zero_line_exact_distributed(
