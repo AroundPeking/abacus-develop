@@ -87,6 +87,18 @@ class OperatorLCAO : public Operator<TK> {
      */
     virtual void set_HR_fixed(void*) { return; }
 
+    /// An H(R) term this operator keeps apart from the shared H(R) and adds to H(k) itself in
+    /// contributeHk(), or nullptr. *version changes whenever the term changes and is negative
+    /// while the term is absent.
+    virtual const HContainer<TR>* separate_hR(int* version) const
+    {
+        if (version != nullptr)
+        {
+            *version = -1;
+        }
+        return nullptr;
+    }
+
     /**
      * @brief reset the status of 'hr_done' (if H(R) is calculated)
      */

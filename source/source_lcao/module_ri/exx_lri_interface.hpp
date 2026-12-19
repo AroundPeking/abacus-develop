@@ -49,6 +49,7 @@ void Exx_LRI_Interface<T, Tdata>::cal_exx_elec(const std::vector<std::map<TA, st
         { throw std::runtime_error("Exx init unfinished when "+std::string(__FILE__)+" line "+std::to_string(__LINE__)); }
 
     this->exx_ptr->cal_exx_elec(Ds, ucell, pv, p_symrot);
+    ++this->hexx_version_;
     this->flag_finish.elec = true;
 }
 

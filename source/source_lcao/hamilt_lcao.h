@@ -8,6 +8,7 @@
 #include "source_hamilt/hs_matrix_k.h"
 #include "source_hamilt/module_hcontainer/hcontainer.h"
 
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -196,6 +197,10 @@ class HamiltLCAO : public Hamilt<TK>
 
     //! sparsity of H(R) before exact exchange extended it, see get_orbital_ijr()
     std::vector<int> orbital_ijr_;
+
+    //! updateHks: H(k) of the operators' separate H(R) terms by k-point list, for separate_version_
+    std::map<std::vector<int>, std::vector<TK>> separate_hk_;
+    int separate_version_ = -1;
 
     //! current_spin for NSPIN=2 case 
     //! 0: Hamiltonian for spin up, 

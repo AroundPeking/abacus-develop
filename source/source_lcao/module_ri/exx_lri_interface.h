@@ -71,6 +71,11 @@ public:
     {
         return this->two_level_step;
     }
+    /// changes whenever cal_exx_elec() rebuilds Hexxs
+    int get_hexx_version() const
+    {
+        return this->hexx_version_;
+    }
 
     // Processes in ESolver_KS_LCAO
     /// @brief in init: Exx_LRI::init()
@@ -170,6 +175,7 @@ private:
     Exx_Info_Global info_global;
     size_t hybrid_step_ = 1;
     double inner_ratio_ = 0.1;  // ABACUS_EXX_INNER_THR; 0 keeps every inner SCF at scf_thr
+    int hexx_version_ = 0;      // number of cal_exx_elec() calls, see get_hexx_version()
     double inner_drho1_ = 0.0;  // drho of the first iteration of the current inner SCF
     bool inner_loose_ = false;  // the current iteration uses a threshold above scf_thr
     bool inner_tight_ = false;  // the outer loop has converged: finish at scf_thr

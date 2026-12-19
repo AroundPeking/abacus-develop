@@ -330,6 +330,52 @@ bool HamiltLCAO<TK, TR>::updateHks(const std::vector<int>& iks, std::vector<TK>&
     try
     {
         ok = fold_to_k(*this->hR, kvec, nrow, ncol, hk.data()) && fold_to_k(*this->sR, kvec, nrow, ncol, sk.data());
+        // Terms kept apart from H(R) (exact exchange on the BvK cells) change only between
+        // outer steps: fold them once per change and k-point list, keep at most their own size.
+        for (OperatorLCAO<TK, TR>* op = this->getOperatorLCAO(); ok && op != nullptr;
+             op = dynamic_cast<OperatorLCAO<TK, TR>*>(op->next_op))
+        {
+            int version = -1;
+            const HContainer<TR>* term = op->separate_hR(&version);
+            if (term == nullptr || version < 0)
+            {
+                continue;
+            }
+            if (version != this->separate_version_)
+            {
+                this->separate_hk_.clear();
+                this->separate_version_ = version;
+            }
+            std::vector<TK> folded;
+            const std::vector<TK>* add = nullptr;
+            const auto found = this->separate_hk_.find(iks);
+            if (found != this->separate_hk_.end())
+            {
+                add = &found->second;
+            }
+            else
+            {
+                folded.resize(hk.size());
+                ok = fold_to_k(*term, kvec, nrow, ncol, folded.data());
+                size_t held = folded.size();
+                for (const auto& entry: this->separate_hk_)
+                {
+                    held += entry.second.size();
+                }
+                if (ok && held * sizeof(TK) <= term->get_memory_size())
+                {
+                    add = &(this->separate_hk_[iks] = std::move(folded));
+                }
+                else
+                {
+                    add = &folded;
+                }
+            }
+            for (size_t i = 0; ok && i < hk.size(); ++i)
+            {
+                hk[i] += (*add)[i];
+            }
+        }
     }
     catch (const std::exception& error)
     {
