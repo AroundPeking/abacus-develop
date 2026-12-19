@@ -152,3 +152,28 @@ With a LibGDLA that lacks `retain_screened_Gs`, plain screening is used.
 For Mo2C with HSE on a 9x9x9 mesh and 4 DCUs, the LibGDLA exchange time fell
 from 457 s to 314 s with spin-orbit coupling and from 217 s to 164 s
 without it. Energies agreed to 1e-8 eV.
+
+## Inner SCF thresholds of the separate EXX loop
+
+With `exx_separate_loop 1`, every outer step rebuilds the exchange from the
+last density and then runs an inner SCF to `scf_thr`. Only the last of these
+inner SCFs needs that precision: an earlier one just has to be clearly more
+accurate than the change that the next exchange update brings.
+
+Set `ABACUS_EXX_INNER_THR=r` (off by default) to stop each inner SCF once
+`drho` falls below `max(scf_thr, r * drho1)`. Here `drho1` is the `drho` of
+that inner SCF's first iteration, which measures how far the update moved
+the density. `scf_ene_thr` is scaled by the same factor. When the outer loop
+meets its criterion after a shortened inner SCF, that SCF continues with the
+same exchange until `drho < scf_thr`, so the final density keeps the
+requested precision.
+
+For Mo2C with HSE on 4 DCUs, `r = 0.1` kept six exchange updates and changed
+the final energy by at most 2e-8 eV:
+
+| Case | SCF iterations | Time |
+| --- | --- | --- |
+| 9x9x9 mesh, spin-orbit coupling | 71 -> 32 | 816 s -> 640 s |
+| 9x9x9 mesh, no spin-orbit coupling | 72 -> 32 | 340 s -> 283 s |
+| 3x3x3 mesh, spin-orbit coupling | 78 -> 35 | 470 s -> 389 s |
+| 3x3x3 mesh, no spin-orbit coupling | 73 -> 32 | 217 s -> 192 s |

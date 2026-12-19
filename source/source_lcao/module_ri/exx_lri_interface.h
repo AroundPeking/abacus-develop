@@ -8,6 +8,8 @@
 #include "source_estate/module_dm/density_matrix.h" // mohan add 2025-11-04
 #include "source_hamilt/hamilt.h"
 #include "source_hamilt/module_xc/exx_info_global.h"
+#include <algorithm>
+#include <cstdlib>
 #include <memory>
 
 class LCAO_Matrix;
@@ -50,6 +52,9 @@ public:
         this->exx_ptr = std::make_shared<Exx_LRI<Tdata>>(info_ri, make_exx_lri_runtime());
         this->info_global = info_global;
         this->hybrid_step_ = info_global.hybrid_step;
+        const char* ratio = std::getenv("ABACUS_EXX_INNER_THR");
+        if (ratio != nullptr)
+            { this->inner_ratio_ = std::max(0.0, std::atof(ratio)); }
     }
     Exx_LRI_Interface() = delete;
 
@@ -152,12 +157,22 @@ public:
     size_t hybrid_step() const { return hybrid_step_; }
     void set_hybrid_step(size_t s) { hybrid_step_ = s; }
 
+    /// @brief density threshold of the current inner SCF iteration of the separate loop.
+    /// With ABACUS_EXX_INNER_THR=r > 0 (off by default), the inner SCF of an outer step stops at
+    /// max(scf_thr, r * drho of its first iteration); the outer step that meets the outer
+    /// criterion then continues its inner SCF to scf_thr before the loop ends.
+    double inner_scf_thr(const int iter, const double drho, const double scf_thr);
+
     std::shared_ptr<Exx_LRI<Tdata>> exx_ptr;
 
 private:
     Mix_DMk_2D<T> mix_DMk_2D;
     Exx_Info_Global info_global;
     size_t hybrid_step_ = 1;
+    double inner_ratio_ = 0.0;  // ABACUS_EXX_INNER_THR; 0 keeps every inner SCF at scf_thr
+    double inner_drho1_ = 0.0;  // drho of the first iteration of the current inner SCF
+    bool inner_loose_ = false;  // the current iteration uses a threshold above scf_thr
+    bool inner_tight_ = false;  // the outer loop has converged: finish at scf_thr
     // non-owning ptr to Charge_Mixing captured in exx_beforescf, used to refresh the
     // borrowed mixing pointer in exx_eachiterinit (mixing_restart reallocates it via init_mixing)
     const Charge_Mixing* p_chgmix_ = nullptr;
