@@ -130,12 +130,18 @@ HamiltLCAO<TK, TR>::HamiltLCAO(const UnitCell& ucell,
         // Keep exact exchange in H(R) for every workflow. For RT-TDDFT the
         // factory selects complex H(R) when EXX is active, so the operator
         // chain folds the complete Hamiltonian with one common TD phase.
+        const std::vector<int> orbital_ijr = this->hR->get_ijr_info();
+        const size_t orbital_nnr = this->hR->get_nnr();
         Operator<TK>* exx = new OperatorEXX<OperatorLCAO<TK, TR>>(this->hsk.get(),
                                                                   this->hR.get(), ucell, *this->kv,
                                                                   exx_nao.exd.get(), exx_nao.exc.get(),
                                                                   exx_info, Add_Hexx_Type::R, istep,
                                                                   load_exx_flag);
         this->getOperator()->add(exx);
+        if (this->hR->get_nnr() != orbital_nnr)
+        {
+            this->orbital_ijr_ = orbital_ijr;
+        }
     }
 #endif
 
