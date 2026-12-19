@@ -87,7 +87,8 @@ void write_overlap_projection(const ReciprocalOverlaps& inverse,
                               const RealSpaceOverlaps<T>& owned,
                               const OverlapOutput& output,
                               const std::string& prefix,
-                              OverlapFormat format)
+                              OverlapFormat format,
+                              bool preprojected)
 {
     const bool v1 = format == OverlapFormat::V1;
     const int shard = v1 ? output.rank : output.rank + 1;
@@ -138,17 +139,33 @@ void write_overlap_projection(const ReciprocalOverlaps& inverse,
             record.q_weight = output.weights.at(ik) / 2.0 * output.nspin;
             const std::size_t size = static_cast<std::size_t>(rows) * cols;
             record.payload.resize(size);
-            for (std::size_t k = 0; k < output.small_sizes.size(); ++k)
+            if (preprojected)
             {
-                const auto product = inverse.at(i).at({k, q}) * cross.at(k).at({j, q});
-                if (product.shape[0] != rows || product.shape[1] != cols)
+                const auto& projected_block = cross.at(i).at({j, q});
+                if (projected_block.shape[0] != rows || projected_block.shape[1] != cols)
                 {
-                    throw std::runtime_error("Inconsistent shrink_sinvS block shape.");
+                    throw std::runtime_error("Inconsistent preprojected shrink_sinvS block shape.");
                 }
-                const auto* data = product.ptr();
+                const auto* data = projected_block.ptr();
                 for (std::size_t p = 0; p < size; ++p)
                 {
-                    record.payload[p] += data[p];
+                    record.payload[p] = data[p];
+                }
+            }
+            else
+            {
+                for (std::size_t k = 0; k < output.small_sizes.size(); ++k)
+                {
+                    const auto product = inverse.at(i).at({k, q}) * cross.at(k).at({j, q});
+                    if (product.shape[0] != rows || product.shape[1] != cols)
+                    {
+                        throw std::runtime_error("Inconsistent shrink_sinvS block shape.");
+                    }
+                    const auto* data = product.ptr();
+                    for (std::size_t p = 0; p < size; ++p)
+                    {
+                        record.payload[p] += data[p];
+                    }
                 }
             }
         };
@@ -188,11 +205,13 @@ template void write_overlap_projection(const ReciprocalOverlaps&,
                                        const RealSpaceOverlaps<double>&,
                                        const OverlapOutput&,
                                        const std::string&,
-                                       OverlapFormat);
+                                       OverlapFormat,
+                                       bool);
 template void write_overlap_projection(const ReciprocalOverlaps&,
                                        const ReciprocalOverlaps&,
                                        const RealSpaceOverlaps<std::complex<double>>&,
                                        const OverlapOutput&,
                                        const std::string&,
-                                       OverlapFormat);
+                                       OverlapFormat,
+                                       bool);
 } // namespace ModuleRI

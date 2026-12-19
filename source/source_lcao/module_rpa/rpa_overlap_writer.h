@@ -36,6 +36,7 @@ void write_overlap_projection(const ReciprocalOverlaps& inverse,
                               const RealSpaceOverlaps<T>& owned,
                               const OverlapOutput& output,
                               const std::string& prefix,
-                              OverlapFormat format);
+                              OverlapFormat format,
+                              bool preprojected = false);
 } // namespace ModuleRI
 #endif

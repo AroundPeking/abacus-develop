@@ -1,4 +1,5 @@
 #include "rpa_overlap.h"
+#include "rpa_overlap_solver.h"
 
 #include "source_base/constants.h"
 #include "source_base/matrix3.h"
@@ -7,6 +8,10 @@
 #include "source_lcao/module_ri/invmat_ri.h"
 
 #include <algorithm>
+#include <cstdlib>
+#ifdef __MPI
+#include <mpi.h>
+#endif
 #include <iostream>
 #include <limits>
 #include <set>
@@ -122,14 +127,6 @@ void accumulate_gamma_overlap(const std::vector<GammaOverlapPair<T>>& pairs)
     });
 }
 
-struct OverlapBlock
-{
-    int row;
-    int col;
-    int rows;
-    int cols;
-    std::complex<double>* data;
-};
 } // namespace
 
 std::vector<int> distinct_overlap_indices(const std::vector<ModuleBase::Vector3<double>>& points, int count)
@@ -434,7 +431,7 @@ void run_overlap_tasks(std::size_t count, std::size_t scratch_bytes, const std::
     }
 }
 
-void invert_overlaps(ReciprocalOverlaps& ss_q, const std::vector<int>& offsets, double cutoff)
+void invert_overlaps(ReciprocalOverlaps& ss_q, const std::vector<int>& offsets, double cutoff, int nproc)
 {
     using Complex = std::complex<double>;
     if (offsets.empty() || offsets.front() != 0 || !std::is_sorted(offsets.begin(), offsets.end()))
@@ -443,7 +440,7 @@ void invert_overlaps(ReciprocalOverlaps& ss_q, const std::vector<int>& offsets, 
     }
     // Each coordinate has one set of blocks, even for repeated input points.
     std::map<OverlapQ, std::size_t> index;
-    std::vector<std::vector<OverlapBlock>> jobs;
+    std::vector<std::vector<OverlapBlockView>> jobs;
     for (auto& row : ss_q)
     {
         const int i = row.first;
@@ -467,56 +464,56 @@ void invert_overlaps(ReciprocalOverlaps& ss_q, const std::vector<int>& offsets, 
     }
     const int size = offsets.back();
     const std::size_t n = size;
+    const OverlapSolverBackend requested = parse_overlap_backend(std::getenv("ABACUS_RPA_OVERLAP_BACKEND"));
     std::vector<double> defects(jobs.size(), 0.0);
-    // Dense input, eigensolver copy, scaled eigenvectors and workspace.
-    const std::size_t scratch = 4 * n * n * sizeof(Complex);
-    run_overlap_tasks(jobs.size(), scratch, [&](std::size_t iq)
+    std::string used_backend;
+
+    const bool use_parallel_q_lapack = (requested == OverlapSolverBackend::Lapack) || (nproc <= 1 && size < 256);
+    if (use_parallel_q_lapack)
     {
-        const auto& job = jobs[iq];
-        double defect = 0.0;
-        RI::Tensor<Complex> dense({n, n});
-        for (const auto& b : job)
+        const std::size_t scratch = 4 * n * n * sizeof(Complex);
+        run_overlap_tasks(jobs.size(), scratch, [&](std::size_t iq)
         {
-            for (int i = 0; i < b.rows; ++i)
+            double defect = 0.0;
+            const std::string backend_name = invert_overlap_matrix_unified(
+                size, jobs[iq], cutoff, 1, defect, OverlapSolverBackend::Lapack);
+            defects[iq] = defect;
+            if (iq == 0)
             {
-                const auto* src = b.data + std::size_t(i) * b.cols;
-                auto* dst = dense.ptr() + (b.row + i) * n + b.col;
-                std::copy_n(src, b.cols, dst);
+                used_backend = backend_name;
+            }
+        });
+    }
+    else
+    {
+        for (std::size_t iq = 0; iq < jobs.size(); ++iq)
+        {
+            double defect = 0.0;
+            const std::string backend_name
+                = invert_overlap_matrix_unified(size, jobs[iq], cutoff, nproc, defect, requested);
+            defects[iq] = defect;
+            if (iq == 0)
+            {
+                used_backend = backend_name;
             }
         }
-        for (int i = 0; i < size; ++i)
-        {
-            for (int j = i; j < size; ++j)
-            {
-                const double delta = std::abs(dense(i, j) - std::conj(dense(j, i)));
-                defect = std::max(defect, delta);
-            }
-        }
-        Inverse_Matrix<Complex> inv;
-        inv.input(dense);
-        inv.cal_inverse(Inverse_Matrix<Complex>::Method::syev, cutoff);
-        auto result = inv.output();
-        for (int i = 0; i < size; ++i)
-        {
-            for (int j = i; j < size; ++j)
-            {
-                result(j, i) = std::conj(result(i, j));
-            }
-        }
-        for (const auto& b : job)
-        {
-            for (int i = 0; i < b.rows; ++i)
-            {
-                const auto* src = result.ptr() + (b.row + i) * n + b.col;
-                auto* dst = b.data + std::size_t(i) * b.cols;
-                std::copy_n(src, b.cols, dst);
-            }
-        }
-        defects[iq] = defect;
-    });
+    }
+
+    int my_rank = 0;
+#ifdef __MPI
+    if (nproc > 1)
+    {
+        MPI_Comm_rank(MPI_COMM_WORLD, &my_rank);
+    }
+#endif
+    if (my_rank == 0 && !used_backend.empty())
+    {
+        std::cout << "LibRPA auxiliary overlap (N=" << size << ", unique_q=" << jobs.size()
+                  << ") inverted with unified backend: " << used_backend << std::endl;
+    }
     for (std::size_t i = 0; i < defects.size(); ++i)
     {
-        if (defects[i] > 1e-10)
+        if (defects[i] > 1e-10 && my_rank == 0)
         {
             std::cout << "Warning: non-Hermitian auxiliary overlap at unique q " << i
                       << ", maximum defect " << defects[i] << std::endl;

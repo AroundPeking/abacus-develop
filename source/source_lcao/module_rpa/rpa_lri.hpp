@@ -32,6 +32,9 @@
 #include "source_lcao/module_rpa/module_librpa_io/librpa_stru_symmetry.h"
 #include "source_lcao/module_rpa/module_librpa_io/librpa_stru_units.h"
 #include "rpa_abfs_preorthogonalization.h"
+#ifdef __RPA_ELPA_GPU
+#include "rpa_gamma_elpa.h"
+#endif
 #include "source_basis/module_ao/elem_basis_idx_orb.h"
 #include "source_lcao/module_lr/utils/spectrum_mo.hpp"
 #include "source_estate/elecstate_lcao.h"
@@ -2356,13 +2359,34 @@ void RPA_LRI<T, Tdata>::export_overlap(const UnitCell& ucell,
         out_abfs_overlap_raw_v1(ucell, ss, index_abfs_s);
     }
 
-    // No collectives during the inverse, product or per-rank file writes.
+    bool projected = false;
+#ifdef __RPA_ELPA_GPU
+    const char* request = std::getenv("ABACUS_RPA_GAMMA_GPU");
+    if (request && std::strcmp(request, "1") == 0)
+    {
+        ModuleRI::run_local_overlap_step(nproc, [&]()
+        {
+            projected = ModuleRI::project_gamma_elpa(
+                nproc, count, this->info.shrink_LU_inv_thr, ss_q, sf_q);
+        });
+        if (projected)
+        {
+            this->runtime.log << "LibRPA Gamma overlap projected with ELPA and hipBLAS" << std::endl;
+        }
+    }
+#endif
+    if (!projected)
+    {
+        // Collective distributed inversion (LibDDLA / ELPA / ScaLAPACK) or local LAPACK fallback.
+        inverse_olp(ucell, ss_q, index_abfs_s);
+    }
+
+    // No collectives during the product or per-rank file writes.
     ModuleRI::run_local_overlap_step(nproc, [&]()
     {
-        inverse_olp(ucell, ss_q, index_abfs_s);
         const std::string prefix = this->runtime.input.rpa_outdir + filename;
         const auto format = v1 ? ModuleRI::OverlapFormat::V1 : ModuleRI::OverlapFormat::Legacy;
-        ModuleRI::write_overlap_projection(ss_q, sf_q, sf, output, prefix, format);
+        ModuleRI::write_overlap_projection(ss_q, sf_q, sf, output, prefix, format, projected);
     });
 }
 
@@ -2379,7 +2403,7 @@ void RPA_LRI<T, Tdata>::inverse_olp(const UnitCell& ucell,
         offset[i + 1] = offset[i] + index_abfs_s[ucell.iat2it[i]].count_size;
     }
 
-    ModuleRI::invert_overlaps(overlap_abfs_abfs, offset, this->info.shrink_LU_inv_thr);
+    ModuleRI::invert_overlaps(overlap_abfs_abfs, offset, this->info.shrink_LU_inv_thr, this->runtime.nproc);
     ModuleBase::timer::end("RPA_LRI", "inverse_olp");
 }
 

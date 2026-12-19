@@ -139,3 +139,37 @@ as well as later rows. A successful LibRPA reader/EXX run establishes that the
 files can be consumed; full/reduced-grid RPA or GW equivalence requires a
 separate numerical comparison. This producer check does not change LibRPA's
 archived-input regression workflow.
+
+## Optional AMD GPU projection at Gamma
+
+For large Gamma-only supercells the v1 exporter can compute the auxiliary
+projection on one AMD GPU while the SCF calculation runs on the CPU.
+Build with `-DENABLE_RPA_ELPA_GPU=ON` (default OFF), MPI, LCAO, LibRI,
+an AMD-enabled ELPA, HIP and hipBLAS. This option does not require a
+ROCm build of the rest of ABACUS. Set `ABACUS_RPA_GAMMA_GPU=1` when
+launching the job to request offload. Leave it unset to use the CPU.
+
+Offload requires one MPI rank, one active q point exactly at Gamma and
+real matrices. The CPU path handles other inputs and reduced overlaps
+with an absolute symmetry mismatch above `1e-10`. After offload starts,
+a device or solver failure stops the export. The reduced overlap and
+its eigenvectors must fit on one device together with solver workspace.
+The projection uses panels of at most 512 full-basis columns.
+
+The cutoff remains strictly greater than the largest eigenvalue times
+`shrink_lu_inv_thr`. Solver roundoff can affect eigenvalues close to that
+boundary. The file format, q weight and optional raw diagnostic are
+unchanged. Check the running log for `LibRPA Gamma overlap projected with
+ELPA and hipBLAS` to confirm the backend used.
+
+### Distributed Auxiliary Overlap Inversion (`ABACUS_RPA_OVERLAP_BACKEND`)
+
+During LibRPA auxiliary basis orthogonalization (`RPA_LRI::inverse_olp`), ABACUS supports a unified 2D BLACS distributed eigensolver backend that automatically selects real-symmetric (`double`) or complex-Hermitian (`std::complex<double>`) diagonalization per unique $\mathbf{q}$-point and avoids $O(N^2)$ host memory duplication when distributing blocks.
+
+Set `ABACUS_RPA_OVERLAP_BACKEND` to control backend selection:
+
+- `auto` (default): selects `ddla_gpu` (when built with `ENABLE_DDLA=ON` and GPUs are available), then `elpa_gpu`, `elpa_cpu`, `ddla_cpu`, `scalapack`, and finally local `lapack`.
+- `ddla_gpu` / `ddla_cpu`: distributed `ddla::pheevd` + `ddla::pgemm`.
+- `elpa_gpu` / `elpa_cpu`: distributed ELPA eigensolver + ScaLAPACK `pdgemm`/`pzgemm`.
+- `scalapack`: distributed ScaLAPACK `pdsyevd`/`pzheevd` + `pdgemm`/`pzgemm`.
+- `lapack`: local per-rank LAPACK fallback.
