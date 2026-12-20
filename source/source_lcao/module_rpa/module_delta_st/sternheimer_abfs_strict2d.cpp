@@ -5,11 +5,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <exception>
 #include <fftw3.h>
 #include <limits>
+#include <memory>
 #include <new>
 #include <stdexcept>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace
 {
@@ -301,128 +307,185 @@ void solve_sternheimer_abf_strict2d_coulomb_impl(
     }
     if (density_channels.empty()) return;
 
-    FourierFFT fft(grid, geometry.size);
-    std::vector<Complex> particular(grid.nz);
-    for (auto& channel: density_channels)
+    const std::size_t n_channels = density_channels.size();
+#ifdef _OPENMP
+    const int n_threads = std::max(
+        1, std::min(omp_get_max_threads(), static_cast<int>(n_channels)));
+#else
+    const int n_threads = 1;
+#endif
+    std::atomic<bool> has_error{false};
+    std::exception_ptr first_error;
+
+#ifdef _OPENMP
+#pragma omp parallel num_threads(n_threads) if (n_threads > 1)
+#endif
     {
-        for (std::size_t p = 0; p < geometry.nxy; ++p)
+        std::unique_ptr<FourierFFT> fft_ptr;
+        std::vector<Complex> particular;
+        try
         {
-            for (int z = 0; z < grid.nz; ++z)
+            fft_ptr = std::make_unique<FourierFFT>(grid, geometry.size);
+            particular.resize(grid.nz);
+        }
+        catch (...)
+        {
+            has_error.store(true, std::memory_order_relaxed);
+#ifdef _OPENMP
+#pragma omp critical(sternheimer_strict2d_coulomb_error)
+#endif
             {
-                const std::size_t i = p * grid.nz + z;
-                const Complex value = std::conj(phase[p]) * channel.potential_r[i];
-                if (!finite(value))
-                {
-                    throw std::overflow_error("Strict2D ABFS Coulomb overflow in density Bloch phase removal.");
-                }
-                fft.data[i][0] = value.real();
-                fft.data[i][1] = value.imag();
+                if (!first_error) first_error = std::current_exception();
             }
         }
-        fftw_execute(fft.forward);
-        for (std::size_t p = 0; p < geometry.nxy; ++p)
+
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+        for (std::size_t ch = 0; ch < n_channels; ++ch)
         {
-            const std::size_t base = p * grid.nz;
-            const double Q = wave_number[p];
-            Complex nonzero_sum{}, k_moment{};
-            for (int n = 0; n < grid.nz; ++n)
+            if (has_error.load(std::memory_order_relaxed) || !fft_ptr)
             {
-                const Complex rho(fft.data[base + n][0], fft.data[base + n][1]);
-                if (!finite(rho))
-                {
-                    throw std::overflow_error("Strict2D ABFS Coulomb overflow in forward FFT.");
-                }
-                if (zero_mode[p] && n == 0)
-                {
-                    particular[n] = Complex();
-                    continue;
-                }
-                const double norm = std::hypot(Q, kz[n]);
-                const double symbol = (ModuleBase::FOUR_PI / norm) / norm;
-                particular[n] = (rho / static_cast<double>(geometry.size)) * symbol;
-                if (!std::isfinite(symbol) || !finite(particular[n]))
-                {
-                    throw std::overflow_error("Strict2D ABFS Coulomb overflow in Galerkin particular solution.");
-                }
-                if (n != 0) nonzero_sum += particular[n];
-                k_moment += kz[n] * particular[n];
-                if (!finite(nonzero_sum) || !finite(k_moment))
-                    throw std::overflow_error("Strict2D ABFS Coulomb overflow in Galerkin boundary moments.");
+                continue;
             }
-            const Complex rho_zero(fft.data[base][0], fft.data[base][1]);
-            const Complex p_at_zero = particular[0] + nonzero_sum;
-            if (!finite(p_at_zero))
-                throw std::overflow_error("Strict2D ABFS Coulomb overflow in Galerkin boundary value.");
-            // p'(0)=i*k_moment. Combining the EXACT Fourier projections of
-            // A exp(-Qz) and B exp(-Q(L-z)) gives the real symmetric rank-two
-            // correction below. Neither exponential is sampled on the grid.
-            for (int m = 0; m < grid.nz; ++m)
+            try
             {
-                Complex potential;
-                if (zero_mode[p] && m == 0)
+                auto& channel = density_channels[ch];
+                FourierFFT& fft = *fft_ptr;
+                for (std::size_t p = 0; p < geometry.nxy; ++p)
                 {
-                    potential = -ModuleBase::TWO_PI * geometry.length * geometry.length
-                                    * rho_zero / (3.0 * static_cast<double>(geometry.size))
-                                - nonzero_sum;
+                    for (int z = 0; z < grid.nz; ++z)
+                    {
+                        const std::size_t i = p * grid.nz + z;
+                        const Complex value = std::conj(phase[p]) * channel.potential_r[i];
+                        if (!finite(value))
+                        {
+                            throw std::overflow_error("Strict2D ABFS Coulomb overflow in density Bloch phase removal.");
+                        }
+                        fft.data[i][0] = value.real();
+                        fft.data[i][1] = value.imag();
+                    }
                 }
-                else if (zero_mode[p])
+                fftw_execute(fft.forward);
+                for (std::size_t p = 0; p < geometry.nxy; ++p)
                 {
-                    const double km = kz[m];
-                    const Complex charge_term
-                        = ModuleBase::FOUR_PI * rho_zero
-                          / (static_cast<double>(geometry.size) * km * km);
-                    potential = particular[m] - charge_term + k_moment / km;
+                    const std::size_t base = p * grid.nz;
+                    const double Q = wave_number[p];
+                    Complex nonzero_sum{}, k_moment{};
+                    for (int n = 0; n < grid.nz; ++n)
+                    {
+                        const Complex rho(fft.data[base + n][0], fft.data[base + n][1]);
+                        if (!finite(rho))
+                        {
+                            throw std::overflow_error("Strict2D ABFS Coulomb overflow in forward FFT.");
+                        }
+                        if (zero_mode[p] && n == 0)
+                        {
+                            particular[n] = Complex();
+                            continue;
+                        }
+                        const double norm = std::hypot(Q, kz[n]);
+                        const double symbol = (ModuleBase::FOUR_PI / norm) / norm;
+                        particular[n] = (rho / static_cast<double>(geometry.size)) * symbol;
+                        if (!std::isfinite(symbol) || !finite(particular[n]))
+                        {
+                            throw std::overflow_error("Strict2D ABFS Coulomb overflow in Galerkin particular solution.");
+                        }
+                        if (n != 0) nonzero_sum += particular[n];
+                        k_moment += kz[n] * particular[n];
+                        if (!finite(nonzero_sum) || !finite(k_moment))
+                            throw std::overflow_error("Strict2D ABFS Coulomb overflow in Galerkin boundary moments.");
+                    }
+                    const Complex rho_zero(fft.data[base][0], fft.data[base][1]);
+                    const Complex p_at_zero = particular[0] + nonzero_sum;
+                    if (!finite(p_at_zero))
+                        throw std::overflow_error("Strict2D ABFS Coulomb overflow in Galerkin boundary value.");
+                    // p'(0)=i*k_moment. Combining the EXACT Fourier projections of
+                    // A exp(-Qz) and B exp(-Q(L-z)) gives the real symmetric rank-two
+                    // correction below. Neither exponential is sampled on the grid.
+                    for (int m = 0; m < grid.nz; ++m)
+                    {
+                        Complex potential;
+                        if (zero_mode[p] && m == 0)
+                        {
+                            potential = -ModuleBase::TWO_PI * geometry.length * geometry.length
+                                            * rho_zero / (3.0 * static_cast<double>(geometry.size))
+                                        - nonzero_sum;
+                        }
+                        else if (zero_mode[p])
+                        {
+                            const double km = kz[m];
+                            const Complex charge_term
+                                = ModuleBase::FOUR_PI * rho_zero
+                                  / (static_cast<double>(geometry.size) * km * km);
+                            potential = particular[m] - charge_term + k_moment / km;
+                        }
+                        else if (m == 0)
+                        {
+                            potential = constant_fraction[p] * particular[0] - boundary_average[p] * nonzero_sum;
+                        }
+                        else
+                        {
+                            const double norm = std::hypot(Q, kz[m]);
+                            const double q_weight = (Q / norm) * (Q / norm);
+                            const double k_weight = (kz[m] / norm) / norm;
+                            const Complex correction = q_weight * p_at_zero - k_weight * k_moment;
+                            if (!finite(correction))
+                                throw std::overflow_error("Strict2D ABFS Coulomb overflow in Galerkin boundary projection.");
+                            potential = particular[m] - boundary_average[p] * correction;
+                        }
+                        if (!finite(potential))
+                            throw std::overflow_error("Strict2D ABFS Coulomb overflow in Galerkin potential coefficients.");
+                        fft.data[base + m][0] = potential.real();
+                        fft.data[base + m][1] = potential.imag();
+                    }
                 }
-                else if (m == 0)
+                fftw_execute(fft.backward);
+                double max_abs = 0.0;
+                for (std::size_t p = 0; p < geometry.nxy; ++p)
                 {
-                    potential = constant_fraction[p] * particular[0] - boundary_average[p] * nonzero_sum;
+                    for (int z = 0; z < grid.nz; ++z)
+                    {
+                        const std::size_t i = p * grid.nz + z;
+                        const Complex periodic_value(fft.data[i][0], fft.data[i][1]);
+                        if (!finite(periodic_value))
+                        {
+                            throw std::overflow_error("Strict2D ABFS Coulomb overflow in inverse FFT.");
+                        }
+                        const Complex value = phase[p] * periodic_value;
+                        const double magnitude = std::abs(value);
+                        if (!finite(value) || !std::isfinite(magnitude))
+                        {
+                            throw std::overflow_error("Strict2D ABFS Coulomb overflow in potential Bloch phase or magnitude.");
+                        }
+                        fft.data[i][0] = value.real();
+                        fft.data[i][1] = value.imag();
+                        max_abs = std::max(max_abs, magnitude);
+                    }
                 }
-                else
+                // Validate the complete channel in the workspace before replacing its
+                // density. Earlier completed channels remain potentials on failure.
+                for (std::size_t i = 0; i < geometry.size; ++i)
                 {
-                    const double norm = std::hypot(Q, kz[m]);
-                    const double q_weight = (Q / norm) * (Q / norm);
-                    const double k_weight = (kz[m] / norm) / norm;
-                    const Complex correction = q_weight * p_at_zero - k_weight * k_moment;
-                    if (!finite(correction))
-                        throw std::overflow_error("Strict2D ABFS Coulomb overflow in Galerkin boundary projection.");
-                    potential = particular[m] - boundary_average[p] * correction;
+                    channel.potential_r[i] = Complex(fft.data[i][0], fft.data[i][1]);
                 }
-                if (!finite(potential))
-                    throw std::overflow_error("Strict2D ABFS Coulomb overflow in Galerkin potential coefficients.");
-                fft.data[base + m][0] = potential.real();
-                fft.data[base + m][1] = potential.imag();
+                channel.max_abs = max_abs;
+            }
+            catch (...)
+            {
+                has_error.store(true, std::memory_order_relaxed);
+#ifdef _OPENMP
+#pragma omp critical(sternheimer_strict2d_coulomb_error)
+#endif
+                {
+                    if (!first_error) first_error = std::current_exception();
+                }
             }
         }
-        fftw_execute(fft.backward);
-        double max_abs = 0.0;
-        for (std::size_t p = 0; p < geometry.nxy; ++p)
-        {
-            for (int z = 0; z < grid.nz; ++z)
-            {
-                const std::size_t i = p * grid.nz + z;
-                const Complex periodic_value(fft.data[i][0], fft.data[i][1]);
-                if (!finite(periodic_value))
-                {
-                    throw std::overflow_error("Strict2D ABFS Coulomb overflow in inverse FFT.");
-                }
-                const Complex value = phase[p] * periodic_value;
-                const double magnitude = std::abs(value);
-                if (!finite(value) || !std::isfinite(magnitude))
-                {
-                    throw std::overflow_error("Strict2D ABFS Coulomb overflow in potential Bloch phase or magnitude.");
-                }
-                fft.data[i][0] = value.real();
-                fft.data[i][1] = value.imag();
-                max_abs = std::max(max_abs, magnitude);
-            }
-        }
-        // Validate the complete channel in the workspace before replacing its
-        // density. Earlier completed channels remain potentials on failure.
-        for (std::size_t i = 0; i < geometry.size; ++i)
-        {
-            channel.potential_r[i] = Complex(fft.data[i][0], fft.data[i][1]);
-        }
-        channel.max_abs = max_abs;
+    }
+    if (first_error)
+    {
+        std::rethrow_exception(first_error);
     }
 }
 } // namespace
