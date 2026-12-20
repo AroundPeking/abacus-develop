@@ -113,19 +113,18 @@ std::vector<ModuleRI::SternheimerLCAOOccupiedKPoint> gather_sternheimer_lcao_occ
             record.eigenvalues.push_back(elec_state.ekb(local_k_index, ib));
             record.occupations.push_back(elec_state.wg(local_k_index, ib) / kweight);
             const int local_band = parallel_orbitals.global2local_col(ib);
-            if (local_band < 0)
+            if (local_band >= 0)
             {
-                continue;
-            }
-            for (int local_basis = 0; local_basis != psi.get_nbasis(); ++local_basis)
-            {
-                const int global_basis = parallel_orbitals.local2global_row(local_basis);
-                if (global_basis < 0 || global_basis >= nlocal)
+                for (int local_basis = 0; local_basis != psi.get_nbasis(); ++local_basis)
                 {
-                    throw std::runtime_error("Sternheimer solid LCAO global basis index is out of range.");
+                    const int global_basis = parallel_orbitals.local2global_row(local_basis);
+                    if (global_basis < 0 || global_basis >= nlocal)
+                    {
+                        throw std::runtime_error("Sternheimer solid LCAO global basis index is out of range.");
+                    }
+                    record.coefficients[static_cast<std::size_t>(ib)][static_cast<std::size_t>(global_basis)]
+                        = std::complex<double>(psi(local_k_index, local_band, local_basis));
                 }
-                record.coefficients[static_cast<std::size_t>(ib)][static_cast<std::size_t>(global_basis)]
-                    = std::complex<double>(psi(local_k_index, local_band, local_basis));
             }
 #ifdef __MPI
             MPI_Allreduce(MPI_IN_PLACE,
@@ -152,19 +151,18 @@ std::vector<ModuleRI::SternheimerLCAOOccupiedKPoint> gather_sternheimer_lcao_occ
             const std::size_t virtual_index = static_cast<std::size_t>(ib - occupied_count);
             record.unoccupied_eigenvalues.push_back(elec_state.ekb(local_k_index, ib));
             const int local_band = parallel_orbitals.global2local_col(ib);
-            if (local_band < 0)
+            if (local_band >= 0)
             {
-                continue;
-            }
-            for (int local_basis = 0; local_basis != psi.get_nbasis(); ++local_basis)
-            {
-                const int global_basis = parallel_orbitals.local2global_row(local_basis);
-                if (global_basis < 0 || global_basis >= nlocal)
+                for (int local_basis = 0; local_basis != psi.get_nbasis(); ++local_basis)
                 {
-                    throw std::runtime_error("Sternheimer solid LCAO global unoccupied basis index is out of range.");
+                    const int global_basis = parallel_orbitals.local2global_row(local_basis);
+                    if (global_basis < 0 || global_basis >= nlocal)
+                    {
+                        throw std::runtime_error("Sternheimer solid LCAO global unoccupied basis index is out of range.");
+                    }
+                    record.unoccupied_coefficients[virtual_index][static_cast<std::size_t>(global_basis)]
+                        = std::complex<double>(psi(local_k_index, local_band, local_basis));
                 }
-                record.unoccupied_coefficients[virtual_index][static_cast<std::size_t>(global_basis)]
-                    = std::complex<double>(psi(local_k_index, local_band, local_basis));
             }
 #ifdef __MPI
             MPI_Allreduce(MPI_IN_PLACE,
