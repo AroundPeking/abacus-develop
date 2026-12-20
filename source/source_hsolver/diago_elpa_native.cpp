@@ -5,6 +5,7 @@
 #include "source_base/module_external/blas_connector.h"
 #include "source_base/module_external/blacs_connector.h"
 #include "source_base/module_external/scalapack_connector.h"
+#include "source_base/omp_thread_guard.h"
 #include "source_base/timer.h"
 #include "source_base/tool_quit.h"
 #include "source_hsolver/module_genelpa/elpa_new.h"
@@ -158,7 +159,21 @@ void DiagoElpaNative<T>::diag_pool(ModuleBase::MatrixBlock<T>& h_mat,
     int success = 0;
     elpa_t handle = elpa_allocate(&success);
 #ifdef _OPENMP
+    // Threaded BLAS also reads the calling task's OpenMP limit. Small local
+    // blocks may scale poorly with the much larger team used for integrals.
+    const ModuleBase::OmpThreadGuard restore_threads;
     int num_threads = omp_get_max_threads();
+    const char* limit = std::getenv("ABACUS_ELPA_THREADS");
+    if (limit)
+    {
+        char* end = nullptr;
+        const long requested = std::strtol(limit, &end, 10);
+        if (*end == '\0' && requested > 0 && requested < num_threads)
+        {
+            num_threads = static_cast<int>(requested);
+            omp_set_num_threads(num_threads);
+        }
+    }
 #else
     int num_threads = 1;
 #endif

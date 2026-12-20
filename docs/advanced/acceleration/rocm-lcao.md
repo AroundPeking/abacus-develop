@@ -26,6 +26,13 @@ export ABACUS_ELPA_CPU=1   # native ELPA on the CPU
   the CPU in a build with AMD GPU ELPA. Grid integration and GDLA exchange
   can still use the GPU. Compare this setting with GPU diagonalization for
   the actual matrix size and MPI pool layout.
+* With OpenMP, `ABACUS_ELPA_THREADS` optionally limits the native ELPA
+  solve and BLAS calls that honor the OpenMP team size. For example, try
+  `ABACUS_ELPA_THREADS=4` when local blocks are small. The calling thread
+  recovers its previous limit after each solve. Use the same positive
+  integer on every rank. Invalid values and values above the current
+  OpenMP limit leave the team size unchanged. This option also applies to
+  native ELPA builds without ROCm.
 
 For HSE, select `exx_backend gdla_gpu` separately in a build with GDLA
 support. Compare converged energies, eigenvalues, occupations and iteration

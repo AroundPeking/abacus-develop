@@ -7,6 +7,9 @@
 
 #include "gtest/gtest.h"
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #ifdef __ELPA
 #include "source_hsolver/diago_elpa.h"
 #include "source_hsolver/diago_elpa_native.h"
@@ -167,14 +170,14 @@ class DiagoPrepare
         ModuleBase::MatrixBlock<T> s_mat;
         hmtest.matrix(h_mat, s_mat);
         hsolver::DiagoElpaNative<T> solver(nlocal, nbands, false);
-        solver.diag(h_mat, s_mat, psi, e_solver.data());
-        EXPECT_EQ(hmtest.h_local, h_local);
-        EXPECT_EQ(hmtest.s_local, s_local);
-        // A second solve must not reuse an in-place decomposition of the
-        // private overlap copy or alter the caller's matrix storage.
-        solver.diag(h_mat, s_mat, psi, e_solver.data());
-        EXPECT_EQ(hmtest.h_local, h_local);
-        EXPECT_EQ(hmtest.s_local, s_local);
+        // Neither solve may reuse the private overlap decomposition or
+        // alter the caller's matrix storage.
+        for (int repeat = 0; repeat < 2; ++repeat)
+        {
+            solver.diag(h_mat, s_mat, psi, e_solver.data());
+            EXPECT_EQ(hmtest.h_local, h_local);
+            EXPECT_EQ(hmtest.s_local, s_local);
+        }
     }
 #endif
 
@@ -419,10 +422,16 @@ class DiagoElpaNativeUpperTest : public ::testing::TestWithParam<int>
 
 TEST_P(DiagoElpaNativeUpperTest, PreservesInputsAndIgnoresLowerTriangle)
 {
-    DiagoPrepare<std::complex<double>> dp(0, 0, GetParam(), 0, "genelpa",
-                                          "H-KPoints-Si2.dat", "S-KPoints-Si2.dat");
+    DiagoPrepare<std::complex<double>> dp(
+        0, 0, GetParam(), 0, "genelpa", "H-KPoints-Si2.dat", "S-KPoints-Si2.dat");
     ASSERT_TRUE(dp.produce_HS());
+#ifdef _OPENMP
+    const int caller_threads = omp_get_max_threads();
+#endif
     dp.diago_native_with_poisoned_lower();
+#ifdef _OPENMP
+    EXPECT_EQ(omp_get_max_threads(), caller_threads);
+#endif
     if (dp.myrank == 0)
     {
         dp.diago_lapack();
