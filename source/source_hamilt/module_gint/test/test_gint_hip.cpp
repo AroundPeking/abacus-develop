@@ -65,7 +65,17 @@ int main()
             ref[k] += scale*x*x + 4*x*y + 3*y*y + 8*x*z + 10*y*z + 6*z*z;
         }
         potential(*plan, v, 0.25, hr);
-        density(*plan, dm, rho);
+        density(*plan, dm, rho, true);
+        // In LR the two orientations and both diagonal-block triangles differ.
+        double response[6] = {};
+        density(*plan, dm, response, false);
+        for (int r = 0; r < 6; ++r)
+        {
+            const double x = phi[r * pitch];
+            const double y = phi[r * pitch + 1];
+            const double z = phi[r * pitch + 2];
+            compare(response[points[r]], scale*x*x + 101*x*y + 3*y*y + 92*x*z + 82*y*z + 6*z*z);
+        }
         for (int j = 0; j < 9; ++j)
         {
             compare(hr[j], expected[j]);

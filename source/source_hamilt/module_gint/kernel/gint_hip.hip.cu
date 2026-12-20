@@ -81,10 +81,10 @@ __global__ void scatter(const Pair* pairs, const double* dense, int pitch, doubl
 
 // Match PhiOperator::phi_mul_dm for a symmetric D. BLAS reads the upper
 // triangle in column-major order, i.e. the lower triangle in row-major storage.
-__global__ void gather(const Pair* pairs, const double* dm, int pitch, double* dense)
+__global__ void gather(const Pair* pairs, const double* dm, int pitch, double* dense, bool symmetric)
 {
     const Pair p = pairs[blockIdx.x];
-    if (p.i > p.j)
+    if (symmetric && p.i > p.j)
     {
         return;
     }
@@ -93,8 +93,8 @@ __global__ void gather(const Pair* pairs, const double* dm, int pitch, double* d
     {
         const int row = k / p.nj;
         const int col = k % p.nj;
-        const int src = (p.i == p.j && row < col) ? col * p.nj + row : k;
-        const double factor = p.i == p.j ? 1.0 : 2.0;
+        const int src = (symmetric && p.i == p.j && row < col) ? col * p.nj + row : k;
+        const double factor = symmetric && p.i != p.j ? 2.0 : 1.0;
         dense[start + row * pitch + col] = factor * dm[p.offset + src];
     }
     return;
@@ -325,7 +325,7 @@ void potential(Plan& p, const double* v, double volume, double* hr)
     return;
 }
 
-void density(Plan& p, const double* dm, double* rho)
+void density(Plan& p, const double* dm, double* rho, bool symmetric)
 {
     p.check_device();
     const int ld = p.pitch;
@@ -340,7 +340,7 @@ void density(Plan& p, const double* dm, double* rho)
         const size_t start = static_cast<size_t>(b.first) * p.rows;
         const double* phi = p.phi + start * ld;
         check(hipMemset(p.dense, 0, b.size * square * sizeof(double)));
-        gather<<<b.pairs, threads>>>(p.pairs + b.pair_begin, p.blocks, ld, p.dense);
+        gather<<<b.pairs, threads>>>(p.pairs + b.pair_begin, p.blocks, ld, p.dense, symmetric);
         check(hipGetLastError());
         // rho_r = phi_r^T D phi_r is evaluated as (phi^T D)_r . phi_r with phi^T stored
         // column-major: on gfx906 this NN GEMM (rows x ld x ld) runs about 3x faster

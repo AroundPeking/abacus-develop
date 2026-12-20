@@ -16,10 +16,10 @@ export ABACUS_ELPA_CPU=1
   its current GPU. The implementation uses hipBLAS for the batched products.
   Check for `HIP Gint FP64 ready` on each rank. Unsupported grid sizes and
   insufficient memory for the initial workspace use the CPU implementation.
-  It covers `nspin 1` and `nspin 4` (spin-orbit coupling and noncollinear
-  spin), one spin component at a time. Other precisions, `nspin 2`,
-  Gamma-only calculations and force and stress kernels keep their existing
-  paths.
+  It covers multi-k `nspin 1` and `nspin 4` (spin-orbit coupling and
+  noncollinear spin), one spin component at a time. For Gamma-only
+  `nspin 2` it also supports directed transition densities. Force and
+  stress kernels and other precisions keep their existing paths.
 * `ABACUS_ELPA_CPU=1` keeps the native `ks_solver elpa` diagonalization on
   the CPU in a build with AMD GPU ELPA. Grid integration and GDLA exchange
   can still use the GPU. Compare this setting with GPU diagonalization for
@@ -31,6 +31,41 @@ counts against a matching reference. Compare the sum of both grid timers
 and the total runtime with and without the grid override, keeping the solver
 and MPI layout fixed. Include the first iteration and peak device memory
 when evaluating the cost of the orbital cache.
+
+## Gamma-point PBE0 linear response
+
+For an LCAO single point built with MPI, LibRI and `ENABLE_GDLA=ON`,
+use the following settings together with the system-specific basis, spin,
+electron count, hybrid fraction and LR window in INPUT.
+
+```text
+calculation                  scf
+esolver_type                 ks-lr
+basis_type                   lcao
+gamma_only                   1
+symmetry                     -1
+dft_functional               pbe0
+xc_kernel                    pbe0
+exx_singularity_correction   spencer
+exx_real_number              1
+exx_backend                  gdla_gpu
+```
+
+The real Gamma backend distributes atom pairs over a two-dimensional
+process grid for both KS and LR exchange. It supports `nspin 1` and
+`nspin 2` with standard screening. LR uses a zero density cutoff to
+preserve linearity for small Davidson and Z-vector directions. Check for
+both `Gamma 2D exchange backend gdla_gpu` and `LR Gamma 2D exchange backend
+gdla_gpu` at runtime. Check the `gdla_contract` and `gdla_response` timers
+when they exceed the timer reporting threshold.
+
+With `cal_force 1`, the analytical exchange derivatives still use LibRI.
+Use a Libxc build with third derivatives (KXC) for LR gradients. Stress,
+rotated auxiliary bases and multiple exchange channels are unsupported.
+The orbital grid cache is optional and requires `device gpu` and
+`ABACUS_HIP_GINT=1` for the two-spin Gamma path. It retains both image
+directions for a nonsymmetric transition density. Confirm the device has
+room for the grid and the exchange workspace together.
 
 ## HSE auxiliary integrals on ROCm
 

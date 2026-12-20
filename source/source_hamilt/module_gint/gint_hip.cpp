@@ -13,7 +13,7 @@ namespace
 {
 // Reuse the CPU basis convention, including the image translation and radial cutoff.
 // Orbital sampling and the pair lookup occur only once per grid geometry.
-void pack(const BigGrid& grid, int index, const HContainer<double>& shape, int pitch,
+void pack(const BigGrid& grid, int index, const HContainer<double>& shape, int pitch, bool directed,
           double* phi, int* points, std::vector<HipGrid::Pair>& pairs)
 {
     std::vector<int> indices;
@@ -37,7 +37,7 @@ void pack(const BigGrid& grid, int index, const HContainer<double>& shape, int p
             const auto* b = grid.get_atom(j);
             // H uses global atom order. Symmetric D uses the local order of the images.
             const bool upper = a->get_iat() <= b->get_iat();
-            if (!upper && i > j)
+            if (!directed && !upper && i > j)
             {
                 continue;
             }
@@ -84,6 +84,9 @@ std::shared_ptr<HipGrid::Plan> build_plan(GintInfo& info)
     {
         return {};
     }
+    // Gamma transition densities use both orientations. HContainer maps
+    // every periodic image onto the same zero-cell block for this geometry.
+    const bool directed = info.get_nspin() == 2;
     const int batch = HipGrid::batch_size(*plan);
     for (int first = 0; first < count; first += batch)
     {
@@ -94,7 +97,7 @@ std::shared_ptr<HipGrid::Plan> build_plan(GintInfo& info)
 #pragma omp parallel for schedule(static)
         for (int b = 0; b < n; ++b)
         {
-            pack(*grids[first + b], b, shape, pitch, phi.data() + b * rows * pitch,
+            pack(*grids[first + b], b, shape, pitch, directed, phi.data() + b * rows * pitch,
                  indices.data() + b * rows, per_grid[b]);
         }
         std::vector<HipGrid::Pair> pairs;
@@ -115,8 +118,8 @@ HipGrid::Plan* GintInfo::hip_grid()
     {
         hip_grid_checked_ = true;
         const char* enabled = std::getenv("ABACUS_HIP_GINT");
-        if (enabled && std::strcmp(enabled, "1") == 0 && use_gpu_ && (nspin_ == 1 || nspin_ == 4)
-            && !gamma_only_ && !biggrids_.empty())
+        const bool supported = gamma_only_ ? nspin_ == 2 : (nspin_ == 1 || nspin_ == 4);
+        if (enabled && std::strcmp(enabled, "1") == 0 && use_gpu_ && supported && !biggrids_.empty())
         {
             hip_grid_ = build_plan(*this);
             if (!hip_grid_)

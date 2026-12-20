@@ -22,7 +22,8 @@ void Gint_rho::cal_gint()
     case GintPrecision::fp64:
     default:
 #ifdef __ROCM
-        if ((nspin_ == 1 || nspin_ == 4) && is_dm_symm_)
+        // LR may call with one channel of a two-spin geometry.
+        if (gint_info_->get_nspin() == 2 || ((nspin_ == 1 || nspin_ == 4) && is_dm_symm_))
         {
             if (auto* grid = gint_info_->hip_grid())
             {
@@ -30,7 +31,7 @@ void Gint_rho::cal_gint()
                 dm_2d_to_gint(*gint_info_, dm_vec_, dm);
                 for (int is = 0; is < nspin_; ++is)
                 {
-                    HipGrid::density(*grid, dm[is].get_wrapper(), rho_[is]);
+                    HipGrid::density(*grid, dm[is].get_wrapper(), rho_[is], is_dm_symm_);
                 }
                 break;
             }

@@ -26,6 +26,7 @@ void upload(Plan& plan, int start, int count, const double* phi, const int* poin
             const std::vector<Pair>& pairs);
 int batch_size(const Plan& plan);
 void potential(Plan& plan, const double* v, double volume, double* hr);
-void density(Plan& plan, const double* dm, double* rho);
+// A nonsymmetric transition density needs all directed image pairs.
+void density(Plan& plan, const double* dm, double* rho, bool symmetric);
 } // namespace HipGrid
 } // namespace ModuleGint
