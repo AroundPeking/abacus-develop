@@ -28,5 +28,8 @@ int batch_size(const Plan& plan);
 void potential(Plan& plan, const double* v, double volume, double* hr);
 // A nonsymmetric transition density needs all directed image pairs.
 void density(Plan& plan, const double* dm, double* rho, bool symmetric);
+bool reserve_force(Plan& plan, int& pitch);
+void upload_force(Plan& plan, int first, int grids, const double* values, const int* owners);
+void force(Plan& plan, const double* dm, const double* v, double volume, double* result, int atoms);
 } // namespace HipGrid
 } // namespace ModuleGint

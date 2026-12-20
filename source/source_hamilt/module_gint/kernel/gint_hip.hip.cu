@@ -185,6 +185,8 @@ struct Plan
     int capacity = 0;
     int used = 0;
     hipblasHandle_t handle = nullptr;
+    double* force = nullptr;
+    std::vector<int> owners;
     double* phi = nullptr;
     double* temp = nullptr;
     double* phit = nullptr;
@@ -210,6 +212,7 @@ struct Plan
         {
             hipblasDestroy(handle);
         }
+        (void)hipFree(force);
         (void)hipFree(phi);
         (void)hipFree(temp);
         (void)hipFree(phit);
@@ -358,6 +361,99 @@ void density(Plan& p, const double* dm, double* rho, bool symmetric)
     }
     check(hipMemcpy(rho, p.mesh, p.points * sizeof(double), hipMemcpyDeviceToHost));
     return;
+}
+// Each column belongs to one atom image. Sum in grid order on the
+// host, avoiding atomics between translated images of the same atom.
+__global__ void reduce_force_columns(const double* product, const double* samples, int pitch, int rows,
+                                     size_t stride, double* out)
+{
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= pitch) return;
+    const int first = (blockIdx.y * rows) * pitch + col;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        const double* derivative = samples + (axis + 1) * stride;
+        double value = 0.;
+        for (int i = first; i < first + rows * pitch; i += pitch)
+        {
+            value += product[i] * derivative[i];
+        }
+        out[3 * (blockIdx.y * pitch + col) + axis] = 2. * value;
+    }
+}
+
+bool reserve_force(Plan& p, int& pitch)
+{
+    p.check_device();
+    if (p.force)
+    {
+        pitch = 0; // Already uploaded for this geometry.
+        return true;
+    }
+    pitch = p.pitch;
+    const size_t columns = static_cast<size_t>(pitch) * (p.points / p.rows);
+    const size_t elements = columns * (4 * p.rows + 3);
+    size_t available = 0;
+    size_t total = 0;
+    check(hipMemGetInfo(&available, &total));
+    if (elements * sizeof(double) > available / 3 || !reserve(p.force, elements)) return false;
+    p.owners.resize(columns, -1);
+    return true;
+}
+
+void upload_force(Plan& p, int first, int grids, const double* values, const int* owners)
+{
+    const size_t stride = static_cast<size_t>(p.points) * p.pitch;
+    const size_t col = static_cast<size_t>(first) * p.pitch;
+    const size_t count = static_cast<size_t>(grids) * p.pitch;
+    if (!p.force || col + count > p.owners.size()) throw std::out_of_range("HIP force grids");
+    std::copy_n(owners, count, p.owners.begin() + col);
+    for (int field = 0; field < 4; ++field)
+    {
+        check(hipMemcpy(p.force + field * stride + col * p.rows, values + field * count * p.rows,
+                        count * p.rows * sizeof(double), hipMemcpyHostToDevice));
+    }
+}
+
+void force(Plan& p, const double* dm, const double* v, double volume, double* result, int atoms)
+{
+    p.check_device();
+    const int ld = p.pitch;
+    const int panel = ld * p.rows;
+    const int square = ld * ld;
+    const size_t stride = static_cast<size_t>(p.points) * ld;
+    double* out = p.force + 4 * stride;
+    const double one = 1.;
+    const double zero = 0.;
+    check(hipMemcpy(p.blocks, dm, p.nnr * sizeof(double), hipMemcpyHostToDevice));
+    check(hipMemcpy(p.mesh, v, p.points * sizeof(double), hipMemcpyHostToDevice));
+    check(hipMemset(out, 0, 3 * p.owners.size() * sizeof(double)));
+    for (const Batch& b : p.batches)
+    {
+        const size_t start = static_cast<size_t>(b.first) * p.rows;
+        const double* phi = p.force + start * ld;
+        check(hipMemset(p.dense, 0, b.size * square * sizeof(double)));
+        gather<<<b.pairs, threads>>>(p.pairs + b.pair_begin, p.blocks, ld, p.dense, false);
+        check(hipGetLastError());
+        weight<<<b.size * p.rows, threads>>>(phi, p.mesh, p.indices + start, volume, ld, p.phit);
+        check(hipGetLastError());
+        // Row-major (V * phi) D is D^T (V * phi)^T in column-major BLAS.
+        blas_check(hipblasDgemmStridedBatched(p.handle, HIPBLAS_OP_N, HIPBLAS_OP_N, ld, p.rows, ld,
+                                              &one, p.dense, ld, square, p.phit, ld, panel,
+                                              &zero, p.temp, ld, panel, b.size));
+        reduce_force_columns<<<dim3((ld + threads - 1) / threads, b.size), threads>>>(
+            p.temp, phi, ld, p.rows, stride, out + 3 * static_cast<size_t>(b.first) * ld);
+        check(hipGetLastError());
+    }
+    std::vector<double> values(p.owners.size() * 3);
+    check(hipMemcpy(values.data(), out, values.size() * sizeof(double), hipMemcpyDeviceToHost));
+    for (size_t i = 0; i < p.owners.size(); ++i)
+    {
+        const int atom = p.owners[i];
+        if (atom < 0) continue;
+        if (atom >= atoms) throw std::out_of_range("HIP force atom index");
+        for (int axis = 0; axis < 3; ++axis) result[3 * atom + axis] += values[3 * i + axis];
+    }
 }
 } // namespace HipGrid
 } // namespace ModuleGint

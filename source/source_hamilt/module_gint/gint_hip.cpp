@@ -130,4 +130,55 @@ HipGrid::Plan* GintInfo::hip_grid()
     }
     return hip_grid_.get();
 }
+
+HipGrid::Plan* GintInfo::hip_force_grid()
+{
+    const char* request = std::getenv("ABACUS_HIP_GINT_FORCE");
+    if (!request || std::strcmp(request, "1") != 0 || !gamma_only_ || nspin_ != 2)
+    {
+        return nullptr;
+    }
+    HipGrid::Plan* plan = hip_grid();
+    int pitch = 0;
+    if (!plan || !HipGrid::reserve_force(*plan, pitch))
+    {
+        return nullptr;
+    }
+    if (pitch == 0)
+    {
+        return plan;
+    }
+    // Use exactly the same interpolation as the host force path and keep
+    // the four fields only for this geometry. The ordinary density and
+    // potential paths can continue to use their original samples.
+    const int rows = biggrids_.front()->get_mgrids_num();
+    const int batch = HipGrid::batch_size(*plan);
+    const int count = get_bgrids_num();
+    for (int first = 0; first < count; first += batch)
+    {
+        const int n = std::min(count - first, batch);
+        const size_t stride = static_cast<size_t>(n) * rows * pitch;
+        std::vector<double> values(4 * stride, 0.);
+        std::vector<int> owners(n * pitch, -1);
+#pragma omp parallel for schedule(static)
+        for (int b = 0; b < n; ++b)
+        {
+            const BigGrid& grid = *biggrids_[first + b];
+            std::vector<Vec3d> coords;
+            int col = 0;
+            for (int i = 0; i < grid.get_atoms_num(); ++i)
+            {
+                const GintAtom* atom = grid.get_atom(i);
+                grid.set_atom_relative_coords(atom, coords);
+                double* phi = values.data() + static_cast<size_t>(b) * rows * pitch + col;
+                atom->set_phi_dphi(coords, pitch, phi, phi + stride, phi + 2 * stride, phi + 3 * stride);
+                std::fill_n(owners.data() + b * pitch + col, atom->get_nw(), atom->get_iat());
+                col += atom->get_nw();
+            }
+        }
+        HipGrid::upload_force(*plan, first, n, values.data(), owners.data());
+    }
+    std::fprintf(stdout, "HIP Gint force FP64 ready: grids=%d rows=%d pitch=%d\n", count, rows, pitch);
+    return plan;
+}
 } // namespace ModuleGint

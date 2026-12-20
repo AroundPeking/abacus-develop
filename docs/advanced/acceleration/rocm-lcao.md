@@ -67,6 +67,18 @@ The orbital grid cache is optional and requires `device gpu` and
 directions for a nonsymmetric transition density. Confirm the device has
 room for the grid and the exchange workspace together.
 
+### Real Gamma force integration
+
+For two-spin FP64 calculations with `device gpu`, `ABACUS_HIP_GINT=1`
+and no stress, `ABACUS_HIP_GINT_FORCE=1` enables local-potential forces
+on the DCU. The grid plan samples orbitals and their three derivatives
+at the current geometry, then reuses the samples across applications.
+The force path accepts either one or both spin channels and uses both
+directions of a transition density. It accumulates into the supplied
+force array. Look for `HIP Gint force FP64 ready` and the `Gint hip_force`
+timer. Ranks without a suitable grid or enough free memory for the cache
+retain the CPU path. Include setup when comparing short calculations.
+
 ## HSE auxiliary integrals on ROCm
 
 A ROCm LCAO build with LibRI and hipBLAS supports two independent
