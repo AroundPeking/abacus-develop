@@ -43,6 +43,11 @@ struct SternheimerFEChi0Input
     // column-major) for occupied state n on demand, avoiding allocating channel_sources[nocc][nch][ndof].
     int num_channels_override = 0;
     std::function<void(int, std::complex<double>*)> channel_sources_band_provider;
+    // Optional raw quadrature-grid pointers for GPU-native source projection (avoids CPU
+    // project_sternheimer_fe_quadrature_values and host b_flat materialization).
+    const std::vector<double>* quad_weights_ptr = nullptr;
+    const std::vector<std::vector<std::complex<double>>>* vtilde_quad_ptr = nullptr;
+    const std::vector<std::vector<std::complex<double>>>* src_u_quad_ptr = nullptr;
     // Optional precomputed internal couplings v_{n, alpha, a} = -V_{a, n}^alpha
     // in Hartree (for isolated_ri analytic AO contraction).  Empty -> use <a_a|b_{n alpha}>.
     std::vector<std::vector<std::vector<std::complex<double>>>> channel_v_override;

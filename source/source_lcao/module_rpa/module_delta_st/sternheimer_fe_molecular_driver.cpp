@@ -1210,6 +1210,9 @@ SternheimerFEMolecularResult run_sternheimer_fe_periodic(const SternheimerFEPeri
                 }
             }
         };
+        chi0_input.quad_weights_ptr = &quad_cache.weights;
+        chi0_input.vtilde_quad_ptr = &vtilde_quad;
+        chi0_input.src_u_quad_ptr = &src_u_quad;
         chi0_input.channel_begin = input.channel_begin;
         chi0_input.channel_end = input.channel_end;
         chi0_input.frequencies = input.frequencies_ha;

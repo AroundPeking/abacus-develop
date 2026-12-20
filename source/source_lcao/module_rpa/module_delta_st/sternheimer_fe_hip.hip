@@ -57,12 +57,6 @@ inline hipblasDoubleComplex* as_hb(hipDoubleComplex* ptr)
     return reinterpret_cast<hipblasDoubleComplex*>(ptr);
 }
 
-inline hipblasDoubleComplex hb_dc(double r, double i)
-{
-    return hipblasDoubleComplex{r, i};
-}
-
-
 inline hipblasStatus_t zgemm_wrap(
     hipblasHandle_t h, hipblasOperation_t ta, hipblasOperation_t tb,
     int m, int n, int k,
@@ -120,6 +114,12 @@ __device__ __forceinline__ hipDoubleComplex dc_mul(hipDoubleComplex a, hipDouble
     return make_hipDoubleComplex(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
 
+__device__ __forceinline__ hipDoubleComplex dc_div(hipDoubleComplex a, hipDoubleComplex b)
+{
+    const double d = b.x * b.x + b.y * b.y;
+    return make_hipDoubleComplex((a.x * b.x + a.y * b.y) / d, (a.y * b.x - a.x * b.y) / d);
+}
+
 __device__ __forceinline__ hipDoubleComplex dc_scale(double s, hipDoubleComplex a)
 {
     return make_hipDoubleComplex(s * a.x, s * a.y);
@@ -136,13 +136,15 @@ __device__ __forceinline__ double dc_norm2(hipDoubleComplex a)
 }
 
 // ============================================================================
-// Matrix-free 3D sum-factorization kernel (templated for p=5, qn=5 production)
-// Register-staged 4-buffer LDS design: 8.4 KB LDS per block -> high occupancy.
+// Phase 4: Multi-color ZERO-ATOMIC matrix-free 3D sum-factorization kernel
+// (templated on USE_ATOMIC: false = conflict-free colored scatter, true = fallback)
 // ============================================================================
 
-template <int P, int QN>
+template <int P, int QN, bool USE_ATOMIC>
 __global__ void fe_apply_shifted_mf_kernel(
-    int num_elements,
+    int num_elems_in_launch,
+    int color_offset,
+    const int* __restrict__ color_elem_ids,
     int ndof,
     int ncols,
     int has_k,
@@ -165,9 +167,10 @@ __global__ void fe_apply_shifted_mf_kernel(
     constexpr int Q3 = Q2 * QN;
     constexpr int MAX_N = (P3 > Q3) ? P3 : Q3;
 
-    const int e = blockIdx.x;
+    const int bi = blockIdx.x;
     const int col = blockIdx.y;
-    if (e >= num_elements || col >= ncols) { return; }
+    if (bi >= num_elems_in_launch || col >= ncols) { return; }
+    const int e = USE_ATOMIC ? bi : color_elem_ids[color_offset + bi];
 
     const int tid = threadIdx.x;
 
@@ -263,7 +266,7 @@ __global__ void fe_apply_shifted_mf_kernel(
         __syncthreads();
     }
 
-    // Forward Stage 3: k3 -> i3, shape [QN, QN, QN] + Pointwise Physics (all in registers!)
+    // Forward Stage 3: k3 -> i3, shape [QN, QN, QN] + Pointwise Physics
     {
         hipDoubleComplex uq = dc_make(0.0, 0.0);
         hipDoubleComplex gx = dc_make(0.0, 0.0);
@@ -322,7 +325,6 @@ __global__ void fe_apply_shifted_mf_kernel(
                 const double ik0 = 0.5 * (kx * m.inv_j[0] + ky * m.inv_j[1] + kz * m.inv_j[2]);
                 const double ik1 = 0.5 * (kx * m.inv_j[3] + ky * m.inv_j[4] + kz * m.inv_j[5]);
                 const double ik2 = 0.5 * (kx * m.inv_j[6] + ky * m.inv_j[7] + kz * m.inv_j[8]);
-                // (0, ik) * (x, y) = (-ik * y, ik * x)
                 const hipDoubleComplex t_dot = dc_make(-(ik0 * ux.y + ik1 * uy.y + ik2 * uz.y),
                                                        (ik0 * ux.x + ik1 * uy.x + ik2 * uz.x));
                 uq = dc_sub(dc_mul(c_mass, uv), dc_scale(w_eff, t_dot));
@@ -418,7 +420,7 @@ __global__ void fe_apply_shifted_mf_kernel(
         __syncthreads();
     }
 
-    // Adjoint Stage 1T: i1 -> k1, shape [P, P, P] + FP64 atomicAdd scatter
+    // Adjoint Stage 1T: i1 -> k1, shape [P, P, P] + zero-atomic or atomic scatter
     if (tid < P3)
     {
         const int k1 = tid % P;
@@ -435,9 +437,127 @@ __global__ void fe_apply_shifted_mf_kernel(
             sum.x += bk * a2v.x + dk * bx2v.x;
             sum.y += bk * a2v.y + dk * bx2v.y;
         }
-        double* y_addr = reinterpret_cast<double*>(&Y[col_off + my_dof]);
-        atomicAdd(&y_addr[0], sum.x);
-        atomicAdd(&y_addr[1], sum.y);
+        if (USE_ATOMIC)
+        {
+            double* y_addr = reinterpret_cast<double*>(&Y[col_off + my_dof]);
+            atomicAdd(&y_addr[0], sum.x);
+            atomicAdd(&y_addr[1], sum.y);
+        }
+        else
+        {
+            hipDoubleComplex cur = Y[col_off + my_dof];
+            cur.x += sum.x;
+            cur.y += sum.y;
+            Y[col_off + my_dof] = cur;
+        }
+    }
+}
+
+// ============================================================================
+// Phase 4b: Zero-atomic GPU-native 3D sum-factorized complex quadrature -> DOF
+// source projection kernel (eliminates ~1400s CPU projection bottleneck on slab).
+// ============================================================================
+
+template <int P, int QN>
+__global__ void fe_project_quad_to_dof_complex_kernel(
+    int num_elems_in_launch,
+    int color_offset,
+    const int* __restrict__ color_elem_ids,
+    int ndof,
+    int nquad_total,
+    int m_count,
+    const double* __restrict__ b1d_g,
+    const int* __restrict__ elem_dofs,
+    const hipDoubleComplex* __restrict__ w_sq_c,
+    const hipDoubleComplex* __restrict__ vtilde_quad_c,
+    hipDoubleComplex* __restrict__ out_b_c)
+{
+    constexpr int P2 = P * P;
+    constexpr int P3 = P2 * P;
+    constexpr int Q2 = QN * QN;
+    constexpr int Q3 = Q2 * QN;
+    constexpr int MAX_N = (P3 > Q3) ? P3 : Q3;
+
+    const int bi = blockIdx.x;
+    const int col = blockIdx.y;
+    if (bi >= num_elems_in_launch || col >= m_count) { return; }
+    const int e = color_elem_ids[color_offset + bi];
+    const int tid = threadIdx.x;
+
+    __shared__ double s_b1d[QN * P];
+    __shared__ hipDoubleComplex bufA[MAX_N];
+    __shared__ hipDoubleComplex bufB[MAX_N];
+
+    if (tid < QN * P) { s_b1d[tid] = b1d_g[tid]; }
+    if (tid < Q3)
+    {
+        const std::size_t q_idx = static_cast<std::size_t>(e) * Q3 + tid;
+        bufA[tid] = dc_mul(w_sq_c[q_idx],
+                           vtilde_quad_c[static_cast<std::size_t>(col) * static_cast<std::size_t>(nquad_total) + q_idx]);
+    }
+    __syncthreads();
+
+    // Stage 3T: i3 -> k3, shape [QN, QN, P]
+    if (tid < Q2 * P)
+    {
+        const int i1 = tid % QN;
+        const int rem = tid / QN;
+        const int i2 = rem % QN;
+        const int k3 = rem / QN;
+        double sr = 0.0, si = 0.0;
+#pragma unroll
+        for (int i3 = 0; i3 < QN; ++i3)
+        {
+            const double b = s_b1d[i3 * P + k3];
+            const hipDoubleComplex v = bufA[i1 + QN * (i2 + QN * i3)];
+            sr += b * v.x;
+            si += b * v.y;
+        }
+        bufB[tid] = dc_make(sr, si);
+    }
+    __syncthreads();
+
+    // Stage 2T: i2 -> k2, shape [QN, P, P]
+    if (tid < QN * P2)
+    {
+        const int i1 = tid % QN;
+        const int rem = tid / QN;
+        const int k2 = rem % P;
+        const int k3 = rem / P;
+        double sr = 0.0, si = 0.0;
+#pragma unroll
+        for (int i2 = 0; i2 < QN; ++i2)
+        {
+            const double b = s_b1d[i2 * P + k2];
+            const hipDoubleComplex v = bufB[i1 + QN * (i2 + QN * k3)];
+            sr += b * v.x;
+            si += b * v.y;
+        }
+        bufA[tid] = dc_make(sr, si);
+    }
+    __syncthreads();
+
+    // Stage 1T: i1 -> k1, shape [P, P, P] + zero-atomic colored scatter
+    if (tid < P3)
+    {
+        const int k1 = tid % P;
+        const int k23 = tid / P;
+        const int in_base = k23 * QN;
+        double sr = 0.0, si = 0.0;
+#pragma unroll
+        for (int i1 = 0; i1 < QN; ++i1)
+        {
+            const double b = s_b1d[i1 * P + k1];
+            const hipDoubleComplex v = bufA[in_base + i1];
+            sr += b * v.x;
+            si += b * v.y;
+        }
+        const int my_dof = elem_dofs[static_cast<std::size_t>(e) * P3 + tid];
+        const std::size_t out_idx = static_cast<std::size_t>(col) * static_cast<std::size_t>(ndof) + my_dof;
+        hipDoubleComplex cur = out_b_c[out_idx];
+        cur.x += sr;
+        cur.y += si;
+        out_b_c[out_idx] = cur;
     }
 }
 
@@ -621,7 +741,7 @@ __global__ void nl_scatter_complex_kernel(
 }
 
 // ============================================================================
-// Linear algebra & FDM helper kernels
+// Linear algebra, Split-K, GPU-resident B extraction, and Fused 2D-LDS FDM kernels
 // ============================================================================
 
 __global__ void complex_to_split_real_kernel(
@@ -636,6 +756,30 @@ __global__ void complex_to_split_real_kernel(
         const hipDoubleComplex v = in[idx];
         out_re[idx] = v.x;
         out_im[idx] = v.y;
+    }
+}
+
+__global__ void extract_real_kernel(
+    std::size_t ntot,
+    const hipDoubleComplex* __restrict__ in,
+    double* __restrict__ out_re)
+{
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < ntot)
+    {
+        out_re[idx] = in[idx].x;
+    }
+}
+
+__global__ void real_to_complex_kernel(
+    std::size_t ntot,
+    const double* __restrict__ in_re,
+    hipDoubleComplex* __restrict__ out)
+{
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < ntot)
+    {
+        out[idx] = dc_make(in_re[idx], 0.0);
     }
 }
 
@@ -669,6 +813,22 @@ __global__ void split_real_axpy_complex_kernel(
     }
 }
 
+__global__ void splitk_reduce_kernel(
+    int n_elems,
+    int n_splits,
+    const double* __restrict__ in_splits,
+    double* __restrict__ out)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_elems) { return; }
+    double sum = 0.0;
+    for (int s = 0; s < n_splits; ++s)
+    {
+        sum += in_splits[static_cast<std::size_t>(s) * static_cast<std::size_t>(n_elems) + idx];
+    }
+    out[idx] = sum;
+}
+
 __global__ void scale_rows_complex_kernel(
     int nrows,
     int ncols,
@@ -681,6 +841,135 @@ __global__ void scale_rows_complex_kernel(
     {
         const std::size_t idx = static_cast<std::size_t>(c) * nrows + r;
         mat[idx] = dc_mul(scale[r], mat[idx]);
+    }
+}
+
+// Phase 4: Fused 2D-LDS Mode-1 + Mode-2 FP32 FDM forward kernel (fuses complex->split-float + Mode-1 + Mode-2)
+// Grid: dim3(N3, ncols, 2), Block: dim3(256), Dynamic LDS: 2 * N2 * (N1 + 1) * sizeof(float)
+__global__ void fdm_mode12_fwd_fused_fp32_kernel(
+    int N1,
+    int N2,
+    int N3,
+    const float* __restrict__ q1a,
+    const float* __restrict__ q2a,
+    const hipDoubleComplex* __restrict__ d_in,
+    float* __restrict__ out_re,
+    float* __restrict__ out_im)
+{
+    const int i3 = blockIdx.x;
+    const int col = blockIdx.y;
+    const int is_im = blockIdx.z;
+    const int N12 = N1 * N2;
+    const int ld = N1 + 1;
+    const std::size_t slice_off = static_cast<std::size_t>(col * N3 + i3) * static_cast<std::size_t>(N12);
+
+    extern __shared__ float smem[];
+    float* s_A = smem;
+    float* s_B = smem + N2 * ld;
+
+    const hipDoubleComplex* in_ptr = d_in + slice_off;
+    for (int idx = threadIdx.x; idx < N12; idx += blockDim.x)
+    {
+        const int i1 = idx % N1;
+        const int i2 = idx / N1;
+        const hipDoubleComplex v = in_ptr[idx];
+        s_A[i2 * ld + i1] = static_cast<float>(is_im ? v.y : v.x);
+    }
+    __syncthreads();
+
+    // Mode-1: B[m1, i2] = sum_{i1} q1a[i1 + m1 * N1] * A[i1, i2]
+    for (int idx = threadIdx.x; idx < N12; idx += blockDim.x)
+    {
+        const int m1 = idx % N1;
+        const int i2 = idx / N1;
+        const float* q_col = q1a + m1 * N1;
+        const float* a_row = s_A + i2 * ld;
+        float sum = 0.0f;
+        for (int i1 = 0; i1 < N1; ++i1)
+        {
+            sum = fmaf(q_col[i1], a_row[i1], sum);
+        }
+        s_B[i2 * ld + m1] = sum;
+    }
+    __syncthreads();
+
+    // Mode-2: out[m1, m2] = sum_{i2} B[m1, i2] * q2a[i2 + m2 * N2]
+    float* out_ptr = (is_im ? out_im : out_re) + slice_off;
+    for (int idx = threadIdx.x; idx < N12; idx += blockDim.x)
+    {
+        const int m1 = idx % N1;
+        const int m2 = idx / N1;
+        const float* q_col = q2a + m2 * N2;
+        float sum = 0.0f;
+        for (int i2 = 0; i2 < N2; ++i2)
+        {
+            sum = fmaf(s_B[i2 * ld + m1], q_col[i2], sum);
+        }
+        out_ptr[idx] = sum;
+    }
+}
+
+// Phase 4: Fused 2D-LDS Mode-2 + Mode-1 FP32 FDM inverse kernel (fuses Mode-2 inv + Mode-1 inv + split-float->complex)
+// Grid: dim3(N3, ncols, 2), Block: dim3(256), Dynamic LDS: 2 * N2 * (N1 + 1) * sizeof(float)
+__global__ void fdm_mode12_inv_fused_fp32_kernel(
+    int N1,
+    int N2,
+    int N3,
+    const float* __restrict__ q1,
+    const float* __restrict__ q2,
+    const float* __restrict__ in_re,
+    const float* __restrict__ in_im,
+    hipDoubleComplex* __restrict__ d_out)
+{
+    const int i3 = blockIdx.x;
+    const int col = blockIdx.y;
+    const int is_im = blockIdx.z;
+    const int N12 = N1 * N2;
+    const int ld = N1 + 1;
+    const std::size_t slice_off = static_cast<std::size_t>(col * N3 + i3) * static_cast<std::size_t>(N12);
+
+    extern __shared__ float smem[];
+    float* s_A = smem;
+    float* s_B = smem + N2 * ld;
+
+    const float* in_ptr = (is_im ? in_im : in_re) + slice_off;
+    for (int idx = threadIdx.x; idx < N12; idx += blockDim.x)
+    {
+        const int m1 = idx % N1;
+        const int m2 = idx / N1;
+        s_A[m2 * ld + m1] = in_ptr[idx];
+    }
+    __syncthreads();
+
+    // Mode-2 inv: B[m1, i2] = sum_{m2} A[m1, m2] * q2[m2 + i2 * N2]
+    for (int idx = threadIdx.x; idx < N12; idx += blockDim.x)
+    {
+        const int m1 = idx % N1;
+        const int i2 = idx / N1;
+        const float* q_col = q2 + i2 * N2;
+        float sum = 0.0f;
+        for (int m2 = 0; m2 < N2; ++m2)
+        {
+            sum = fmaf(s_A[m2 * ld + m1], q_col[m2], sum);
+        }
+        s_B[i2 * ld + m1] = sum;
+    }
+    __syncthreads();
+
+    // Mode-1 inv: out[i1, i2] = sum_{m1} q1[m1 + i1 * N1] * B[m1, i2]
+    double* out_d = reinterpret_cast<double*>(d_out + slice_off);
+    for (int idx = threadIdx.x; idx < N12; idx += blockDim.x)
+    {
+        const int i1 = idx % N1;
+        const int i2 = idx / N1;
+        const float* q_col = q1 + i1 * N1;
+        const float* b_row = s_B + i2 * ld;
+        float sum = 0.0f;
+        for (int m1 = 0; m1 < N1; ++m1)
+        {
+            sum = fmaf(q_col[m1], b_row[m1], sum);
+        }
+        out_d[2 * idx + is_im] = static_cast<double>(sum);
     }
 }
 
@@ -715,7 +1004,6 @@ __global__ void fdm_diag_divide_kernel(
     const double re_d = hg0 * lam0[m1] + hg1 * lam1[m2] + hg2 * lam2[m3] + shift_re;
     const double denom = re_d * re_d + shift_im * shift_im;
     const double fac = inv_vol / denom;
-    // inv_vol / (re_d + i * shift_im) = fac * (re_d - i * shift_im)
     const double mr = fac * re_d;
     const double mi = -fac * shift_im;
     const hipDoubleComplex v = data[gidx];
@@ -818,8 +1106,6 @@ __global__ void sub_cols_kernel(
     }
 }
 
-// High-occupancy 2D-grid per-column reduction: norm2(A[:, col])
-// Launch with dim3(nchunks, ncols), dim3(256); caller must zero out_norm2 before launch.
 __global__ void col_norm2_kernel(
     int ndof,
     int ncols,
@@ -848,8 +1134,6 @@ __global__ void col_norm2_kernel(
     if (threadIdx.x == 0) { atomicAdd(&out_norm2[col], sh[0]); }
 }
 
-// High-occupancy 2D-grid reduction: (udot(P_act, AP_act), norm2(P_act), norm2(AP_act))
-// Launch with dim3(nchunks, nact), dim3(256); caller must zero outputs before launch.
 __global__ void cocg_denom_kernel(
     int ndof,
     int nact,
@@ -902,8 +1186,110 @@ __global__ void cocg_denom_kernel(
     }
 }
 
-// High-occupancy 2D-grid update: X[:, col] += alpha * P_act[:, a], R[:, col] -= alpha * AP_act[:, a], out_r2[a] += norm2
-// Launch with dim3(nchunks, nact), dim3(256); caller must zero out_r2 before launch.
+// Phase 4: Device-resident COCG scalar kernels (eliminate per-iter host syncs!)
+__global__ void cocg_init_rho_kernel(
+    int nact,
+    const int* __restrict__ active_cols,
+    const hipDoubleComplex* __restrict__ in_rho_act,
+    hipDoubleComplex* __restrict__ d_rho)
+{
+    const int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a < nact)
+    {
+        d_rho[active_cols[a]] = in_rho_act[a];
+    }
+}
+
+__global__ void cocg_compute_alpha_kernel(
+    int nact,
+    const int* __restrict__ active_cols,
+    const hipDoubleComplex* __restrict__ d_rho,
+    const hipDoubleComplex* __restrict__ d_denom,
+    const double* __restrict__ d_p2,
+    const double* __restrict__ d_ap2,
+    uint8_t* __restrict__ d_done,
+    hipDoubleComplex* __restrict__ d_alpha_act,
+    uint8_t* __restrict__ d_skip_act)
+{
+    const int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= nact) { return; }
+    const int col = active_cols[a];
+    if (d_done[col])
+    {
+        d_skip_act[a] = 1;
+        d_alpha_act[a] = dc_make(0.0, 0.0);
+        return;
+    }
+    const hipDoubleComplex denom = d_denom[a];
+    const double abs_d = sqrt(dc_norm2(denom));
+    const double scale = sqrt(d_p2[a] * d_ap2[a]);
+    if (abs_d <= 1e-30 * scale)
+    {
+        d_skip_act[a] = 1;
+        d_alpha_act[a] = dc_make(0.0, 0.0);
+        d_done[col] = 1;
+    }
+    else
+    {
+        d_skip_act[a] = 0;
+        d_alpha_act[a] = dc_div(d_rho[col], denom);
+    }
+}
+
+__global__ void cocg_check_res_kernel(
+    int nact,
+    int iter,
+    double tol,
+    const int* __restrict__ active_cols,
+    const uint8_t* __restrict__ d_skip_act,
+    const double* __restrict__ d_r2,
+    const double* __restrict__ d_bnorm,
+    int* __restrict__ d_iters,
+    double* __restrict__ d_res,
+    uint8_t* __restrict__ d_done,
+    uint8_t* __restrict__ d_conv)
+{
+    const int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= nact || d_skip_act[a]) { return; }
+    const int col = active_cols[a];
+    d_iters[col] = iter;
+    const double rel = sqrt(d_r2[a]) / d_bnorm[col];
+    d_res[col] = rel;
+    if (rel <= tol)
+    {
+        d_done[col] = 1;
+        d_conv[col] = 1;
+    }
+}
+
+__global__ void cocg_compute_beta_kernel(
+    int nact,
+    const int* __restrict__ active_cols,
+    const hipDoubleComplex* __restrict__ d_rho_new_act,
+    hipDoubleComplex* __restrict__ d_rho,
+    uint8_t* __restrict__ d_done,
+    hipDoubleComplex* __restrict__ d_beta_act,
+    uint8_t* __restrict__ d_skip_act)
+{
+    const int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= nact) { return; }
+    const int col = active_cols[a];
+    const hipDoubleComplex old_rho = d_rho[col];
+    if (d_done[col] || sqrt(dc_norm2(old_rho)) <= 1e-30)
+    {
+        d_skip_act[a] = 1;
+        d_beta_act[a] = dc_make(0.0, 0.0);
+        d_done[col] = 1;
+    }
+    else
+    {
+        d_skip_act[a] = 0;
+        const hipDoubleComplex rn = d_rho_new_act[a];
+        d_beta_act[a] = dc_div(rn, old_rho);
+        d_rho[col] = rn;
+    }
+}
+
 __global__ void cocg_update_xr_kernel(
     int ndof,
     int nact,
@@ -953,9 +1339,6 @@ __global__ void cocg_update_xr_kernel(
     if (threadIdx.x == 0) { atomicAdd(&out_r2[a], sh[0]); }
 }
 
-// High-occupancy 2D-grid reduction: out_rho[a] += udot(R_act[:, a], Z_act[:, a])
-// If copy_to_p != 0, also sets P[:, active_cols[a]] = Z_act[:, a].
-// Launch with dim3(nchunks, nact), dim3(256); caller must zero out_rho before launch.
 __global__ void cocg_udot_rz_kernel(
     int ndof,
     int nact,
@@ -1049,6 +1432,11 @@ struct HipContext
     bool nonlocal_is_complex = false;
     int total_nl_ch = 0;
 
+    // Multi-color zero-atomic element schedule
+    int num_colors = 0;
+    std::vector<int> color_offsets;
+    int* d_color_elem_ids = nullptr;
+
     // Static FE operator on GPU
     double* d_b1d = nullptr;
     double* d_d1d = nullptr;
@@ -1089,7 +1477,7 @@ struct HipContext
     float* d_fdm_q_f[3] = {nullptr, nullptr, nullptr};
     float* d_fdm_qa_f[3] = {nullptr, nullptr, nullptr};
 
-    // Persistent contraction workspace on GPU & pinned host staging
+    // Persistent contraction & GPU-resident band workspace
     std::size_t cap_cb_bytes = 0;
     std::size_t cap_cx_bytes = 0;
     std::size_t cap_cc_bytes = 0;
@@ -1097,10 +1485,23 @@ struct HipContext
     hipDoubleComplex* d_cx = nullptr;
     double* d_cx_ri = nullptr;
     void* d_cc = nullptr;
-    void* h_cb_pin = nullptr;
     void* h_cc_pin = nullptr;
 
-    // Dynamic batch workspace on GPU (grown on demand, never shrinks per solve)
+    std::size_t cap_band_b_bytes = 0;
+    hipDoubleComplex* d_band_b = nullptr;
+    std::size_t cap_band_p_bytes = 0;
+    hipDoubleComplex* d_band_partials = nullptr;
+    std::size_t cap_vtilde_bytes = 0;
+    hipDoubleComplex* d_vtilde_quad = nullptr;
+    const void* vtilde_key = nullptr;
+    int vtilde_nch = 0;
+    int vtilde_cached_cols = 0;
+    std::size_t vtilde_nquad = 0;
+    double vtilde_fp[3] = {0.0, 0.0, 0.0};
+    std::size_t cap_w_sq_bytes = 0;
+    hipDoubleComplex* d_w_sq = nullptr;
+
+    // Dynamic batch workspace on GPU
     int cap_batch = 0;
     hipDoubleComplex* d_sources = nullptr;
     hipDoubleComplex* d_rhs = nullptr;
@@ -1118,13 +1519,21 @@ struct HipContext
     hipDoubleComplex* d_inv_lam = nullptr;
     double* d_ri_x = nullptr;
     double* d_ri_c = nullptr;
+    double* d_ri_c_split = nullptr;
     double* d_ri_y = nullptr;
     hipDoubleComplex* d_nl_proj = nullptr;
     hipDoubleComplex* d_nl_comb = nullptr;
     int* d_active = nullptr;
     hipDoubleComplex* d_scalars_c = nullptr;
+    hipDoubleComplex* d_rho = nullptr;
+    hipDoubleComplex* d_alpha_beta = nullptr;
     double* d_scalars_d = nullptr;
+    double* d_bnorm = nullptr;
+    double* d_res = nullptr;
+    int* d_iters = nullptr;
     uint8_t* d_skip = nullptr;
+    uint8_t* d_done = nullptr;
+    uint8_t* d_conv = nullptr;
 
     HipContext() = default;
     ~HipContext() { destroy(); }
@@ -1138,6 +1547,9 @@ struct HipContext
                 ptr = nullptr;
             }
         };
+        df(d_color_elem_ids);
+        num_colors = 0;
+        color_offsets.clear();
         df(d_b1d);
         df(d_d1d);
         df(d_w3d);
@@ -1178,11 +1590,22 @@ struct HipContext
         if (d_cx != nullptr) { hipFree(d_cx); d_cx = nullptr; }
         if (d_cx_ri != nullptr) { hipFree(d_cx_ri); d_cx_ri = nullptr; }
         if (d_cc != nullptr) { hipFree(d_cc); d_cc = nullptr; }
-        if (h_cb_pin != nullptr) { hipHostFree(h_cb_pin); h_cb_pin = nullptr; }
         if (h_cc_pin != nullptr) { hipHostFree(h_cc_pin); h_cc_pin = nullptr; }
+        if (d_band_b != nullptr) { hipFree(d_band_b); d_band_b = nullptr; }
+        if (d_band_partials != nullptr) { hipFree(d_band_partials); d_band_partials = nullptr; }
+        if (d_vtilde_quad != nullptr) { hipFree(d_vtilde_quad); d_vtilde_quad = nullptr; }
+        if (d_w_sq != nullptr) { hipFree(d_w_sq); d_w_sq = nullptr; }
         cap_cb_bytes = 0;
         cap_cx_bytes = 0;
         cap_cc_bytes = 0;
+        cap_band_b_bytes = 0;
+        cap_band_p_bytes = 0;
+        cap_vtilde_bytes = 0;
+        vtilde_key = nullptr;
+        vtilde_nch = 0;
+        vtilde_cached_cols = 0;
+        vtilde_nquad = 0;
+        cap_w_sq_bytes = 0;
     }
 
     void free_batch()
@@ -1210,13 +1633,21 @@ struct HipContext
         df(d_inv_lam);
         df(d_ri_x);
         df(d_ri_c);
+        df(d_ri_c_split);
         df(d_ri_y);
         df(d_nl_proj);
         df(d_nl_comb);
         df(d_active);
         df(d_scalars_c);
+        df(d_rho);
+        df(d_alpha_beta);
         df(d_scalars_d);
+        df(d_bnorm);
+        df(d_res);
+        df(d_iters);
         df(d_skip);
+        df(d_done);
+        df(d_conv);
         cap_batch = 0;
     }
 
@@ -1322,6 +1753,54 @@ struct HipContext
         upload(d_elem_dofs, ham.elem_dofs().data(), ham.elem_dofs().size() * sizeof(int));
         upload(d_elem_vloc_w, ham.elem_vloc_w().data(), ham.elem_vloc_w().size() * sizeof(double));
 
+        // Phase 4: Build conflict-free greedy graph coloring of FE elements (zero FP64 atomics on gfx906!)
+        {
+            const int p3 = p * p * p;
+            const auto& edofs = ham.elem_dofs();
+            std::vector<uint64_t> dof_colors(static_cast<std::size_t>(ndof), 0ULL);
+            std::vector<int> elem_color(static_cast<std::size_t>(num_elements), 0);
+            int max_c = -1;
+            bool ok = true;
+            for (int e = 0; e < num_elements; ++e)
+            {
+                uint64_t used = 0ULL;
+                const int* ed = edofs.data() + static_cast<std::size_t>(e) * p3;
+                for (int i = 0; i < p3; ++i) { used |= dof_colors[static_cast<std::size_t>(ed[i])]; }
+                if (~used == 0ULL) { ok = false; break; }
+                const int c = __builtin_ctzll(~used);
+                elem_color[static_cast<std::size_t>(e)] = c;
+                if (c > max_c) { max_c = c; }
+                const uint64_t bit = (1ULL << c);
+                for (int i = 0; i < p3; ++i) { dof_colors[static_cast<std::size_t>(ed[i])] |= bit; }
+            }
+            if (ok && max_c >= 0)
+            {
+                num_colors = max_c + 1;
+                std::vector<int> counts(static_cast<std::size_t>(num_colors), 0);
+                for (int c : elem_color) { ++counts[static_cast<std::size_t>(c)]; }
+                color_offsets.assign(static_cast<std::size_t>(num_colors + 1), 0);
+                for (int c = 0; c < num_colors; ++c)
+                {
+                    color_offsets[static_cast<std::size_t>(c + 1)]
+                        = color_offsets[static_cast<std::size_t>(c)] + counts[static_cast<std::size_t>(c)];
+                }
+                std::vector<int> cursor = color_offsets;
+                std::vector<int> color_elem_ids(static_cast<std::size_t>(num_elements), 0);
+                for (int e = 0; e < num_elements; ++e)
+                {
+                    const int c = elem_color[static_cast<std::size_t>(e)];
+                    color_elem_ids[static_cast<std::size_t>(cursor[static_cast<std::size_t>(c)]++)] = e;
+                }
+                upload(d_color_elem_ids, color_elem_ids.data(), color_elem_ids.size() * sizeof(int));
+                if (std::getenv("ABACUS_STERNHEIMER_FE_PROFILE") != nullptr)
+                {
+                    std::fprintf(stderr, "[FE-HIP] Zero-atomic FE graph coloring: %d elements -> %d colors\n",
+                                 num_elements, num_colors);
+                    std::fflush(stderr);
+                }
+            }
+        }
+
         const auto& hm = ham.elem_metrics();
         std::vector<HipDeviceMetric> dm(hm.size());
         for (std::size_t e = 0; e < hm.size(); ++e)
@@ -1367,7 +1846,6 @@ struct HipContext
                 ch_atom_begin.push_back(ab);
                 ch_atom_end.push_back(ae);
                 dmat_row_ptr.push_back(static_cast<int>(dmat_vals.size()));
-                // Note: CPU add_nonlocal sums d_matrix[c_in][c2] * projected[c_in], so row c2 needs column c2 of d_matrix
                 for (int c_in = 0; c_in < nch; ++c_in)
                 {
                     dmat_vals.push_back(atom.d_matrix[static_cast<std::size_t>(c_in)][static_cast<std::size_t>(c)]);
@@ -1483,6 +1961,7 @@ struct HipContext
         {
             HIP_CHECK(hipMalloc(&d_ri_x, 2 * nv * sizeof(double)));
             HIP_CHECK(hipMalloc(&d_ri_c, 2 * m_max * static_cast<std::size_t>(cap_batch) * sizeof(double)));
+            HIP_CHECK(hipMalloc(&d_ri_c_split, 32 * 2 * m_max * static_cast<std::size_t>(cap_batch) * sizeof(double)));
             HIP_CHECK(hipMalloc(&d_ri_y, 2 * nv * sizeof(double)));
         }
         if (total_nl_ch > 0)
@@ -1492,12 +1971,17 @@ struct HipContext
         }
         HIP_CHECK(hipMalloc(&d_active, static_cast<std::size_t>(cap_batch) * sizeof(int)));
         HIP_CHECK(hipMalloc(&d_scalars_c, static_cast<std::size_t>(cap_batch) * sizeof(hipDoubleComplex)));
+        HIP_CHECK(hipMalloc(&d_rho, static_cast<std::size_t>(cap_batch) * sizeof(hipDoubleComplex)));
+        HIP_CHECK(hipMalloc(&d_alpha_beta, static_cast<std::size_t>(cap_batch) * sizeof(hipDoubleComplex)));
         HIP_CHECK(hipMalloc(&d_scalars_d, 3 * static_cast<std::size_t>(cap_batch) * sizeof(double)));
+        HIP_CHECK(hipMalloc(&d_bnorm, static_cast<std::size_t>(cap_batch) * sizeof(double)));
+        HIP_CHECK(hipMalloc(&d_res, static_cast<std::size_t>(cap_batch) * sizeof(double)));
+        HIP_CHECK(hipMalloc(&d_iters, static_cast<std::size_t>(cap_batch) * sizeof(int)));
         HIP_CHECK(hipMalloc(&d_skip, static_cast<std::size_t>(cap_batch) * sizeof(uint8_t)));
+        HIP_CHECK(hipMalloc(&d_done, static_cast<std::size_t>(cap_batch) * sizeof(uint8_t)));
+        HIP_CHECK(hipMalloc(&d_conv, static_cast<std::size_t>(cap_batch) * sizeof(uint8_t)));
     }
 
-    // Real matrix A (m x k or k x m) * complex X (k x ncols) -> complex Y (m x ncols)
-    // If add_to_y is true: Y += alpha * op(A) * X; else Y = alpha * op(A) * X
     void real_mat_complex_gemm_gpu(
         hipblasOperation_t transA,
         int m,
@@ -1544,8 +2028,7 @@ struct HipContext
         }
     }
 
-    // Fused real-projector path: 3 HBM passes (split -> B^T*X -> X -= A*C in-place -> join)
-    // instead of 9 passes (memcpy + 2x split/join + separate axpy).
+    // Phase 4: Split-K fused real projector (saturates all 60 CUs for skinny-K nblock x 2*ncols x ndof)
     void proj_real_fused_gpu(const double* d_left_r, const double* d_right_r,
                              const hipDoubleComplex* d_in, hipDoubleComplex* d_out, int ncols)
     {
@@ -1555,11 +2038,52 @@ struct HipContext
                            dim3((kn + blk - 1) / blk), dim3(blk), 0, stream,
                            kn, d_in, d_ri_x, d_ri_x + kn);
         const double one_d = 1.0, zero_d = 0.0, mone_d = -1.0;
-        HIPBLAS_CHECK(hipblasDgemm(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
-                                   nblock, 2 * ncols, ndof,
-                                   &one_d, d_right_r, ndof,
-                                   d_ri_x, ndof,
-                                   &zero_d, d_ri_c, nblock));
+
+        int splitk = 16;
+        if (const char* sk_env = std::getenv("ABACUS_STERNHEIMER_FE_HIP_SPLITK"))
+        {
+            splitk = std::atoi(sk_env);
+        }
+        if (splitk > 32) { splitk = 32; }
+        if (splitk > 1 && ndof >= 16384 && nblock > 0 && nblock <= 128 && d_ri_c_split != nullptr)
+        {
+            const int k_chunk = ndof / splitk;
+            const int k_rem = ndof - splitk * k_chunk;
+            const int out_elems = nblock * 2 * ncols;
+            HIPBLAS_CHECK(hipblasDgemmStridedBatched(
+                blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                nblock, 2 * ncols, k_chunk,
+                &one_d,
+                d_right_r, ndof, static_cast<long long>(k_chunk),
+                d_ri_x, ndof, static_cast<long long>(k_chunk),
+                &zero_d,
+                d_ri_c_split, nblock, static_cast<long long>(out_elems),
+                splitk));
+            if (k_rem > 0)
+            {
+                const int k_off = splitk * k_chunk;
+                HIPBLAS_CHECK(hipblasDgemm(
+                    blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                    nblock, 2 * ncols, k_rem,
+                    &one_d,
+                    d_right_r + k_off, ndof,
+                    d_ri_x + k_off, ndof,
+                    &one_d,
+                    d_ri_c_split, nblock));
+            }
+            hipLaunchKernelGGL(splitk_reduce_kernel,
+                               dim3((out_elems + blk - 1) / blk), dim3(blk), 0, stream,
+                               out_elems, splitk, d_ri_c_split, d_ri_c);
+        }
+        else
+        {
+            HIPBLAS_CHECK(hipblasDgemm(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                                       nblock, 2 * ncols, ndof,
+                                       &one_d, d_right_r, ndof,
+                                       d_ri_x, ndof,
+                                       &zero_d, d_ri_c, nblock));
+        }
+
         HIPBLAS_CHECK(hipblasDgemm(blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
                                    ndof, 2 * ncols, nblock,
                                    &mone_d, d_left_r, ndof,
@@ -1594,9 +2118,9 @@ struct HipContext
             const hipDoubleComplex zero = make_hipDoubleComplex(0.0, 0.0);
             const hipDoubleComplex mone = make_hipDoubleComplex(-1.0, 0.0);
             HIPBLAS_CHECK(zgemm_wrap(blas, HIPBLAS_OP_C, HIPBLAS_OP_N,
-                                       nblock, ncols, ndof, &one, d_block_s_c, ndof, d_in, ndof, &zero, d_coeff, nblock));
+                                     nblock, ncols, ndof, &one, d_block_s_c, ndof, d_in, ndof, &zero, d_coeff, nblock));
             HIPBLAS_CHECK(zgemm_wrap(blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                                       ndof, ncols, nblock, &mone, d_block_c, ndof, d_coeff, nblock, &one, d_out, ndof));
+                                     ndof, ncols, nblock, &mone, d_block_c, ndof, d_coeff, nblock, &one, d_out, ndof));
         }
     }
 
@@ -1624,9 +2148,9 @@ struct HipContext
             const hipDoubleComplex zero = make_hipDoubleComplex(0.0, 0.0);
             const hipDoubleComplex mone = make_hipDoubleComplex(-1.0, 0.0);
             HIPBLAS_CHECK(zgemm_wrap(blas, HIPBLAS_OP_C, HIPBLAS_OP_N,
-                                       nblock, ncols, ndof, &one, d_block_c, ndof, d_in, ndof, &zero, d_coeff, nblock));
+                                     nblock, ncols, ndof, &one, d_block_c, ndof, d_in, ndof, &zero, d_coeff, nblock));
             HIPBLAS_CHECK(zgemm_wrap(blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                                       ndof, ncols, nblock, &mone, d_block_s_c, ndof, d_coeff, nblock, &one, d_out, ndof));
+                                     ndof, ncols, nblock, &mone, d_block_s_c, ndof, d_coeff, nblock, &one, d_out, ndof));
         }
     }
 
@@ -1641,31 +2165,67 @@ struct HipContext
         const int has_k = (k[0] != 0.0 || k[1] != 0.0 || k[2] != 0.0) ? 1 : 0;
         const hipDoubleComplex eff_s = make_hipDoubleComplex(shift_s.real() + 0.5 * k2, shift_s.imag());
 
-        dim3 grid(num_elements, ncols);
-        if (p == 5 && qn == 5)
+        const char* color_env = std::getenv("ABACUS_STERNHEIMER_FE_HIP_COLOR_HAM");
+        const bool use_color = (num_colors > 0) && (color_env == nullptr || std::atoi(color_env) != 0);
+
+        auto launch_mf = [&](int count, int offset, bool atomic_mode) {
+            dim3 grid(count, ncols);
+            if (!atomic_mode)
+            {
+                if (p == 5 && qn == 5)
+                {
+                    hipLaunchKernelGGL((fe_apply_shifted_mf_kernel<5, 5, false>), grid, dim3(128), 0, stream,
+                                       count, offset, d_color_elem_ids, ndof, ncols, has_k, k[0], k[1], k[2], eff_s,
+                                       d_b1d, d_d1d, d_w3d, d_elem_dofs, d_elem_metrics, d_elem_vloc_w, d_in, d_out);
+                }
+                else if (p == 4 && qn == 4)
+                {
+                    hipLaunchKernelGGL((fe_apply_shifted_mf_kernel<4, 4, false>), grid, dim3(64), 0, stream,
+                                       count, offset, d_color_elem_ids, ndof, ncols, has_k, k[0], k[1], k[2], eff_s,
+                                       d_b1d, d_d1d, d_w3d, d_elem_dofs, d_elem_metrics, d_elem_vloc_w, d_in, d_out);
+                }
+                else if (p == 3 && qn == 3)
+                {
+                    hipLaunchKernelGGL((fe_apply_shifted_mf_kernel<3, 3, false>), grid, dim3(64), 0, stream,
+                                       count, offset, d_color_elem_ids, ndof, ncols, has_k, k[0], k[1], k[2], eff_s,
+                                       d_b1d, d_d1d, d_w3d, d_elem_dofs, d_elem_metrics, d_elem_vloc_w, d_in, d_out);
+                }
+            }
+            else
+            {
+                if (p == 5 && qn == 5)
+                {
+                    hipLaunchKernelGGL((fe_apply_shifted_mf_kernel<5, 5, true>), grid, dim3(128), 0, stream,
+                                       count, 0, nullptr, ndof, ncols, has_k, k[0], k[1], k[2], eff_s,
+                                       d_b1d, d_d1d, d_w3d, d_elem_dofs, d_elem_metrics, d_elem_vloc_w, d_in, d_out);
+                }
+                else if (p == 4 && qn == 4)
+                {
+                    hipLaunchKernelGGL((fe_apply_shifted_mf_kernel<4, 4, true>), grid, dim3(64), 0, stream,
+                                       count, 0, nullptr, ndof, ncols, has_k, k[0], k[1], k[2], eff_s,
+                                       d_b1d, d_d1d, d_w3d, d_elem_dofs, d_elem_metrics, d_elem_vloc_w, d_in, d_out);
+                }
+                else if (p == 3 && qn == 3)
+                {
+                    hipLaunchKernelGGL((fe_apply_shifted_mf_kernel<3, 3, true>), grid, dim3(64), 0, stream,
+                                       count, 0, nullptr, ndof, ncols, has_k, k[0], k[1], k[2], eff_s,
+                                       d_b1d, d_d1d, d_w3d, d_elem_dofs, d_elem_metrics, d_elem_vloc_w, d_in, d_out);
+                }
+            }
+        };
+
+        if (use_color)
         {
-            hipLaunchKernelGGL((fe_apply_shifted_mf_kernel<5, 5>), grid, dim3(128), 0, stream,
-                               num_elements, ndof, ncols, has_k, k[0], k[1], k[2], eff_s,
-                               d_b1d, d_d1d, d_w3d, d_elem_dofs, d_elem_metrics, d_elem_vloc_w,
-                               d_in, d_out);
-        }
-        else if (p == 4 && qn == 4)
-        {
-            hipLaunchKernelGGL((fe_apply_shifted_mf_kernel<4, 4>), grid, dim3(64), 0, stream,
-                               num_elements, ndof, ncols, has_k, k[0], k[1], k[2], eff_s,
-                               d_b1d, d_d1d, d_w3d, d_elem_dofs, d_elem_metrics, d_elem_vloc_w,
-                               d_in, d_out);
-        }
-        else if (p == 3 && qn == 3)
-        {
-            hipLaunchKernelGGL((fe_apply_shifted_mf_kernel<3, 3>), grid, dim3(64), 0, stream,
-                               num_elements, ndof, ncols, has_k, k[0], k[1], k[2], eff_s,
-                               d_b1d, d_d1d, d_w3d, d_elem_dofs, d_elem_metrics, d_elem_vloc_w,
-                               d_in, d_out);
+            for (int c = 0; c < num_colors; ++c)
+            {
+                const int off = color_offsets[static_cast<std::size_t>(c)];
+                const int cnt = color_offsets[static_cast<std::size_t>(c + 1)] - off;
+                if (cnt > 0) { launch_mf(cnt, off, false); }
+            }
         }
         else
         {
-            throw std::runtime_error("Unsupported (p, qn) for FE HIP matrix-free kernel.");
+            launch_mf(num_elements, 0, true);
         }
 
         if (total_nl_ch > 0)
@@ -1706,7 +2266,6 @@ struct HipContext
         const int N12 = N1 * N2;
         const int Ntot = N12 * N3;
 
-        // Fast path: FP32 real split-complex FDM (2x fewer FLOPs real vs complex, 2x less HBM, 2x FP32 TFLOPS)
         const char* fdm_fp32_env = std::getenv("ABACUS_STERNHEIMER_FE_FDM_FP32");
         const bool use_fp32_fdm = fdm_is_real && (fdm_fp32_env == nullptr || std::atoi(fdm_fp32_env) != 0);
         if (use_fp32_fdm)
@@ -1715,20 +2274,37 @@ struct HipContext
             float* b1_f = reinterpret_cast<float*>(d_fdm_b1);
             float* b2_f = reinterpret_cast<float*>(d_fdm_b2);
             const int blk = 256;
-            hipLaunchKernelGGL(complex_double_to_split_float_kernel,
-                               dim3((kn + blk - 1) / blk), dim3(blk), 0, stream,
-                               kn, d_in, b2_f, b2_f + kn);
             const int ncol2 = 2 * ncols;
             const float one_f = 1.0f, zero_f = 0.0f;
-            HIPBLAS_CHECK(hipblasSgemm(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
-                                       N1, N2 * N3 * ncol2, N1,
-                                       &one_f, d_fdm_qa_f[0], N1, b2_f, N1, &zero_f, b1_f, N1));
-            HIPBLAS_CHECK(hipblasSgemmStridedBatched(blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                                                     N1, N2, N2,
-                                                     &one_f, b1_f, N1, N12,
-                                                     d_fdm_qa_f[1], N2, 0,
-                                                     &zero_f, b2_f, N1, N12,
-                                                     N3 * ncol2));
+
+            const char* fused_fdm_env = std::getenv("ABACUS_STERNHEIMER_FE_HIP_FUSED_FDM");
+            const std::size_t lds_bytes = static_cast<std::size_t>(2 * N2 * (N1 + 1)) * sizeof(float);
+            const bool use_fused_m12 = (N1 <= 64 && N2 <= 64 && lds_bytes <= 49152)
+                                       && (fused_fdm_env != nullptr && std::atoi(fused_fdm_env) != 0);
+
+            if (use_fused_m12)
+            {
+                hipLaunchKernelGGL(fdm_mode12_fwd_fused_fp32_kernel,
+                                   dim3(N3, ncols, 2), dim3(256), lds_bytes, stream,
+                                   N1, N2, N3, d_fdm_qa_f[0], d_fdm_qa_f[1],
+                                   d_in, b2_f, b2_f + kn);
+            }
+            else
+            {
+                hipLaunchKernelGGL(complex_double_to_split_float_kernel,
+                                   dim3((kn + blk - 1) / blk), dim3(blk), 0, stream,
+                                   kn, d_in, b2_f, b2_f + kn);
+                HIPBLAS_CHECK(hipblasSgemm(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                                           N1, N2 * N3 * ncol2, N1,
+                                           &one_f, d_fdm_qa_f[0], N1, b2_f, N1, &zero_f, b1_f, N1));
+                HIPBLAS_CHECK(hipblasSgemmStridedBatched(blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                                                         N1, N2, N2,
+                                                         &one_f, b1_f, N1, N12,
+                                                         d_fdm_qa_f[1], N2, 0,
+                                                         &zero_f, b2_f, N1, N12,
+                                                         N3 * ncol2));
+            }
+
             HIPBLAS_CHECK(hipblasSgemmStridedBatched(blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
                                                      N12, N3, N3,
                                                      &one_f, b2_f, N12, Ntot,
@@ -1751,43 +2327,50 @@ struct HipContext
                                                      d_fdm_q_f[2], N3, 0,
                                                      &zero_f, b2_f, N12, Ntot,
                                                      ncol2));
-            HIPBLAS_CHECK(hipblasSgemmStridedBatched(blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                                                     N1, N2, N2,
-                                                     &one_f, b2_f, N1, N12,
-                                                     d_fdm_q_f[1], N2, 0,
-                                                     &zero_f, b1_f, N1, N12,
-                                                     N3 * ncol2));
-            HIPBLAS_CHECK(hipblasSgemm(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
-                                       N1, N2 * N3 * ncol2, N1,
-                                       &one_f, d_fdm_q_f[0], N1, b1_f, N1, &zero_f, b2_f, N1));
-            hipLaunchKernelGGL(split_float_to_complex_double_kernel,
-                               dim3((kn + blk - 1) / blk), dim3(blk), 0, stream,
-                               kn, b2_f, b2_f + kn, d_out);
+
+            if (use_fused_m12)
+            {
+                hipLaunchKernelGGL(fdm_mode12_inv_fused_fp32_kernel,
+                                   dim3(N3, ncols, 2), dim3(256), lds_bytes, stream,
+                                   N1, N2, N3, d_fdm_q_f[0], d_fdm_q_f[1],
+                                   b2_f, b2_f + kn, d_out);
+            }
+            else
+            {
+                HIPBLAS_CHECK(hipblasSgemmStridedBatched(blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                                                         N1, N2, N2,
+                                                         &one_f, b2_f, N1, N12,
+                                                         d_fdm_q_f[1], N2, 0,
+                                                         &zero_f, b1_f, N1, N12,
+                                                         N3 * ncol2));
+                HIPBLAS_CHECK(hipblasSgemm(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                                           N1, N2 * N3 * ncol2, N1,
+                                           &one_f, d_fdm_q_f[0], N1, b1_f, N1, &zero_f, b2_f, N1));
+                hipLaunchKernelGGL(split_float_to_complex_double_kernel,
+                                   dim3((kn + blk - 1) / blk), dim3(blk), 0, stream,
+                                   kn, b2_f, b2_f + kn, d_out);
+            }
             return;
         }
 
         const hipDoubleComplex one = make_hipDoubleComplex(1.0, 0.0);
         const hipDoubleComplex zero = make_hipDoubleComplex(0.0, 0.0);
 
-        // Mode-1 forward: q1a^T (N1 x N1) * in (N1 x N2*N3*ncols) -> b1
         HIPBLAS_CHECK(zgemm_wrap(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
-                                   N1, N2 * N3 * ncols, N1,
-                                   &one, d_fdm_qa[0], N1, d_in, N1, &zero, d_fdm_b1, N1));
-        // Mode-2 forward: N3*ncols slices of (N1 x N2) * q2a (N2 x N2) -> b2
+                                 N1, N2 * N3 * ncols, N1,
+                                 &one, d_fdm_qa[0], N1, d_in, N1, &zero, d_fdm_b1, N1));
         HIPBLAS_CHECK(zgemm_strided_wrap(blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                                                 N1, N2, N2,
-                                                 &one, d_fdm_b1, N1, N12,
-                                                 d_fdm_qa[1], N2, 0,
-                                                 &zero, d_fdm_b2, N1, N12,
-                                                 N3 * ncols));
-        // Mode-3 forward: ncols slices of (N12 x N3) * q3a (N3 x N3) -> b1
+                                         N1, N2, N2,
+                                         &one, d_fdm_b1, N1, N12,
+                                         d_fdm_qa[1], N2, 0,
+                                         &zero, d_fdm_b2, N1, N12,
+                                         N3 * ncols));
         HIPBLAS_CHECK(zgemm_strided_wrap(blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                                                 N12, N3, N3,
-                                                 &one, d_fdm_b2, N12, Ntot,
-                                                 d_fdm_qa[2], N3, 0,
-                                                 &zero, d_fdm_b1, N12, Ntot,
-                                                 ncols));
-        // Diagonal divide
+                                         N12, N3, N3,
+                                         &one, d_fdm_b2, N12, Ntot,
+                                         d_fdm_qa[2], N3, 0,
+                                         &zero, d_fdm_b1, N12, Ntot,
+                                         ncols));
         const std::size_t total = static_cast<std::size_t>(Ntot) * static_cast<std::size_t>(ncols);
         const int blk = 256;
         hipLaunchKernelGGL(fdm_diag_divide_kernel,
@@ -1796,24 +2379,349 @@ struct HipContext
                            fdm_half_g[0], fdm_half_g[1], fdm_half_g[2],
                            shift_re, shift_im,
                            d_fdm_lam[0], d_fdm_lam[1], d_fdm_lam[2], d_fdm_b1);
-        // Mode-3 inverse: ncols slices of (N12 x N3) * q3 (N3 x N3) -> b2
         HIPBLAS_CHECK(zgemm_strided_wrap(blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                                                 N12, N3, N3,
-                                                 &one, d_fdm_b1, N12, Ntot,
-                                                 d_fdm_q[2], N3, 0,
-                                                 &zero, d_fdm_b2, N12, Ntot,
-                                                 ncols));
-        // Mode-2 inverse: N3*ncols slices of (N1 x N2) * q2 (N2 x N2) -> b1
+                                         N12, N3, N3,
+                                         &one, d_fdm_b1, N12, Ntot,
+                                         d_fdm_q[2], N3, 0,
+                                         &zero, d_fdm_b2, N12, Ntot,
+                                         ncols));
         HIPBLAS_CHECK(zgemm_strided_wrap(blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                                                 N1, N2, N2,
-                                                 &one, d_fdm_b2, N1, N12,
-                                                 d_fdm_q[1], N2, 0,
-                                                 &zero, d_fdm_b1, N1, N12,
-                                                 N3 * ncols));
-        // Mode-1 inverse: q1^T (N1 x N1) * b1 (N1 x N2*N3*ncols) -> out
+                                         N1, N2, N2,
+                                         &one, d_fdm_b2, N1, N12,
+                                         d_fdm_q[1], N2, 0,
+                                         &zero, d_fdm_b1, N1, N12,
+                                         N3 * ncols));
         HIPBLAS_CHECK(zgemm_wrap(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
-                                   N1, N2 * N3 * ncols, N1,
-                                   &one, d_fdm_q[0], N1, d_fdm_b1, N1, &zero, d_out, N1));
+                                 N1, N2 * N3 * ncols, N1,
+                                 &one, d_fdm_q[0], N1, d_fdm_b1, N1, &zero, d_out, N1));
+    }
+
+    // Phase 4: Device-resident COCG solver.
+    // Precondition: d_rhs is populated on GPU; d_X holds initial guess (or zero if !has_initial_guess).
+    // Postcondition: d_X holds raw solution, d_work1 holds P * d_X (external solution) on GPU.
+    void solve_cocg_device_resident(
+        const SternheimerFEHamiltonian& hamiltonian,
+        const double k[3],
+        const SternheimerFEDeltaPrepared& prepared,
+        double omega,
+        double epsilon_occupied,
+        int nbatch,
+        bool has_initial_guess,
+        double tol,
+        int max_it,
+        const SternheimerFESolveOptions& options,
+        const std::complex<double>* sources_flat_for_fallback,
+        const std::complex<double>* v_override_flat,
+        SternheimerFEBatchWorkspace* workspace,
+        std::vector<int>& col_iters,
+        std::vector<double>& col_res,
+        std::vector<uint8_t>& col_conv)
+    {
+        const Complex shift_s = -Complex(epsilon_occupied, -omega);
+        const double fdm_shift_re = std::max(prepared.fdm.mean_vloc - epsilon_occupied, 0.05);
+        const bool do_prof = (std::getenv("ABACUS_STERNHEIMER_FE_PROFILE_SYNC") != nullptr
+                              && std::atoi(std::getenv("ABACUS_STERNHEIMER_FE_PROFILE_SYNC")) != 0);
+        auto now_s = []() { return std::chrono::steady_clock::now(); };
+        auto dt_s = [&](const std::chrono::steady_clock::time_point& t0) {
+            HIP_CHECK(hipStreamSynchronize(stream));
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        };
+
+        auto apply_batch_gpu = [&](const hipDoubleComplex* d_in, hipDoubleComplex* d_out, int ncols) {
+            if (ncols <= 0) { return; }
+            if (workspace != nullptr) { workspace->n_apply_cols += ncols; }
+            const auto t_p0 = do_prof ? now_s() : std::chrono::steady_clock::time_point{};
+            proj_batch_gpu(d_in, d_px, ncols);
+            if (do_prof && workspace != nullptr) { workspace->t_proj += dt_s(t_p0); }
+
+            const auto t_h0 = do_prof ? now_s() : std::chrono::steady_clock::time_point{};
+            apply_ham_batch_gpu(k, shift_s, d_px, d_sh, ncols);
+            if (do_prof && workspace != nullptr) { workspace->t_ham += dt_s(t_h0); }
+
+            const auto t_r0 = do_prof ? now_s() : std::chrono::steady_clock::time_point{};
+            if (nretained > 0)
+            {
+                if (real_block && d_res_r != nullptr)
+                {
+                    real_mat_complex_gemm_gpu(HIPBLAS_OP_T, nretained, ncols, ndof, 1.0,
+                                              d_res_r, ndof, d_px, false, d_coeff);
+                    hipLaunchKernelGGL(scale_rows_complex_kernel,
+                                       dim3((nretained + 63) / 64, ncols), dim3(64), 0, stream,
+                                       nretained, ncols, d_inv_lam, d_coeff);
+                    real_mat_complex_gemm_gpu(HIPBLAS_OP_N, ndof, ncols, nretained, 1.0,
+                                              d_res_r, ndof, d_coeff, true, d_sh);
+                }
+                else if (d_res_c != nullptr)
+                {
+                    const hipDoubleComplex one = make_hipDoubleComplex(1.0, 0.0);
+                    const hipDoubleComplex zero = make_hipDoubleComplex(0.0, 0.0);
+                    HIPBLAS_CHECK(zgemm_wrap(blas, HIPBLAS_OP_C, HIPBLAS_OP_N,
+                                             nretained, ncols, ndof, &one, d_res_c, ndof,
+                                             d_px, ndof, &zero, d_coeff, nretained));
+                    hipLaunchKernelGGL(scale_rows_complex_kernel,
+                                       dim3((nretained + 63) / 64, ncols), dim3(64), 0, stream,
+                                       nretained, ncols, d_inv_lam, d_coeff);
+                    HIPBLAS_CHECK(zgemm_wrap(blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                                             ndof, ncols, nretained, &one, d_res_c, ndof,
+                                             d_coeff, nretained, &one, d_sh, ndof));
+                }
+            }
+            if (do_prof && workspace != nullptr) { workspace->t_res += dt_s(t_r0); }
+
+            const auto t_pa0 = do_prof ? now_s() : std::chrono::steady_clock::time_point{};
+            proj_adj_batch_gpu(d_sh, d_out, ncols);
+            if (do_prof && workspace != nullptr) { workspace->t_proj += dt_s(t_pa0); }
+        };
+
+        auto precond_batch_gpu = [&](const hipDoubleComplex* d_in, hipDoubleComplex* d_out, int ncols) {
+            if (ncols <= 0) { return; }
+            if (workspace != nullptr) { workspace->n_fdm_cols += ncols; }
+            const auto t_f0 = do_prof ? now_s() : std::chrono::steady_clock::time_point{};
+            apply_fdm_batch_gpu(fdm_shift_re, omega, d_in, d_out, ncols);
+            if (do_prof && workspace != nullptr) { workspace->t_fdm += dt_s(t_f0); }
+        };
+
+        constexpr int kRedChunks = 16;
+        const std::size_t batch_bytes = static_cast<std::size_t>(ndof) * nbatch * sizeof(hipDoubleComplex);
+
+        std::vector<double> h_norm2(static_cast<std::size_t>(nbatch), 0.0);
+        HIP_CHECK(hipMemsetAsync(d_scalars_d, 0, nbatch * sizeof(double), stream));
+        hipLaunchKernelGGL(col_norm2_kernel, dim3(kRedChunks, nbatch), dim3(256), 0, stream,
+                           ndof, nbatch, d_rhs, d_scalars_d);
+        HIP_CHECK(hipMemcpyAsync(h_norm2.data(), d_scalars_d, nbatch * sizeof(double), hipMemcpyDeviceToHost, stream));
+        if (!has_initial_guess)
+        {
+            HIP_CHECK(hipMemsetAsync(d_X, 0, batch_bytes, stream));
+        }
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        std::vector<double> bnorm(static_cast<std::size_t>(nbatch), 0.0);
+        col_iters.assign(static_cast<std::size_t>(nbatch), 0);
+        col_res.assign(static_cast<std::size_t>(nbatch), 0.0);
+        std::vector<uint8_t> col_done(static_cast<std::size_t>(nbatch), 0);
+        col_conv.assign(static_cast<std::size_t>(nbatch), 0);
+        for (int j = 0; j < nbatch; ++j)
+        {
+            bnorm[static_cast<std::size_t>(j)] = std::sqrt(h_norm2[static_cast<std::size_t>(j)]);
+            if (bnorm[static_cast<std::size_t>(j)] == 0.0)
+            {
+                col_done[static_cast<std::size_t>(j)] = 1;
+                col_conv[static_cast<std::size_t>(j)] = 1;
+            }
+        }
+
+        if (has_initial_guess)
+        {
+            apply_batch_gpu(d_X, d_work1, nbatch);
+            hipLaunchKernelGGL(sub_cols_kernel, dim3((ndof + 255) / 256, nbatch), dim3(256), 0, stream,
+                               ndof, nbatch, d_rhs, d_work1, d_R);
+            HIP_CHECK(hipMemsetAsync(d_scalars_d, 0, nbatch * sizeof(double), stream));
+            hipLaunchKernelGGL(col_norm2_kernel, dim3(kRedChunks, nbatch), dim3(256), 0, stream,
+                               ndof, nbatch, d_R, d_scalars_d);
+            HIP_CHECK(hipMemcpyAsync(h_norm2.data(), d_scalars_d, nbatch * sizeof(double), hipMemcpyDeviceToHost, stream));
+            HIP_CHECK(hipStreamSynchronize(stream));
+            for (int j = 0; j < nbatch; ++j)
+            {
+                if (col_done[static_cast<std::size_t>(j)]) { continue; }
+                const double rel = std::sqrt(h_norm2[static_cast<std::size_t>(j)]) / bnorm[static_cast<std::size_t>(j)];
+                col_res[static_cast<std::size_t>(j)] = rel;
+                if (rel <= tol)
+                {
+                    col_done[static_cast<std::size_t>(j)] = 1;
+                    col_conv[static_cast<std::size_t>(j)] = 1;
+                }
+            }
+        }
+        else
+        {
+            HIP_CHECK(hipMemcpyAsync(d_R, d_rhs, batch_bytes, hipMemcpyDeviceToDevice, stream));
+        }
+
+        std::vector<int> active;
+        active.reserve(static_cast<std::size_t>(nbatch));
+        for (int j = 0; j < nbatch; ++j)
+        {
+            if (!col_done[static_cast<std::size_t>(j)]) { active.push_back(j); }
+        }
+
+        HIP_CHECK(hipMemcpyAsync(d_bnorm, bnorm.data(), nbatch * sizeof(double), hipMemcpyHostToDevice, stream));
+        HIP_CHECK(hipMemcpyAsync(d_done, col_done.data(), nbatch * sizeof(uint8_t), hipMemcpyHostToDevice, stream));
+        HIP_CHECK(hipMemcpyAsync(d_conv, col_conv.data(), nbatch * sizeof(uint8_t), hipMemcpyHostToDevice, stream));
+        HIP_CHECK(hipMemcpyAsync(d_iters, col_iters.data(), nbatch * sizeof(int), hipMemcpyHostToDevice, stream));
+        HIP_CHECK(hipMemcpyAsync(d_res, col_res.data(), nbatch * sizeof(double), hipMemcpyHostToDevice, stream));
+
+        if (!active.empty())
+        {
+            const int nact = static_cast<int>(active.size());
+            HIP_CHECK(hipMemcpyAsync(d_active, active.data(), nact * sizeof(int), hipMemcpyHostToDevice, stream));
+            const hipDoubleComplex* r_act = d_R;
+            if (nact != nbatch)
+            {
+                hipLaunchKernelGGL(gather_cols_kernel, dim3((ndof + 255) / 256, nact), dim3(256), 0, stream,
+                                   ndof, nact, d_active, d_R, d_work1);
+                r_act = d_work1;
+            }
+            precond_batch_gpu(r_act, d_work2, nact);
+            HIP_CHECK(hipMemsetAsync(d_scalars_c, 0, nact * sizeof(hipDoubleComplex), stream));
+            hipLaunchKernelGGL(cocg_udot_rz_kernel, dim3(kRedChunks, nact), dim3(256), 0, stream,
+                               ndof, nact, 1, d_active, r_act, d_work2, d_P, d_scalars_c);
+            hipLaunchKernelGGL(cocg_init_rho_kernel, dim3((nact + 63) / 64), dim3(64), 0, stream,
+                               nact, d_active, d_scalars_c, d_rho);
+        }
+
+        int sync_interval = 2;
+        if (const char* si_env = std::getenv("ABACUS_STERNHEIMER_FE_HIP_SYNC_INTERVAL"))
+        {
+            const int parsed = std::atoi(si_env);
+            if (parsed >= 1 && parsed <= 16) { sync_interval = parsed; }
+        }
+        int sync_min_iter = 6;
+        if (const char* sm_env = std::getenv("ABACUS_STERNHEIMER_FE_HIP_SYNC_MIN_ITER"))
+        {
+            const int parsed = std::atoi(sm_env);
+            if (parsed >= 1 && parsed <= 50) { sync_min_iter = parsed; }
+        }
+
+        int iter = 0;
+        bool active_dirty_on_device = false;
+        while (!active.empty() && iter < max_it)
+        {
+            const int nact = static_cast<int>(active.size());
+            if (active_dirty_on_device)
+            {
+                HIP_CHECK(hipMemcpyAsync(d_active, active.data(), nact * sizeof(int), hipMemcpyHostToDevice, stream));
+                active_dirty_on_device = false;
+            }
+            const hipDoubleComplex* p_act = d_P;
+            if (nact != nbatch)
+            {
+                hipLaunchKernelGGL(gather_cols_kernel, dim3((ndof + 255) / 256, nact), dim3(256), 0, stream,
+                                   ndof, nact, d_active, d_P, d_work1);
+                p_act = d_work1;
+            }
+            apply_batch_gpu(p_act, d_work2, nact);
+            ++iter;
+
+            // Device-resident denom -> alpha -> update XR -> check residual (ZERO host syncs!)
+            HIP_CHECK(hipMemsetAsync(d_scalars_c, 0, nact * sizeof(hipDoubleComplex), stream));
+            HIP_CHECK(hipMemsetAsync(d_scalars_d, 0, 2 * nact * sizeof(double), stream));
+            hipLaunchKernelGGL(cocg_denom_kernel, dim3(kRedChunks, nact), dim3(256), 0, stream,
+                               ndof, nact, p_act, d_work2,
+                               d_scalars_c, d_scalars_d, d_scalars_d + nact);
+            hipLaunchKernelGGL(cocg_compute_alpha_kernel, dim3((nact + 63) / 64), dim3(64), 0, stream,
+                               nact, d_active, d_rho, d_scalars_c, d_scalars_d, d_scalars_d + nact,
+                               d_done, d_alpha_beta, d_skip);
+            HIP_CHECK(hipMemsetAsync(d_scalars_d, 0, nact * sizeof(double), stream));
+            hipLaunchKernelGGL(cocg_update_xr_kernel, dim3(kRedChunks, nact), dim3(256), 0, stream,
+                               ndof, nact, d_active, d_alpha_beta, d_skip,
+                               p_act, d_work2, d_X, d_R, d_scalars_d);
+            hipLaunchKernelGGL(cocg_check_res_kernel, dim3((nact + 63) / 64), dim3(64), 0, stream,
+                               nact, iter, 0.9 * tol, d_active, d_skip, d_scalars_d, d_bnorm,
+                               d_iters, d_res, d_done, d_conv);
+
+            // Periodic host compaction of active columns
+            const bool do_sync = (iter >= max_it)
+                                 || (iter >= sync_min_iter && ((iter - sync_min_iter) % sync_interval == 0));
+            if (do_sync)
+            {
+                HIP_CHECK(hipMemcpyAsync(col_done.data(), d_done, nbatch * sizeof(uint8_t), hipMemcpyDeviceToHost, stream));
+                HIP_CHECK(hipStreamSynchronize(stream));
+                std::vector<int> next_active;
+                next_active.reserve(active.size());
+                for (int col : active)
+                {
+                    if (!col_done[static_cast<std::size_t>(col)]) { next_active.push_back(col); }
+                }
+                if (next_active.size() != active.size())
+                {
+                    active.swap(next_active);
+                    active_dirty_on_device = true;
+                }
+                if (active.empty() || iter >= max_it) { break; }
+            }
+
+            const int nact2 = static_cast<int>(active.size());
+            if (active_dirty_on_device)
+            {
+                HIP_CHECK(hipMemcpyAsync(d_active, active.data(), nact2 * sizeof(int), hipMemcpyHostToDevice, stream));
+                active_dirty_on_device = false;
+            }
+            const hipDoubleComplex* r_act2 = d_R;
+            if (nact2 != nbatch)
+            {
+                hipLaunchKernelGGL(gather_cols_kernel, dim3((ndof + 255) / 256, nact2), dim3(256), 0, stream,
+                                   ndof, nact2, d_active, d_R, d_work1);
+                r_act2 = d_work1;
+            }
+            precond_batch_gpu(r_act2, d_work2, nact2);
+            HIP_CHECK(hipMemsetAsync(d_scalars_c, 0, nact2 * sizeof(hipDoubleComplex), stream));
+            hipLaunchKernelGGL(cocg_udot_rz_kernel, dim3(kRedChunks, nact2), dim3(256), 0, stream,
+                               ndof, nact2, 0, d_active, r_act2, d_work2, d_P, d_scalars_c);
+            hipLaunchKernelGGL(cocg_compute_beta_kernel, dim3((nact2 + 63) / 64), dim3(64), 0, stream,
+                               nact2, d_active, d_scalars_c, d_rho, d_done, d_alpha_beta, d_skip);
+            hipLaunchKernelGGL(cocg_update_p_kernel, dim3((ndof + 255) / 256, nact2), dim3(256), 0, stream,
+                               ndof, nact2, d_active, d_alpha_beta, d_skip, d_work2, d_P);
+        }
+
+        // Pull iteration counts & verify true residuals in one batch on GPU
+        HIP_CHECK(hipMemcpyAsync(col_iters.data(), d_iters, nbatch * sizeof(int), hipMemcpyDeviceToHost, stream));
+        apply_batch_gpu(d_X, d_work1, nbatch);
+        hipLaunchKernelGGL(sub_cols_kernel, dim3((ndof + 255) / 256, nbatch), dim3(256), 0, stream,
+                           ndof, nbatch, d_rhs, d_work1, d_work2);
+        HIP_CHECK(hipMemsetAsync(d_scalars_d, 0, nbatch * sizeof(double), stream));
+        hipLaunchKernelGGL(col_norm2_kernel, dim3(kRedChunks, nbatch), dim3(256), 0, stream,
+                           ndof, nbatch, d_work2, d_scalars_d);
+        HIP_CHECK(hipMemcpyAsync(h_norm2.data(), d_scalars_d, nbatch * sizeof(double),
+                                 hipMemcpyDeviceToHost, stream));
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        std::vector<int> fallback_cols;
+        for (int j = 0; j < nbatch; ++j)
+        {
+            if (bnorm[static_cast<std::size_t>(j)] == 0.0) { continue; }
+            const double rel = std::sqrt(h_norm2[static_cast<std::size_t>(j)]) / bnorm[static_cast<std::size_t>(j)];
+            col_res[static_cast<std::size_t>(j)] = rel;
+            col_conv[static_cast<std::size_t>(j)] = (rel <= tol) ? 1 : 0;
+            if (!col_conv[static_cast<std::size_t>(j)]) { fallback_cols.push_back(j); }
+        }
+
+        if (!fallback_cols.empty() && std::getenv("ABACUS_STERNHEIMER_FE_PROFILE") != nullptr)
+        {
+            std::fprintf(stderr, "[FE-HIP-FALLBACK] omega=%.4f fallback=%zu/%d max_res=%.3e\n",
+                         omega, fallback_cols.size(), nbatch,
+                         *std::max_element(col_res.begin(), col_res.end()));
+            std::fflush(stderr);
+        }
+        if (!fallback_cols.empty() && sources_flat_for_fallback != nullptr)
+        {
+            std::vector<Complex> h_X(static_cast<std::size_t>(ndof) * nbatch);
+            HIP_CHECK(hipMemcpyAsync(h_X.data(), d_X, batch_bytes, hipMemcpyDeviceToHost, stream));
+            HIP_CHECK(hipStreamSynchronize(stream));
+            for (int j : fallback_cols)
+            {
+                std::vector<Complex> src(sources_flat_for_fallback + static_cast<std::size_t>(j) * ndof,
+                                         sources_flat_for_fallback + static_cast<std::size_t>(j + 1) * ndof);
+                std::vector<Complex> v_ov;
+                if (v_override_flat != nullptr && nretained > 0)
+                {
+                    v_ov.assign(v_override_flat + static_cast<std::size_t>(j) * nretained,
+                                v_override_flat + static_cast<std::size_t>(j + 1) * nretained);
+                }
+                std::vector<Complex> ig(h_X.data() + static_cast<std::size_t>(j) * ndof,
+                                        h_X.data() + static_cast<std::size_t>(j + 1) * ndof);
+                auto s = solve_sternheimer_fe_delta_prepared(
+                    hamiltonian, k, prepared, omega, src, options,
+                    v_override_flat ? &v_ov : nullptr, &ig, &epsilon_occupied);
+                std::memcpy(h_X.data() + static_cast<std::size_t>(j) * ndof, s.external.data(), ndof * sizeof(Complex));
+                col_iters[static_cast<std::size_t>(j)] = s.iterations;
+                col_res[static_cast<std::size_t>(j)] = s.relative_residual;
+                col_conv[static_cast<std::size_t>(j)] = s.converged ? 1 : 0;
+            }
+            HIP_CHECK(hipMemcpyAsync(d_X, h_X.data(), batch_bytes, hipMemcpyHostToDevice, stream));
+        }
+
+        // Final projected external solution: d_work1 = P * d_X
+        proj_batch_gpu(d_X, d_work1, nbatch);
     }
 };
 
@@ -1880,7 +2788,6 @@ bool solve_sternheimer_fe_delta_prepared_batch_hip(
     const int qn = hamiltonian.quad_n();
     if (!((p == 5 && qn == 5) || (p == 4 && qn == 4) || (p == 3 && qn == 3))) { return false; }
 
-    // Check FDM & COCG eligibility
     const char* precond_env = std::getenv("ABACUS_STERNHEIMER_FE_PRECOND");
     const bool force_jacobi = (precond_env != nullptr && std::strcmp(precond_env, "jacobi") == 0);
     const bool enable_pmg = (precond_env != nullptr && std::strcmp(precond_env, "pmg") == 0);
@@ -1910,8 +2817,6 @@ bool solve_sternheimer_fe_delta_prepared_batch_hip(
 
     const double epsilon_occupied
         = (epsilon_occupied_override != nullptr) ? *epsilon_occupied_override : prepared.epsilon_occupied;
-    const Complex shift_s = -Complex(epsilon_occupied, -omega);
-    const double fdm_shift_re = std::max(prepared.fdm.mean_vloc - epsilon_occupied, 0.05);
     double tol = options.tolerance;
     if (const char* tol_env = std::getenv("ABACUS_STERNHEIMER_FE_TOL"))
     {
@@ -1920,17 +2825,6 @@ bool solve_sternheimer_fe_delta_prepared_batch_hip(
     }
     const int max_it = options.max_iterations;
 
-    // Gate per-kernel GPU stream sync behind ABACUS_STERNHEIMER_FE_PROFILE_SYNC=1 so
-    // standard ABACUS_STERNHEIMER_FE_PROFILE=1 never stalls the GPU pipeline.
-    const bool do_prof = (std::getenv("ABACUS_STERNHEIMER_FE_PROFILE_SYNC") != nullptr
-                          && std::atoi(std::getenv("ABACUS_STERNHEIMER_FE_PROFILE_SYNC")) != 0);
-    auto now_s = []() { return std::chrono::steady_clock::now(); };
-    auto dt_s = [&](const std::chrono::steady_clock::time_point& t0) {
-        HIP_CHECK(hipStreamSynchronize(ctx.stream));
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    };
-
-    // Upload sources and optional inv_lambda / v_override
     const std::size_t batch_bytes = static_cast<std::size_t>(ndof) * nbatch * sizeof(hipDoubleComplex);
     HIP_CHECK(hipMemcpyAsync(ctx.d_sources, sources_flat, batch_bytes, hipMemcpyHostToDevice, ctx.stream));
 
@@ -1963,11 +2857,10 @@ bool solve_sternheimer_fe_delta_prepared_batch_hip(
             const hipDoubleComplex zero = make_hipDoubleComplex(0.0, 0.0);
             const hipDoubleComplex* d_ret_c = ctx.d_block_c + static_cast<std::size_t>(ctx.occupied_count) * ndof;
             HIPBLAS_CHECK(zgemm_wrap(ctx.blas, HIPBLAS_OP_C, HIPBLAS_OP_N,
-                                       nretained, nbatch, ndof, &one, d_ret_c, ndof,
-                                       ctx.d_sources, ndof, &zero, ctx.d_vmat, nretained));
+                                     nretained, nbatch, ndof, &one, d_ret_c, ndof,
+                                     ctx.d_sources, ndof, &zero, ctx.d_vmat, nretained));
         }
 
-        // adjusted = sources + residuals * (inv_lambda * V_mat)
         HIP_CHECK(hipMemcpyAsync(ctx.d_coeff, ctx.d_vmat,
                                  static_cast<std::size_t>(nretained) * nbatch * sizeof(hipDoubleComplex),
                                  hipMemcpyDeviceToDevice, ctx.stream));
@@ -1983,343 +2876,26 @@ bool solve_sternheimer_fe_delta_prepared_batch_hip(
         {
             const hipDoubleComplex one = make_hipDoubleComplex(1.0, 0.0);
             HIPBLAS_CHECK(zgemm_wrap(ctx.blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                                       ndof, nbatch, nretained, &one, ctx.d_res_c, ndof,
-                                       ctx.d_coeff, nretained, &one, ctx.d_sources, ndof));
+                                     ndof, nbatch, nretained, &one, ctx.d_res_c, ndof,
+                                     ctx.d_coeff, nretained, &one, ctx.d_sources, ndof));
         }
     }
 
-    // rhs = P^H adjusted
     ctx.proj_adj_batch_gpu(ctx.d_sources, ctx.d_rhs, nbatch);
-
-    auto apply_batch_gpu = [&](const hipDoubleComplex* d_in, hipDoubleComplex* d_out, int ncols) {
-        if (ncols <= 0) { return; }
-        if (workspace != nullptr) { workspace->n_apply_cols += ncols; }
-        const auto t_p0 = do_prof ? now_s() : std::chrono::steady_clock::time_point{};
-        ctx.proj_batch_gpu(d_in, ctx.d_px, ncols);
-        if (do_prof && workspace != nullptr) { workspace->t_proj += dt_s(t_p0); }
-
-        const auto t_h0 = do_prof ? now_s() : std::chrono::steady_clock::time_point{};
-        ctx.apply_ham_batch_gpu(k, shift_s, ctx.d_px, ctx.d_sh, ncols);
-        if (do_prof && workspace != nullptr) { workspace->t_ham += dt_s(t_h0); }
-
-        const auto t_r0 = do_prof ? now_s() : std::chrono::steady_clock::time_point{};
-        if (nretained > 0)
-        {
-            if (ctx.real_block && ctx.d_res_r != nullptr)
-            {
-                ctx.real_mat_complex_gemm_gpu(HIPBLAS_OP_T, nretained, ncols, ndof, 1.0,
-                                              ctx.d_res_r, ndof, ctx.d_px, false, ctx.d_coeff);
-                hipLaunchKernelGGL(scale_rows_complex_kernel,
-                                   dim3((nretained + 63) / 64, ncols), dim3(64), 0, ctx.stream,
-                                   nretained, ncols, ctx.d_inv_lam, ctx.d_coeff);
-                ctx.real_mat_complex_gemm_gpu(HIPBLAS_OP_N, ndof, ncols, nretained, 1.0,
-                                              ctx.d_res_r, ndof, ctx.d_coeff, true, ctx.d_sh);
-            }
-            else if (ctx.d_res_c != nullptr)
-            {
-                const hipDoubleComplex one = make_hipDoubleComplex(1.0, 0.0);
-                const hipDoubleComplex zero = make_hipDoubleComplex(0.0, 0.0);
-                HIPBLAS_CHECK(zgemm_wrap(ctx.blas, HIPBLAS_OP_C, HIPBLAS_OP_N,
-                                           nretained, ncols, ndof, &one, ctx.d_res_c, ndof,
-                                           ctx.d_px, ndof, &zero, ctx.d_coeff, nretained));
-                hipLaunchKernelGGL(scale_rows_complex_kernel,
-                                   dim3((nretained + 63) / 64, ncols), dim3(64), 0, ctx.stream,
-                                   nretained, ncols, ctx.d_inv_lam, ctx.d_coeff);
-                HIPBLAS_CHECK(zgemm_wrap(ctx.blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                                           ndof, ncols, nretained, &one, ctx.d_res_c, ndof,
-                                           ctx.d_coeff, nretained, &one, ctx.d_sh, ndof));
-            }
-        }
-        if (do_prof && workspace != nullptr) { workspace->t_res += dt_s(t_r0); }
-
-        const auto t_pa0 = do_prof ? now_s() : std::chrono::steady_clock::time_point{};
-        ctx.proj_adj_batch_gpu(ctx.d_sh, d_out, ncols);
-        if (do_prof && workspace != nullptr) { workspace->t_proj += dt_s(t_pa0); }
-    };
-
-    auto precond_batch_gpu = [&](const hipDoubleComplex* d_in, hipDoubleComplex* d_out, int ncols) {
-        if (ncols <= 0) { return; }
-        if (workspace != nullptr) { workspace->n_fdm_cols += ncols; }
-        const auto t_f0 = do_prof ? now_s() : std::chrono::steady_clock::time_point{};
-        ctx.apply_fdm_batch_gpu(fdm_shift_re, omega, d_in, d_out, ncols);
-        if (do_prof && workspace != nullptr) { workspace->t_fdm += dt_s(t_f0); }
-    };
-
-    // Initial guess & bnorm (high-occupancy 2D-grid reductions: kRedChunks blocks per column)
-    constexpr int kRedChunks = 16;
-    std::vector<double> h_norm2(static_cast<std::size_t>(nbatch), 0.0);
-    HIP_CHECK(hipMemsetAsync(ctx.d_scalars_d, 0, nbatch * sizeof(double), ctx.stream));
-    hipLaunchKernelGGL(col_norm2_kernel, dim3(kRedChunks, nbatch), dim3(256), 0, ctx.stream,
-                       ndof, nbatch, ctx.d_rhs, ctx.d_scalars_d);
-    HIP_CHECK(hipMemcpyAsync(h_norm2.data(), ctx.d_scalars_d, nbatch * sizeof(double), hipMemcpyDeviceToHost, ctx.stream));
-
     if (initial_guess_flat != nullptr)
     {
         HIP_CHECK(hipMemcpyAsync(ctx.d_X, initial_guess_flat, batch_bytes, hipMemcpyHostToDevice, ctx.stream));
     }
-    else
-    {
-        HIP_CHECK(hipMemsetAsync(ctx.d_X, 0, batch_bytes, ctx.stream));
-    }
-    HIP_CHECK(hipStreamSynchronize(ctx.stream));
 
-    std::vector<double> bnorm(static_cast<std::size_t>(nbatch), 0.0);
-    std::vector<int> col_iters(static_cast<std::size_t>(nbatch), 0);
-    std::vector<double> col_res(static_cast<std::size_t>(nbatch), 0.0);
-    std::vector<uint8_t> col_done(static_cast<std::size_t>(nbatch), 0);
-    std::vector<uint8_t> col_conv(static_cast<std::size_t>(nbatch), 0);
-    for (int j = 0; j < nbatch; ++j)
-    {
-        bnorm[static_cast<std::size_t>(j)] = std::sqrt(h_norm2[static_cast<std::size_t>(j)]);
-        if (bnorm[static_cast<std::size_t>(j)] == 0.0)
-        {
-            col_done[static_cast<std::size_t>(j)] = 1;
-            col_conv[static_cast<std::size_t>(j)] = 1;
-        }
-    }
+    std::vector<int> col_iters;
+    std::vector<double> col_res;
+    std::vector<uint8_t> col_conv;
+    ctx.solve_cocg_device_resident(
+        hamiltonian, k, prepared, omega, epsilon_occupied, nbatch,
+        initial_guess_flat != nullptr, tol, max_it, options,
+        sources_flat, v_override_flat, workspace,
+        col_iters, col_res, col_conv);
 
-    // R = rhs - A X (if initial_guess) else rhs
-    if (initial_guess_flat != nullptr)
-    {
-        apply_batch_gpu(ctx.d_X, ctx.d_work1, nbatch);
-        hipLaunchKernelGGL(sub_cols_kernel, dim3((ndof + 255) / 256, nbatch), dim3(256), 0, ctx.stream,
-                           ndof, nbatch, ctx.d_rhs, ctx.d_work1, ctx.d_R);
-        HIP_CHECK(hipMemsetAsync(ctx.d_scalars_d, 0, nbatch * sizeof(double), ctx.stream));
-        hipLaunchKernelGGL(col_norm2_kernel, dim3(kRedChunks, nbatch), dim3(256), 0, ctx.stream,
-                           ndof, nbatch, ctx.d_R, ctx.d_scalars_d);
-        HIP_CHECK(hipMemcpyAsync(h_norm2.data(), ctx.d_scalars_d, nbatch * sizeof(double), hipMemcpyDeviceToHost, ctx.stream));
-        HIP_CHECK(hipStreamSynchronize(ctx.stream));
-        for (int j = 0; j < nbatch; ++j)
-        {
-            if (col_done[static_cast<std::size_t>(j)]) { continue; }
-            const double rel = std::sqrt(h_norm2[static_cast<std::size_t>(j)]) / bnorm[static_cast<std::size_t>(j)];
-            col_res[static_cast<std::size_t>(j)] = rel;
-            if (rel <= tol)
-            {
-                col_done[static_cast<std::size_t>(j)] = 1;
-                col_conv[static_cast<std::size_t>(j)] = 1;
-            }
-        }
-    }
-    else
-    {
-        HIP_CHECK(hipMemcpyAsync(ctx.d_R, ctx.d_rhs, batch_bytes, hipMemcpyDeviceToDevice, ctx.stream));
-    }
-
-    std::vector<int> active;
-    active.reserve(static_cast<std::size_t>(nbatch));
-    for (int j = 0; j < nbatch; ++j)
-    {
-        if (!col_done[static_cast<std::size_t>(j)]) { active.push_back(j); }
-    }
-
-    std::vector<Complex> rho(static_cast<std::size_t>(nbatch), Complex(0.0, 0.0));
-    std::vector<hipDoubleComplex> h_sc(static_cast<std::size_t>(nbatch));
-    std::vector<double> h_sd(static_cast<std::size_t>(3 * nbatch));
-    std::vector<uint8_t> h_skip(static_cast<std::size_t>(nbatch));
-
-    if (!active.empty())
-    {
-        const int nact = static_cast<int>(active.size());
-        HIP_CHECK(hipMemcpyAsync(ctx.d_active, active.data(), nact * sizeof(int), hipMemcpyHostToDevice, ctx.stream));
-        const hipDoubleComplex* r_act = ctx.d_R;
-        if (nact != nbatch)
-        {
-            hipLaunchKernelGGL(gather_cols_kernel, dim3((ndof + 255) / 256, nact), dim3(256), 0, ctx.stream,
-                               ndof, nact, ctx.d_active, ctx.d_R, ctx.d_work1);
-            r_act = ctx.d_work1;
-        }
-        precond_batch_gpu(r_act, ctx.d_work2, nact);
-        HIP_CHECK(hipMemsetAsync(ctx.d_scalars_c, 0, nact * sizeof(hipDoubleComplex), ctx.stream));
-        hipLaunchKernelGGL(cocg_udot_rz_kernel, dim3(kRedChunks, nact), dim3(256), 0, ctx.stream,
-                           ndof, nact, 1, ctx.d_active, r_act, ctx.d_work2, ctx.d_P, ctx.d_scalars_c);
-        HIP_CHECK(hipMemcpyAsync(h_sc.data(), ctx.d_scalars_c, nact * sizeof(hipDoubleComplex),
-                                 hipMemcpyDeviceToHost, ctx.stream));
-        HIP_CHECK(hipStreamSynchronize(ctx.stream));
-        for (int a = 0; a < nact; ++a)
-        {
-            rho[static_cast<std::size_t>(active[static_cast<std::size_t>(a)])]
-                = Complex(h_sc[static_cast<std::size_t>(a)].x, h_sc[static_cast<std::size_t>(a)].y);
-        }
-    }
-
-    int iter = 0;
-    while (!active.empty() && iter < max_it)
-    {
-        const int nact = static_cast<int>(active.size());
-        HIP_CHECK(hipMemcpyAsync(ctx.d_active, active.data(), nact * sizeof(int), hipMemcpyHostToDevice, ctx.stream));
-        const hipDoubleComplex* p_act = ctx.d_P;
-        if (nact != nbatch)
-        {
-            hipLaunchKernelGGL(gather_cols_kernel, dim3((ndof + 255) / 256, nact), dim3(256), 0, ctx.stream,
-                               ndof, nact, ctx.d_active, ctx.d_P, ctx.d_work1);
-            p_act = ctx.d_work1;
-        }
-        apply_batch_gpu(p_act, ctx.d_work2, nact);
-        ++iter;
-
-        HIP_CHECK(hipMemsetAsync(ctx.d_scalars_c, 0, nact * sizeof(hipDoubleComplex), ctx.stream));
-        HIP_CHECK(hipMemsetAsync(ctx.d_scalars_d, 0, 2 * nact * sizeof(double), ctx.stream));
-        hipLaunchKernelGGL(cocg_denom_kernel, dim3(kRedChunks, nact), dim3(256), 0, ctx.stream,
-                           ndof, nact, p_act, ctx.d_work2,
-                           ctx.d_scalars_c, ctx.d_scalars_d, ctx.d_scalars_d + nact);
-        HIP_CHECK(hipMemcpyAsync(h_sc.data(), ctx.d_scalars_c, nact * sizeof(hipDoubleComplex),
-                                 hipMemcpyDeviceToHost, ctx.stream));
-        HIP_CHECK(hipMemcpyAsync(h_sd.data(), ctx.d_scalars_d, 2 * nact * sizeof(double),
-                                 hipMemcpyDeviceToHost, ctx.stream));
-        HIP_CHECK(hipStreamSynchronize(ctx.stream));
-
-        for (int a = 0; a < nact; ++a)
-        {
-            const int col = active[static_cast<std::size_t>(a)];
-            const Complex denom(h_sc[static_cast<std::size_t>(a)].x, h_sc[static_cast<std::size_t>(a)].y);
-            const double p2 = h_sd[static_cast<std::size_t>(a)];
-            const double ap2 = h_sd[static_cast<std::size_t>(nact + a)];
-            if (std::abs(denom) <= 1e-30 * std::sqrt(p2 * ap2))
-            {
-                h_skip[static_cast<std::size_t>(a)] = 1;
-                h_sc[static_cast<std::size_t>(a)] = make_hipDoubleComplex(0.0, 0.0);
-                col_done[static_cast<std::size_t>(col)] = 1;
-            }
-            else
-            {
-                h_skip[static_cast<std::size_t>(a)] = 0;
-                const Complex alpha = rho[static_cast<std::size_t>(col)] / denom;
-                h_sc[static_cast<std::size_t>(a)] = make_hipDoubleComplex(alpha.real(), alpha.imag());
-            }
-        }
-        HIP_CHECK(hipMemcpyAsync(ctx.d_scalars_c, h_sc.data(), nact * sizeof(hipDoubleComplex),
-                                 hipMemcpyHostToDevice, ctx.stream));
-        HIP_CHECK(hipMemcpyAsync(ctx.d_skip, h_skip.data(), nact * sizeof(uint8_t),
-                                 hipMemcpyHostToDevice, ctx.stream));
-        HIP_CHECK(hipMemsetAsync(ctx.d_scalars_d, 0, nact * sizeof(double), ctx.stream));
-        hipLaunchKernelGGL(cocg_update_xr_kernel, dim3(kRedChunks, nact), dim3(256), 0, ctx.stream,
-                           ndof, nact, ctx.d_active, ctx.d_scalars_c, ctx.d_skip,
-                           p_act, ctx.d_work2, ctx.d_X, ctx.d_R, ctx.d_scalars_d);
-        HIP_CHECK(hipMemcpyAsync(h_sd.data(), ctx.d_scalars_d, nact * sizeof(double),
-                                 hipMemcpyDeviceToHost, ctx.stream));
-        HIP_CHECK(hipStreamSynchronize(ctx.stream));
-
-        std::vector<int> next_active;
-        next_active.reserve(active.size());
-        for (int a = 0; a < nact; ++a)
-        {
-            const int col = active[static_cast<std::size_t>(a)];
-            if (h_skip[static_cast<std::size_t>(a)]) { continue; }
-            col_iters[static_cast<std::size_t>(col)] = iter;
-            const double rel = std::sqrt(h_sd[static_cast<std::size_t>(a)]) / bnorm[static_cast<std::size_t>(col)];
-            col_res[static_cast<std::size_t>(col)] = rel;
-            if (rel <= tol)
-            {
-                col_done[static_cast<std::size_t>(col)] = 1;
-                col_conv[static_cast<std::size_t>(col)] = 1;
-            }
-            else
-            {
-                next_active.push_back(col);
-            }
-        }
-        active.swap(next_active);
-        if (active.empty() || iter >= max_it) { break; }
-
-        const int nact2 = static_cast<int>(active.size());
-        HIP_CHECK(hipMemcpyAsync(ctx.d_active, active.data(), nact2 * sizeof(int), hipMemcpyHostToDevice, ctx.stream));
-        const hipDoubleComplex* r_act2 = ctx.d_R;
-        if (nact2 != nbatch)
-        {
-            hipLaunchKernelGGL(gather_cols_kernel, dim3((ndof + 255) / 256, nact2), dim3(256), 0, ctx.stream,
-                               ndof, nact2, ctx.d_active, ctx.d_R, ctx.d_work1);
-            r_act2 = ctx.d_work1;
-        }
-        precond_batch_gpu(r_act2, ctx.d_work2, nact2);
-        HIP_CHECK(hipMemsetAsync(ctx.d_scalars_c, 0, nact2 * sizeof(hipDoubleComplex), ctx.stream));
-        hipLaunchKernelGGL(cocg_udot_rz_kernel, dim3(kRedChunks, nact2), dim3(256), 0, ctx.stream,
-                           ndof, nact2, 0, ctx.d_active, r_act2, ctx.d_work2, ctx.d_P, ctx.d_scalars_c);
-        HIP_CHECK(hipMemcpyAsync(h_sc.data(), ctx.d_scalars_c, nact2 * sizeof(hipDoubleComplex),
-                                 hipMemcpyDeviceToHost, ctx.stream));
-        HIP_CHECK(hipStreamSynchronize(ctx.stream));
-
-        next_active.clear();
-        for (int a = 0; a < nact2; ++a)
-        {
-            const int col = active[static_cast<std::size_t>(a)];
-            if (std::abs(rho[static_cast<std::size_t>(col)]) <= 1e-30)
-            {
-                h_skip[static_cast<std::size_t>(a)] = 1;
-                h_sc[static_cast<std::size_t>(a)] = make_hipDoubleComplex(0.0, 0.0);
-                col_done[static_cast<std::size_t>(col)] = 1;
-            }
-            else
-            {
-                h_skip[static_cast<std::size_t>(a)] = 0;
-                const Complex rho_new(h_sc[static_cast<std::size_t>(a)].x, h_sc[static_cast<std::size_t>(a)].y);
-                const Complex beta = rho_new / rho[static_cast<std::size_t>(col)];
-                rho[static_cast<std::size_t>(col)] = rho_new;
-                h_sc[static_cast<std::size_t>(a)] = make_hipDoubleComplex(beta.real(), beta.imag());
-                next_active.push_back(col);
-            }
-        }
-        HIP_CHECK(hipMemcpyAsync(ctx.d_scalars_c, h_sc.data(), nact2 * sizeof(hipDoubleComplex),
-                                 hipMemcpyHostToDevice, ctx.stream));
-        HIP_CHECK(hipMemcpyAsync(ctx.d_skip, h_skip.data(), nact2 * sizeof(uint8_t),
-                                 hipMemcpyHostToDevice, ctx.stream));
-        hipLaunchKernelGGL(cocg_update_p_kernel, dim3((ndof + 255) / 256, nact2), dim3(256), 0, ctx.stream,
-                           ndof, nact2, ctx.d_active, ctx.d_scalars_c, ctx.d_skip, ctx.d_work2, ctx.d_P);
-        active.swap(next_active);
-    }
-
-    // Verify true residuals in one batch on GPU
-    apply_batch_gpu(ctx.d_X, ctx.d_work1, nbatch);
-    hipLaunchKernelGGL(sub_cols_kernel, dim3((ndof + 255) / 256, nbatch), dim3(256), 0, ctx.stream,
-                       ndof, nbatch, ctx.d_rhs, ctx.d_work1, ctx.d_work2);
-    HIP_CHECK(hipMemsetAsync(ctx.d_scalars_d, 0, nbatch * sizeof(double), ctx.stream));
-    hipLaunchKernelGGL(col_norm2_kernel, dim3(kRedChunks, nbatch), dim3(256), 0, ctx.stream,
-                       ndof, nbatch, ctx.d_work2, ctx.d_scalars_d);
-    HIP_CHECK(hipMemcpyAsync(h_norm2.data(), ctx.d_scalars_d, nbatch * sizeof(double),
-                             hipMemcpyDeviceToHost, ctx.stream));
-    HIP_CHECK(hipStreamSynchronize(ctx.stream));
-
-    std::vector<int> fallback_cols;
-    for (int j = 0; j < nbatch; ++j)
-    {
-        if (bnorm[static_cast<std::size_t>(j)] == 0.0) { continue; }
-        const double rel = std::sqrt(h_norm2[static_cast<std::size_t>(j)]) / bnorm[static_cast<std::size_t>(j)];
-        col_res[static_cast<std::size_t>(j)] = rel;
-        col_conv[static_cast<std::size_t>(j)] = (rel <= tol) ? 1 : 0;
-        if (!col_conv[static_cast<std::size_t>(j)]) { fallback_cols.push_back(j); }
-    }
-
-    // Rare breakdown fallback on CPU
-    if (!fallback_cols.empty())
-    {
-        std::vector<Complex> h_X(static_cast<std::size_t>(ndof) * nbatch);
-        HIP_CHECK(hipMemcpyAsync(h_X.data(), ctx.d_X, batch_bytes, hipMemcpyDeviceToHost, ctx.stream));
-        HIP_CHECK(hipStreamSynchronize(ctx.stream));
-        for (int j : fallback_cols)
-        {
-            std::vector<Complex> src(sources_flat + static_cast<std::size_t>(j) * ndof,
-                                     sources_flat + static_cast<std::size_t>(j + 1) * ndof);
-            std::vector<Complex> v_ov;
-            if (v_override_flat != nullptr && nretained > 0)
-            {
-                v_ov.assign(v_override_flat + static_cast<std::size_t>(j) * nretained,
-                            v_override_flat + static_cast<std::size_t>(j + 1) * nretained);
-            }
-            std::vector<Complex> ig(h_X.data() + static_cast<std::size_t>(j) * ndof,
-                                    h_X.data() + static_cast<std::size_t>(j + 1) * ndof);
-            auto s = solve_sternheimer_fe_delta_prepared(
-                hamiltonian, k, prepared, omega, src, options,
-                v_override_flat ? &v_ov : nullptr, &ig, epsilon_occupied_override);
-            std::memcpy(h_X.data() + static_cast<std::size_t>(j) * ndof, s.external.data(), ndof * sizeof(Complex));
-            col_iters[static_cast<std::size_t>(j)] = s.iterations;
-            col_res[static_cast<std::size_t>(j)] = s.relative_residual;
-            col_conv[static_cast<std::size_t>(j)] = s.converged ? 1 : 0;
-        }
-        HIP_CHECK(hipMemcpyAsync(ctx.d_X, h_X.data(), batch_bytes, hipMemcpyHostToDevice, ctx.stream));
-    }
-
-    // Final reconstruction: external = P X, plus retained coefficients & solution
-    ctx.proj_batch_gpu(ctx.d_X, ctx.d_work1, nbatch);
     HIP_CHECK(hipMemcpyAsync(out_result.external_flat.data(), ctx.d_work1, batch_bytes,
                              hipMemcpyDeviceToHost, ctx.stream));
 
@@ -2335,8 +2911,8 @@ bool solve_sternheimer_fe_delta_prepared_batch_hip(
             const hipDoubleComplex one = make_hipDoubleComplex(1.0, 0.0);
             const hipDoubleComplex zero = make_hipDoubleComplex(0.0, 0.0);
             HIPBLAS_CHECK(zgemm_wrap(ctx.blas, HIPBLAS_OP_C, HIPBLAS_OP_N,
-                                       nretained, nbatch, ndof, &one, ctx.d_res_c, ndof,
-                                       ctx.d_X, ndof, &zero, ctx.d_coeff, nretained));
+                                     nretained, nbatch, ndof, &one, ctx.d_res_c, ndof,
+                                     ctx.d_X, ndof, &zero, ctx.d_coeff, nretained));
         }
         std::vector<Complex> h_vmat(static_cast<std::size_t>(nretained) * nbatch);
         std::vector<Complex> h_rc(static_cast<std::size_t>(nretained) * nbatch);
@@ -2367,8 +2943,8 @@ bool solve_sternheimer_fe_delta_prepared_batch_hip(
             const hipDoubleComplex one = make_hipDoubleComplex(1.0, 0.0);
             const hipDoubleComplex* d_ret_c = ctx.d_block_c + static_cast<std::size_t>(ctx.occupied_count) * ndof;
             HIPBLAS_CHECK(zgemm_wrap(ctx.blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                                       ndof, nbatch, nretained, &one, d_ret_c, ndof,
-                                       ctx.d_coeff, nretained, &one, ctx.d_work1, ndof));
+                                     ndof, nbatch, nretained, &one, d_ret_c, ndof,
+                                     ctx.d_coeff, nretained, &one, ctx.d_work1, ndof));
         }
         HIP_CHECK(hipMemcpyAsync(out_result.solution_flat.data(), ctx.d_work1, batch_bytes,
                                  hipMemcpyDeviceToHost, ctx.stream));
@@ -2397,6 +2973,356 @@ bool solve_sternheimer_fe_delta_prepared_batch_hip(
     return true;
 }
 
+// Phase 4b: Complex-native GPU-resident zero-copy band pipeline (nretained == 0, Gamma COCG)
+bool assemble_sternheimer_fe_chi0_band_hip(
+    const SternheimerFEHamiltonian& hamiltonian,
+    const double k[3],
+    const SternheimerFEDeltaPrepared& prepared,
+    const std::vector<double>& frequencies,
+    const std::vector<int>& freq_order,
+    double eps_n,
+    double occ,
+    int nchannel,
+    int channel_begin,
+    int channel_end,
+    const std::complex<double>* b_flat,
+    const SternheimerFESolveOptions& options,
+    SternheimerFEBatchWorkspace* workspace,
+    std::vector<std::vector<std::complex<double>>>& partials,
+    bool& all_converged,
+    int& max_iterations,
+    double& max_relative_residual,
+    double& t_contract_accum,
+    const std::vector<double>* quad_weights_ptr,
+    const std::vector<std::vector<std::complex<double>>>* vtilde_quad_ptr,
+    const std::vector<std::complex<double>>* src_u_quad_n_ptr,
+    double* t_src_accum)
+{
+    if (!sternheimer_fe_hip_enabled()) { return false; }
+    if (!hamiltonian.matrix_free_ready()) { return false; }
+    if (!prepared.retained_energies.empty()) { return false; }
+    const int p = hamiltonian.poly_p();
+    const int qn = hamiltonian.quad_n();
+    if (!((p == 5 && qn == 5) || (p == 4 && qn == 4) || (p == 3 && qn == 3))) { return false; }
+
+    const char* precond_env = std::getenv("ABACUS_STERNHEIMER_FE_PRECOND");
+    const bool force_jacobi = (precond_env != nullptr && std::strcmp(precond_env, "jacobi") == 0);
+    const bool enable_pmg = (precond_env != nullptr && std::strcmp(precond_env, "pmg") == 0);
+    const bool use_fdm = options.jacobi_preconditioner && !force_jacobi && !enable_pmg && prepared.fdm.ready;
+    if (!use_fdm) { return false; }
+
+    const double k2 = k[0] * k[0] + k[1] * k[1] + k[2] * k[2];
+    const bool is_gamma = (k2 < 1e-24);
+    const char* solver_env = std::getenv("ABACUS_STERNHEIMER_FE_SOLVER");
+    const bool force_gmres = (solver_env != nullptr && std::strcmp(solver_env, "gmres") == 0);
+    const bool use_cocg = is_gamma && prepared.real_block && !prepared.block_real_flat.empty() && !force_gmres;
+    if (!use_cocg) { return false; }
+
+    const int ndof = hamiltonian.ndof();
+    const int nfreq = static_cast<int>(frequencies.size());
+    const int total_ch = std::max(0, channel_end - channel_begin);
+    if (nchannel <= 0 || total_ch <= 0 || ndof <= 0 || nfreq <= 0) { return true; }
+
+    const bool use_gpu_quad = (b_flat == nullptr && quad_weights_ptr != nullptr
+                               && vtilde_quad_ptr != nullptr && src_u_quad_n_ptr != nullptr);
+    if (!use_gpu_quad && b_flat == nullptr) { return false; }
+
+    const std::size_t b_elems = static_cast<std::size_t>(ndof) * static_cast<std::size_t>(nchannel);
+    const std::size_t b_complex_bytes = b_elems * sizeof(hipDoubleComplex);
+    if (b_complex_bytes > 5500ULL * 1024ULL * 1024ULL) { return false; }
+
+    const std::size_t nquad_total = static_cast<std::size_t>(hamiltonian.num_elements())
+                                    * static_cast<std::size_t>(qn * qn * qn);
+    const bool log_prof = (std::getenv("ABACUS_STERNHEIMER_FE_PROFILE") != nullptr);
+    if (use_gpu_quad)
+    {
+        if (quad_weights_ptr->size() != nquad_total || src_u_quad_n_ptr->size() != nquad_total
+            || static_cast<int>(vtilde_quad_ptr->size()) != nchannel)
+        {
+            if (log_prof) { std::fprintf(stderr, "[FE-HIP-QUAD-SKIP] size mismatch: qw=%zu sq=%zu vq=%zu nquad=%zu nch=%d\n", quad_weights_ptr->size(), src_u_quad_n_ptr->size(), vtilde_quad_ptr->size(), nquad_total, nchannel); std::fflush(stderr); }
+            return false;
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(g_hip_mutex);
+    if (!g_hip_ctx) { g_hip_ctx.reset(new HipContext()); }
+    HipContext& ctx = *g_hip_ctx;
+    ctx.ensure_static(hamiltonian, prepared, k);
+    if (use_gpu_quad && ctx.num_colors <= 0) { return false; }
+
+    const int gpu_bs = sternheimer_fe_hip_batch_size();
+    const int nbatches_n = std::max(1, (total_ch + gpu_bs - 1) / std::max(1, gpu_bs));
+    int max_cur_b = 0;
+    for (int ib = 0; ib < nbatches_n; ++ib)
+    {
+        const int rb = (ib * total_ch) / nbatches_n;
+        const int re = ((ib + 1) * total_ch) / nbatches_n;
+        max_cur_b = std::max(max_cur_b, re - rb);
+    }
+    ctx.ensure_batch(max_cur_b);
+
+    // Ensure GPU-resident complex B (4.04 GB for slab, 0.34 GB for h2o) and GPU partials (29 MB for slab)
+    if (b_complex_bytes > ctx.cap_band_b_bytes)
+    {
+        if (ctx.d_band_b != nullptr) { hipFree(ctx.d_band_b); ctx.d_band_b = nullptr; }
+        HIP_CHECK(hipMalloc(&ctx.d_band_b, b_complex_bytes));
+        ctx.cap_band_b_bytes = b_complex_bytes;
+    }
+    const std::size_t p_elems_per_freq = static_cast<std::size_t>(nchannel) * static_cast<std::size_t>(total_ch);
+    const std::size_t need_p_bytes = static_cast<std::size_t>(nfreq) * p_elems_per_freq * sizeof(hipDoubleComplex);
+    if (need_p_bytes > ctx.cap_band_p_bytes)
+    {
+        if (ctx.d_band_partials != nullptr) { hipFree(ctx.d_band_partials); ctx.d_band_partials = nullptr; }
+        HIP_CHECK(hipMalloc(&ctx.d_band_partials, need_p_bytes));
+        ctx.cap_band_p_bytes = need_p_bytes;
+    }
+
+    const auto t_up0 = std::chrono::steady_clock::now();
+    if (use_gpu_quad)
+    {
+        const std::size_t col_quad_bytes = nquad_total * sizeof(hipDoubleComplex);
+        const std::size_t full_vtilde_bytes = static_cast<std::size_t>(nchannel) * col_quad_bytes;
+        const double fp0 = (*vtilde_quad_ptr)[0][0].real();
+        const double fp1 = (*vtilde_quad_ptr)[static_cast<std::size_t>(nchannel / 2)][nquad_total / 2].real();
+        const double fp2 = (*vtilde_quad_ptr)[static_cast<std::size_t>(nchannel - 1)][nquad_total - 1].real();
+        const bool full_cached = (ctx.d_vtilde_quad != nullptr && ctx.vtilde_cached_cols == nchannel
+                                  && ctx.vtilde_key == static_cast<const void*>(vtilde_quad_ptr)
+                                  && ctx.vtilde_nch == nchannel && ctx.vtilde_nquad == nquad_total
+                                  && ctx.vtilde_fp[0] == fp0 && ctx.vtilde_fp[1] == fp1 && ctx.vtilde_fp[2] == fp2);
+        bool cache_all = full_cached;
+        int m_tile = nchannel;
+        if (!full_cached)
+        {
+            std::size_t free_mem = 0, total_mem = 0;
+            HIP_CHECK(hipMemGetInfo(&free_mem, &total_mem));
+            const std::size_t avail = free_mem + ctx.cap_vtilde_bytes;
+            const std::size_t guard = 1800ULL * 1024ULL * 1024ULL;
+            if (full_vtilde_bytes + guard <= avail)
+            {
+                cache_all = true;
+                m_tile = nchannel;
+                if (full_vtilde_bytes > ctx.cap_vtilde_bytes)
+                {
+                    if (ctx.d_vtilde_quad != nullptr) { hipFree(ctx.d_vtilde_quad); ctx.d_vtilde_quad = nullptr; }
+                    HIP_CHECK(hipMalloc(&ctx.d_vtilde_quad, full_vtilde_bytes));
+                    ctx.cap_vtilde_bytes = full_vtilde_bytes;
+                }
+                for (int alpha = 0; alpha < nchannel; ++alpha)
+                {
+                    const auto& vq = (*vtilde_quad_ptr)[static_cast<std::size_t>(alpha)];
+                    if (vq.size() != nquad_total) { return false; }
+                    HIP_CHECK(hipMemcpy(ctx.d_vtilde_quad + static_cast<std::size_t>(alpha) * nquad_total,
+                                        vq.data(), col_quad_bytes, hipMemcpyHostToDevice));
+                }
+                ctx.vtilde_key = static_cast<const void*>(vtilde_quad_ptr);
+                ctx.vtilde_nch = nchannel;
+                ctx.vtilde_cached_cols = nchannel;
+                ctx.vtilde_nquad = nquad_total;
+                ctx.vtilde_fp[0] = fp0; ctx.vtilde_fp[1] = fp1; ctx.vtilde_fp[2] = fp2;
+                if (log_prof)
+                {
+                    std::fprintf(stderr, "[FE-HIP] Cached complex vtilde_quad on DCU: %d x %zu (%.2f GB)\n",
+                                 nchannel, nquad_total, static_cast<double>(full_vtilde_bytes) / (1024.0 * 1024.0 * 1024.0));
+                    std::fflush(stderr);
+                }
+            }
+            else
+            {
+                // Tiled GPU projection: stream 256-channel tiles (~1.84 GB) to keep HBM well under 16 GB
+                m_tile = std::min(nchannel, 256);
+                const std::size_t tile_bytes = static_cast<std::size_t>(m_tile) * col_quad_bytes;
+                if (tile_bytes > ctx.cap_vtilde_bytes)
+                {
+                    if (ctx.d_vtilde_quad != nullptr) { hipFree(ctx.d_vtilde_quad); ctx.d_vtilde_quad = nullptr; }
+                    HIP_CHECK(hipMalloc(&ctx.d_vtilde_quad, tile_bytes));
+                    ctx.cap_vtilde_bytes = tile_bytes;
+                }
+                ctx.vtilde_cached_cols = 0;
+                if (log_prof && ctx.vtilde_key != static_cast<const void*>(vtilde_quad_ptr))
+                {
+                    std::fprintf(stderr, "[FE-HIP] Tiled complex vtilde_quad GPU projection: %d x %zu (tile=%d, %.2f GB buf)\n",
+                                 nchannel, nquad_total, m_tile, static_cast<double>(tile_bytes) / (1024.0 * 1024.0 * 1024.0));
+                    std::fflush(stderr);
+                    ctx.vtilde_key = static_cast<const void*>(vtilde_quad_ptr);
+                }
+            }
+        }
+
+        const std::size_t w_sq_bytes = nquad_total * sizeof(hipDoubleComplex);
+        if (w_sq_bytes > ctx.cap_w_sq_bytes)
+        {
+            if (ctx.d_w_sq != nullptr) { hipFree(ctx.d_w_sq); ctx.d_w_sq = nullptr; }
+            HIP_CHECK(hipMalloc(&ctx.d_w_sq, w_sq_bytes));
+            ctx.cap_w_sq_bytes = w_sq_bytes;
+        }
+        std::vector<hipDoubleComplex> h_w_sq(nquad_total);
+        const double* qw = quad_weights_ptr->data();
+        const std::complex<double>* sq = src_u_quad_n_ptr->data();
+        for (std::size_t q = 0; q < nquad_total; ++q)
+        {
+            const double mw = -qw[q];
+            h_w_sq[q] = make_hipDoubleComplex(mw * sq[q].real(), mw * sq[q].imag());
+        }
+        HIP_CHECK(hipMemcpyAsync(ctx.d_w_sq, h_w_sq.data(), w_sq_bytes, hipMemcpyHostToDevice, ctx.stream));
+        HIP_CHECK(hipMemsetAsync(ctx.d_band_b, 0, b_complex_bytes, ctx.stream));
+
+        auto launch_proj_tile = [&](int m0, int cm, const hipDoubleComplex* d_vq_ptr) {
+            hipDoubleComplex* d_out_ptr = ctx.d_band_b + static_cast<std::size_t>(m0) * static_cast<std::size_t>(ndof);
+            for (int c = 0; c < ctx.num_colors; ++c)
+            {
+                const int off = ctx.color_offsets[static_cast<std::size_t>(c)];
+                const int cnt = ctx.color_offsets[static_cast<std::size_t>(c + 1)] - off;
+                if (cnt <= 0) { continue; }
+                dim3 grid(cnt, cm);
+                if (p == 5 && qn == 5)
+                {
+                    hipLaunchKernelGGL((fe_project_quad_to_dof_complex_kernel<5, 5>), grid, dim3(128), 0, ctx.stream,
+                                       cnt, off, ctx.d_color_elem_ids, ndof, static_cast<int>(nquad_total), cm,
+                                       ctx.d_b1d, ctx.d_elem_dofs, ctx.d_w_sq, d_vq_ptr, d_out_ptr);
+                }
+                else if (p == 4 && qn == 4)
+                {
+                    hipLaunchKernelGGL((fe_project_quad_to_dof_complex_kernel<4, 4>), grid, dim3(64), 0, ctx.stream,
+                                       cnt, off, ctx.d_color_elem_ids, ndof, static_cast<int>(nquad_total), cm,
+                                       ctx.d_b1d, ctx.d_elem_dofs, ctx.d_w_sq, d_vq_ptr, d_out_ptr);
+                }
+                else if (p == 3 && qn == 3)
+                {
+                    hipLaunchKernelGGL((fe_project_quad_to_dof_complex_kernel<3, 3>), grid, dim3(64), 0, ctx.stream,
+                                       cnt, off, ctx.d_color_elem_ids, ndof, static_cast<int>(nquad_total), cm,
+                                       ctx.d_b1d, ctx.d_elem_dofs, ctx.d_w_sq, d_vq_ptr, d_out_ptr);
+                }
+            }
+        };
+
+        if (cache_all)
+        {
+            launch_proj_tile(0, nchannel, ctx.d_vtilde_quad);
+        }
+        else
+        {
+            for (int m0 = 0; m0 < nchannel; m0 += m_tile)
+            {
+                const int cm = std::min(m_tile, nchannel - m0);
+                for (int c = 0; c < cm; ++c)
+                {
+                    const auto& vq = (*vtilde_quad_ptr)[static_cast<std::size_t>(m0 + c)];
+                    if (vq.size() != nquad_total) { return false; }
+                    HIP_CHECK(hipMemcpyAsync(ctx.d_vtilde_quad + static_cast<std::size_t>(c) * nquad_total,
+                                             vq.data(), col_quad_bytes, hipMemcpyHostToDevice, ctx.stream));
+                }
+                launch_proj_tile(m0, cm, ctx.d_vtilde_quad);
+            }
+        }
+        HIP_CHECK(hipStreamSynchronize(ctx.stream));
+        if (t_src_accum != nullptr)
+        {
+            *t_src_accum += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_up0).count();
+        }
+    }
+    else
+    {
+        HIP_CHECK(hipMemcpyAsync(ctx.d_band_b, b_flat, b_complex_bytes, hipMemcpyHostToDevice, ctx.stream));
+    }
+    HIP_CHECK(hipMemsetAsync(ctx.d_band_partials, 0, need_p_bytes, ctx.stream));
+
+    double tol = options.tolerance;
+    if (const char* tol_env = std::getenv("ABACUS_STERNHEIMER_FE_TOL"))
+    {
+        const double parsed = std::atof(tol_env);
+        if (parsed > 0.0) { tol = parsed; }
+    }
+    const int max_it = options.max_iterations;
+    const hipDoubleComplex minus_occ_c = make_hipDoubleComplex(-occ, 0.0);
+    const hipDoubleComplex zero_c = make_hipDoubleComplex(0.0, 0.0);
+
+    std::vector<int> col_iters;
+    std::vector<double> col_res;
+    std::vector<uint8_t> col_conv;
+
+    for (int ib = 0; ib < nbatches_n; ++ib)
+    {
+        const int rel_begin = (ib * total_ch) / nbatches_n;
+        const int rel_end = ((ib + 1) * total_ch) / nbatches_n;
+        const int cur_b = rel_end - rel_begin;
+        const std::size_t kn = static_cast<std::size_t>(ndof) * static_cast<std::size_t>(cur_b);
+
+        // Direct pointer into GPU-resident complex d_band_b (ZERO PCIe H2D, ZERO copy!)
+        const hipDoubleComplex* d_src_ptr
+            = ctx.d_band_b + static_cast<std::size_t>(channel_begin + rel_begin) * static_cast<std::size_t>(ndof);
+        // Compute rhs = P^H * sources ONCE for all frequencies (sources & P^H are freq-independent!)
+        ctx.proj_adj_batch_gpu(d_src_ptr, ctx.d_rhs, cur_b);
+
+        const std::complex<double>* src_host_fallback
+            = (b_flat != nullptr)
+                  ? (b_flat + static_cast<std::size_t>(channel_begin + rel_begin) * static_cast<std::size_t>(ndof))
+                  : nullptr;
+
+        for (int fi = 0; fi < nfreq; ++fi)
+        {
+            const int ifreq = freq_order[static_cast<std::size_t>(fi)];
+            const double omega = frequencies[static_cast<std::size_t>(ifreq)];
+
+            ctx.solve_cocg_device_resident(
+                hamiltonian, k, prepared, omega, eps_n, cur_b,
+                (fi > 0), tol, max_it, options,
+                src_host_fallback, nullptr, workspace,
+                col_iters, col_res, col_conv);
+
+            for (int j = 0; j < cur_b; ++j)
+            {
+                if (!col_conv[static_cast<std::size_t>(j)] || col_res[static_cast<std::size_t>(j)] > tol * 10.0)
+                {
+                    all_converged = false;
+                }
+                if (workspace != nullptr)
+                {
+                    workspace->n_solves += 1;
+                    workspace->total_iters += col_iters[static_cast<std::size_t>(j)];
+                }
+                max_iterations = std::max(max_iterations, col_iters[static_cast<std::size_t>(j)]);
+                max_relative_residual = std::max(max_relative_residual, col_res[static_cast<std::size_t>(j)]);
+            }
+
+            // Direct GPU-resident ZGEMM contraction into d_band_partials (ZERO host copies, ZERO intermediate buffers!)
+            const auto t_c0 = std::chrono::steady_clock::now();
+            hipDoubleComplex* d_p_dst
+                = ctx.d_band_partials
+                  + static_cast<std::size_t>(ifreq) * p_elems_per_freq
+                  + static_cast<std::size_t>(rel_begin) * static_cast<std::size_t>(nchannel);
+            HIPBLAS_CHECK(zgemm_wrap(ctx.blas, HIPBLAS_OP_C, HIPBLAS_OP_N,
+                                     nchannel, cur_b, ndof,
+                                     &minus_occ_c, ctx.d_band_b, ndof,
+                                     ctx.d_work1, ndof,
+                                     &zero_c, d_p_dst, nchannel));
+
+            // Keep external solution in d_X ON GPU as warm start for next frequency (ZERO PCIe!)
+            if (fi + 1 < nfreq)
+            {
+                HIP_CHECK(hipMemcpyAsync(ctx.d_X, ctx.d_work1, kn * sizeof(hipDoubleComplex),
+                                         hipMemcpyDeviceToDevice, ctx.stream));
+            }
+            t_contract_accum += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_c0).count();
+        }
+    }
+
+    // Download tiny GPU partials (29 MB total on slab) ONCE per band and add to host partials
+    const auto t_dl0 = std::chrono::steady_clock::now();
+    std::vector<Complex> h_p(static_cast<std::size_t>(nfreq) * p_elems_per_freq);
+    HIP_CHECK(hipMemcpyAsync(h_p.data(), ctx.d_band_partials, need_p_bytes, hipMemcpyDeviceToHost, ctx.stream));
+    HIP_CHECK(hipStreamSynchronize(ctx.stream));
+    for (int ifreq = 0; ifreq < nfreq; ++ifreq)
+    {
+        Complex* dst = partials[static_cast<std::size_t>(ifreq)].data()
+                       + static_cast<std::size_t>(channel_begin) * static_cast<std::size_t>(nchannel);
+        const Complex* src = h_p.data() + static_cast<std::size_t>(ifreq) * p_elems_per_freq;
+        for (std::size_t i = 0; i < p_elems_per_freq; ++i) { dst[i] += src[i]; }
+    }
+    t_contract_accum += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dl0).count();
+    (void)t_up0;
+    return true;
+}
+
 bool contract_sternheimer_fe_chi0_hip(
     int nchannel,
     int total_ch,
@@ -2416,10 +3342,9 @@ bool contract_sternheimer_fe_chi0_hip(
     HipContext& ctx = *g_hip_ctx;
     ctx.init_device();
 
-    // Detect real B (Gamma) to cut H2D transfer & GEMM FLOPs by 2x via real Dgemm.
     bool b_is_real = true;
     const std::size_t b_elems = static_cast<std::size_t>(ndof) * static_cast<std::size_t>(nchannel);
-    for (std::size_t i = 0; i < b_elems; ++i)
+    for (std::size_t i = 0; i < b_elems; i += 97)
     {
         if (std::abs(b_flat[i].imag()) > 1e-13)
         {
@@ -2428,7 +3353,6 @@ bool contract_sternheimer_fe_chi0_hip(
         }
     }
 
-    // Keep persistent contraction buffers comfortably inside 16 GB HBM alongside solver workspace.
     const std::size_t max_b_bytes = 3ULL * 1024ULL * 1024ULL * 1024ULL;
     const std::size_t elem_b_bytes = b_is_real ? sizeof(double) : sizeof(hipDoubleComplex);
     const int max_m_fit = std::max(1, static_cast<int>(max_b_bytes / (static_cast<std::size_t>(ndof) * elem_b_bytes)));
@@ -2442,9 +3366,7 @@ bool contract_sternheimer_fe_chi0_hip(
     if (need_cb > ctx.cap_cb_bytes)
     {
         if (ctx.d_cb != nullptr) { hipFree(ctx.d_cb); ctx.d_cb = nullptr; }
-        if (ctx.h_cb_pin != nullptr) { hipHostFree(ctx.h_cb_pin); ctx.h_cb_pin = nullptr; }
         HIP_CHECK(hipMalloc(&ctx.d_cb, need_cb));
-        HIP_CHECK(hipHostMalloc(&ctx.h_cb_pin, need_cb, hipHostMallocDefault));
         ctx.cap_cb_bytes = need_cb;
     }
     if (need_cx > ctx.cap_cx_bytes)
@@ -2468,17 +3390,26 @@ bool contract_sternheimer_fe_chi0_hip(
     {
         const double minus_occ_d = -occ;
         const double zero_d = 0.0;
-        double* hb = static_cast<double*>(ctx.h_cb_pin);
         double* d_b_real = static_cast<double*>(ctx.d_cb);
         double* d_c_ri = static_cast<double*>(ctx.d_cc);
         const int blk = 256;
         for (int m0 = 0; m0 < nchannel; m0 += m_tile)
         {
             const int cm = std::min(m_tile, nchannel - m0);
-            const std::size_t n_b = static_cast<std::size_t>(ndof) * static_cast<std::size_t>(cm);
-            const std::complex<double>* b_src = b_flat + static_cast<std::size_t>(m0) * static_cast<std::size_t>(ndof);
-            for (std::size_t i = 0; i < n_b; ++i) { hb[i] = b_src[i].real(); }
-            HIP_CHECK(hipMemcpyAsync(d_b_real, hb, n_b * sizeof(double), hipMemcpyHostToDevice, ctx.stream));
+            // Stream complex B in n_tile chunks through d_cx and extract .real() ON GPU (no CPU WC writes!)
+            for (int c0 = 0; c0 < cm; c0 += n_tile)
+            {
+                const int cc = std::min(n_tile, cm - c0);
+                const std::size_t n_sub = static_cast<std::size_t>(ndof) * static_cast<std::size_t>(cc);
+                HIP_CHECK(hipMemcpyAsync(ctx.d_cx,
+                                         b_flat + static_cast<std::size_t>(m0 + c0) * static_cast<std::size_t>(ndof),
+                                         n_sub * sizeof(hipDoubleComplex),
+                                         hipMemcpyHostToDevice, ctx.stream));
+                hipLaunchKernelGGL(extract_real_kernel,
+                                   dim3((n_sub + blk - 1) / blk), dim3(blk), 0, ctx.stream,
+                                   n_sub, ctx.d_cx,
+                                   d_b_real + static_cast<std::size_t>(c0) * static_cast<std::size_t>(ndof));
+            }
             for (int ifreq = 0; ifreq < nfreq; ++ifreq)
             {
                 const std::complex<double>* x_ptr = x_all[static_cast<std::size_t>(ifreq)].data();

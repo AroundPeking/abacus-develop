@@ -150,7 +150,7 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
     }
     const int nbatches = (total_ch + local_batch - 1) / std::max(1, local_batch);
 
-    std::vector<std::complex<double>> b_flat(static_cast<std::size_t>(ndof) * static_cast<std::size_t>(nchannel));
+    std::vector<std::complex<double>> b_flat;
     std::vector<std::complex<double>> v_flat;
     if (use_v_override && nretained > 0)
     {
@@ -182,6 +182,7 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
         }
     }
     std::vector<SternheimerFEBatchWorkspace> thread_ws(static_cast<std::size_t>(omp_threads));
+    double t_src_all = 0.0;
     double t_contract_all = 0.0;
     double t_svd_all = 0.0;
     long long svd_rank_sum = 0;
@@ -233,9 +234,15 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
                 entry.n = n;
                 entry.occ = occ;
                 entry.eps_n = input.occupied_energies[static_cast<std::size_t>(n)];
+                if (b_flat.empty())
+                {
+                    b_flat.resize(static_cast<std::size_t>(ndof) * static_cast<std::size_t>(nchannel));
+                }
                 if (use_band_provider)
                 {
+                    const auto t_src0 = std::chrono::steady_clock::now();
                     input.channel_sources_band_provider(n, b_flat.data());
+                    t_src_all += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_src0).count();
                     if (use_v_override && nretained > 0)
                     {
 #pragma omp parallel for schedule(static)
@@ -512,9 +519,7 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
     }
     else
     {
-    std::vector<std::vector<std::complex<double>>> x_all(
-        static_cast<std::size_t>(nfreq),
-        std::vector<std::complex<double>>(static_cast<std::size_t>(ndof) * static_cast<std::size_t>(std::max(1, total_ch))));
+    std::vector<std::vector<std::complex<double>>> x_all;
     std::vector<std::vector<std::complex<double>>> c_all;
     if (use_v_override && nretained > 0)
     {
@@ -534,9 +539,36 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
         const double occ = use_occupations ? input.occupations[static_cast<std::size_t>(n)] : 1.0;
         if (occ == 0.0) { continue; }
         const double eps_n = input.occupied_energies[static_cast<std::size_t>(n)];
+#ifdef __DELTA_ST_HIP
+        if (hip_active && svd_tol == 0.0 && !use_v_override && nretained == 0 && total_ch > 0
+            && input.quad_weights_ptr != nullptr && input.vtilde_quad_ptr != nullptr
+            && input.src_u_quad_ptr != nullptr
+            && static_cast<std::size_t>(n) < input.src_u_quad_ptr->size())
+        {
+            if (assemble_sternheimer_fe_chi0_band_hip(
+                    hamiltonian, k, prepared, input.frequencies, freq_order,
+                    eps_n, occ, nchannel, channel_begin, channel_end,
+                    nullptr, options, &thread_ws[0], partials,
+                    all_converged, max_iterations, max_relative_residual, t_contract_all,
+                    input.quad_weights_ptr, input.vtilde_quad_ptr,
+                    &(*input.src_u_quad_ptr)[static_cast<std::size_t>(n)], &t_src_all))
+            {
+                svd_rank_sum += total_ch;
+                ++svd_n_count;
+                local_batch = sternheimer_fe_hip_batch_size();
+                continue;
+            }
+        }
+#endif
+        if (b_flat.empty())
+        {
+            b_flat.resize(static_cast<std::size_t>(ndof) * static_cast<std::size_t>(nchannel));
+        }
         if (use_band_provider)
         {
+            const auto t_src0 = std::chrono::steady_clock::now();
             input.channel_sources_band_provider(n, b_flat.data());
+            t_src_all += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_src0).count();
             if (use_v_override && nretained > 0)
             {
 #pragma omp parallel for schedule(static)
@@ -658,6 +690,27 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
         }
         svd_rank_sum += solve_ch;
         ++svd_n_count;
+
+#ifdef __DELTA_ST_HIP
+        if (hip_active && !used_svd && !use_v_override && nretained == 0 && total_ch > 0)
+        {
+            if (assemble_sternheimer_fe_chi0_band_hip(
+                    hamiltonian, k, prepared, input.frequencies, freq_order,
+                    eps_n, occ, nchannel, channel_begin, channel_end,
+                    b_flat.data(), options, &thread_ws[0], partials,
+                    all_converged, max_iterations, max_relative_residual, t_contract_all))
+            {
+                local_batch = sternheimer_fe_hip_batch_size();
+                continue;
+            }
+        }
+#endif
+        if (x_all.empty())
+        {
+            x_all.assign(
+                static_cast<std::size_t>(nfreq),
+                std::vector<std::complex<double>>(static_cast<std::size_t>(ndof) * static_cast<std::size_t>(std::max(1, total_ch))));
+        }
 
         int outer_threads = hip_active ? 1 : omp_threads;
         if (!hip_active)
@@ -911,8 +964,8 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
         for (const auto& w : thread_ws) { tp += w.t_proj; th += w.t_ham; tr += w.t_res; tf += w.t_fdm; na += w.n_apply_cols; nf += w.n_fdm_cols; ns += w.n_solves; ti += w.total_iters; }
         const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_chi0_0).count();
         const double avg_rank = svd_n_count > 0 ? double(svd_rank_sum) / double(svd_n_count) : double(total_ch);
-        std::fprintf(stderr, "[FE-PROF] wall=%.2fs nocc_done=%d nch=%d avg_rank=%.1f svd_tol=%.1e nblock=%d nret=%d lb=%d thr=%d avg_iter=%.2f | thread_sum(s): proj=%.1f ham=%.1f res=%.1f fdm=%.1f | svd=%.2fs contract=%.2fs%c",
-                     wall, prof_max_n, total_ch, avg_rank, svd_tol, static_cast<int>(prepared.block.size()), nretained, local_batch, omp_threads, ns > 0 ? double(ti)/double(ns) : 0.0, tp, th, tr, tf, t_svd_all, t_contract_all, 10);
+        std::fprintf(stderr, "[FE-PROF] wall=%.2fs nocc_done=%d nch=%d avg_rank=%.1f svd_tol=%.1e nblock=%d nret=%d lb=%d thr=%d avg_iter=%.2f | thread_sum(s): proj=%.1f ham=%.1f res=%.1f fdm=%.1f | src=%.2fs svd=%.2fs contract=%.2fs%c",
+                     wall, prof_max_n, total_ch, avg_rank, svd_tol, static_cast<int>(prepared.block.size()), nretained, local_batch, omp_threads, ns > 0 ? double(ti)/double(ns) : 0.0, tp, th, tr, tf, t_src_all, t_svd_all, t_contract_all, 10);
         std::fflush(stderr);
     }
 #else

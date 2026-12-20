@@ -62,6 +62,36 @@ bool contract_sternheimer_fe_chi0_hip(
     int channel_begin,
     std::vector<std::vector<std::complex<double>>>& partials);
 
+// Phase 4 GPU-resident zero-copy band pipeline:
+// Uploads B_n once to GPU, loops over channel batches and all frequencies
+// entirely on GPU (keeping warm-start X on GPU across frequencies), and
+// contracts (-occ) * B_n^H * X_n directly into GPU partials without host x_all
+// copies or PCIe roundtrips.
+// Returns true if executed on GPU; false if unsupported (caller falls back).
+bool assemble_sternheimer_fe_chi0_band_hip(
+    const SternheimerFEHamiltonian& hamiltonian,
+    const double k[3],
+    const SternheimerFEDeltaPrepared& prepared,
+    const std::vector<double>& frequencies,
+    const std::vector<int>& freq_order,
+    double eps_n,
+    double occ,
+    int nchannel,
+    int channel_begin,
+    int channel_end,
+    const std::complex<double>* b_flat,
+    const SternheimerFESolveOptions& options,
+    SternheimerFEBatchWorkspace* workspace,
+    std::vector<std::vector<std::complex<double>>>& partials,
+    bool& all_converged,
+    int& max_iterations,
+    double& max_relative_residual,
+    double& t_contract_accum,
+    const std::vector<double>* quad_weights_ptr = nullptr,
+    const std::vector<std::vector<std::complex<double>>>* vtilde_quad_ptr = nullptr,
+    const std::vector<std::complex<double>>* src_u_quad_n_ptr = nullptr,
+    double* t_src_accum = nullptr);
+
 } // namespace fe
 } // namespace ModuleRI
 
