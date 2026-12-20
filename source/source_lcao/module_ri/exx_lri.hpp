@@ -59,6 +59,26 @@ inline ExxLriRuntime make_exx_lri_runtime()
 
 namespace ExxLriDetail
 {
+// The exchange blocks go from their LibGDLA/LibRI owners to the 2D layout of H. The flat
+// exchange (one MPI_Alltoallv) replaces LibComm's serialized one; ABACUS_EXX_H2D_FLAT=0 restores it.
+template <typename Tdata>
+std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>> blocks_to_2D(
+    const MPI_Comm& comm,
+    std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>>&& blocks,
+    const std::set<int>& s0,
+    const std::set<int>& s1)
+{
+    static const bool flat = [] {
+        const char* env = std::getenv("ABACUS_EXX_H2D_FLAT");
+        return !(env && std::string(env) == "0");
+    }();
+    if (flat)
+    {
+        return RI_2D_Comm::comm_tensors_map2_first(comm, std::move(blocks), s0, s1);
+    }
+    return RI::Communicate_Tensors_Map_Judge::comm_map2_first(comm, blocks, s0, s1);
+}
+
 inline double conj_value(const double x) { return x; }
 inline std::complex<double> conj_value(const std::complex<double>& x) { return std::conj(x); }
 
@@ -2648,11 +2668,12 @@ void Exx_LRI<Tdata>::cal_exx_elec(const std::vector<std::map<TA, std::map<TAC, R
                                                                     exx_channel.post_2D.set_tensors_map2(Hs_a2D));
             }
         }
-        auto Hs_2D = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
-            this->mpi_comm,
-            std::move(Hs_a2D),
-            std::get<0>(judge[spin_index]),
-            std::get<1>(judge[spin_index]));
+        ModuleBase::timer::start("Exx_LRI", "Hs_to_2D");
+        auto Hs_2D = ExxLriDetail::blocks_to_2D(this->mpi_comm,
+                                                std::move(Hs_a2D),
+                                                std::get<0>(judge[spin_index]),
+                                                std::get<1>(judge[spin_index]));
+        ModuleBase::timer::end("Exx_LRI", "Hs_to_2D");
         if (gdla)
         {
             // nspin 1 or 2: the transposed spin channel is the channel itself
@@ -2817,11 +2838,10 @@ void Exx_LRI<Tdata>::cal_exx_elec_soc(
 					this->exx_lri.post_2D.set_tensors_map2(Hs_full[is]));
 			}
 			ModuleBase::timer::start("Exx_LRI", "Hs_to_2D");
-			auto Hs_channel = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
-				this->mpi_comm,
-				std::move(Hs_full[is]),
-				std::get<0>(judge[is]),
-				std::get<1>(judge[is]));
+			auto Hs_channel = ExxLriDetail::blocks_to_2D(this->mpi_comm,
+			                                             std::move(Hs_full[is]),
+			                                             std::get<0>(judge[is]),
+			                                             std::get<1>(judge[is]));
 			ModuleBase::timer::end("Exx_LRI", "Hs_to_2D");
 			if (gdla)
 			{

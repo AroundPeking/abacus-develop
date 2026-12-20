@@ -136,6 +136,16 @@ extern std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>> split_m2D_kto
                                                                 const std::map<TA, std::map<TAC, T>>& Ds_in,
                                                                 const std::set<TA>& s0,
                                                                 const std::set<TA>& s1);
+    // comm_map2_first for tensor blocks keyed by (atom, (atom, cell)): every rank receives the
+    // blocks whose first atom is in its s0 and whose second atom is in its s1, and blocks of one
+    // key held by several ranks are added in rank order. One header and one data exchange
+    // (MPI_Alltoallv) instead of LibComm's serialized messages. Consumes Ds_in.
+    template <typename Tdata>
+    std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> comm_tensors_map2_first(
+        const MPI_Comm& mpi_comm,
+        std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>&& Ds_in,
+        const std::set<TA>& s0,
+        const std::set<TA>& s1);
     template <typename TA, typename TAC, typename T, typename Tjudge>
     extern std::map<TA, std::map<TAC, T>> comm_map2(const MPI_Comm& mpi_comm,
                                                     const std::map<TA, std::map<TAC, T>>& Ds_in,
