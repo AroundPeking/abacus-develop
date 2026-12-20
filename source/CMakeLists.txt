@@ -800,6 +800,19 @@ if(ENABLE_JSON)
   target_link_libraries(${ABACUS_BIN_NAME} PRIVATE json_output)
 endif()
 
+# Some ROCm distributions export a serial dgemm_ from librocsolver.
+# Put the selected shared OpenBLAS before that transitive dependency. Keep
+# the usual transitive closure for static libraries and other BLAS providers.
+if(ENABLE_ROCSOLVER_K_BATCH AND "BLAS::BLAS" IN_LIST _abacus_linalg_libs)
+  get_target_property(_host_blas BLAS::BLAS INTERFACE_LINK_LIBRARIES)
+  foreach(_provider IN LISTS _host_blas)
+    if(_provider MATCHES "/libopenblas[^/]*[.]so([.][0-9]+)*$")
+      target_link_libraries(${ABACUS_BIN_NAME} PRIVATE "${_provider}")
+    endif()
+  endforeach()
+  unset(_host_blas)
+endif()
+
 # External closure: feature consumers precede numerical providers and runtimes.
 target_link_libraries(${ABACUS_BIN_NAME} PRIVATE abacus::link_libs)
 
