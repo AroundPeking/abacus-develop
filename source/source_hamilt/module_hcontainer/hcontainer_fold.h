@@ -1,6 +1,6 @@
 #pragma once
 
-#ifdef __ROCM
+#if defined(__ROCM) || defined(__CUDA)
 #include "hcontainer.h"
 #include "kernel/fold_hip.h"
 
@@ -10,10 +10,13 @@
 
 namespace hamilt
 {
-/// ABACUS_HIP_FOLD=1 folds H(R), S(R) and DM between real and k space on the DCU.
-inline bool hip_fold_enabled()
+/// ABACUS_GPU_FOLD=1 folds H(R), S(R) and DM between real and k space on the GPU.
+inline bool gpu_fold_enabled()
 {
-    const char* setting = std::getenv("ABACUS_HIP_FOLD");
+    const char* setting = std::getenv("ABACUS_GPU_FOLD");
+#ifdef __ROCM
+    if (!setting) setting = std::getenv("ABACUS_HIP_FOLD");
+#endif
     return setting && std::strcmp(setting, "1") == 0;
 }
 

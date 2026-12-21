@@ -1,6 +1,6 @@
 #include "fold_hip.h"
 
-#include <hip/hip_runtime.h>
+#include "fold_runtime.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -17,11 +17,11 @@ constexpr int k_per_thread = 8; // fold: k points accumulated per thread
 constexpr int r_per_thread = 8; // unfold: R entries accumulated per thread
 constexpr int tile = 16;        // density
 
-void check(hipError_t status, const char* what)
+void check(gpuError_t status, const char* what)
 {
-    if (status != hipSuccess)
+    if (status != gpuSuccess)
     {
-        throw std::runtime_error(std::string("HIP fold: ") + what + ": " + hipGetErrorString(status));
+        throw std::runtime_error(std::string("GPU fold: ") + what + ": " + gpuGetErrorString(status));
     }
 }
 
@@ -31,13 +31,13 @@ struct Device
     void* ptr = nullptr;
     explicit Device(std::size_t bytes)
     {
-        check(hipMalloc(&ptr, std::max<std::size_t>(bytes, 1)), "hipMalloc");
+        check(gpuMalloc(&ptr, std::max<std::size_t>(bytes, 1)), "gpuMalloc");
     }
     ~Device()
     {
         if (ptr)
         {
-            (void)hipFree(ptr);
+            (void)gpuFree(ptr);
         }
     }
     Device(const Device&) = delete;
@@ -53,7 +53,7 @@ std::size_t free_bytes()
 {
     std::size_t available = 0;
     std::size_t total = 0;
-    check(hipMemGetInfo(&available, &total), "hipMemGetInfo");
+    check(gpuMemGetInfo(&available, &total), "gpuMemGetInfo");
     return available;
 }
 
@@ -305,7 +305,7 @@ int k_chunk(int nk, std::size_t nr, std::size_t nloc, std::size_t fixed)
     const std::size_t available = free_bytes();
     if (available < fixed + (1u << 26))
     {
-        throw std::runtime_error("HIP fold: not enough device memory");
+        throw std::runtime_error("GPU fold: not enough device memory");
     }
     const std::size_t budget = (available - fixed) / 2;
     const std::size_t per_k = (nr + nloc) * sizeof(double2);
@@ -320,8 +320,8 @@ void make_phase(const int* R, int nr, const double* kvec_device, int nk, double2
     {
         return;
     }
-    hipLaunchKernelGGL(phase_kernel, dim3(blocks_for(n)), dim3(threads), 0, 0, R, nr, kvec_device, nk, phase);
-    check(hipGetLastError(), "phase kernel");
+    phase_kernel<<<dim3(blocks_for(n)), dim3(threads)>>>(R, nr, kvec_device, nk, phase);
+    check(gpuGetLastError(), "phase kernel");
 }
 } // namespace
 
@@ -341,10 +341,10 @@ void fold(const std::vector<Pair>& pairs, const std::vector<int>& R, const void*
     Device dpairs(pairs.size() * sizeof(Pair));
     Device dR(R.size() * sizeof(int));
     Device dk(kvec.size() * sizeof(double));
-    check(hipMemcpy(dx.ptr, x, x_bytes, hipMemcpyHostToDevice), "upload X(R)");
-    check(hipMemcpy(dpairs.ptr, pairs.data(), pairs.size() * sizeof(Pair), hipMemcpyHostToDevice), "upload pairs");
-    check(hipMemcpy(dR.ptr, R.data(), R.size() * sizeof(int), hipMemcpyHostToDevice), "upload R");
-    check(hipMemcpy(dk.ptr, kvec.data(), kvec.size() * sizeof(double), hipMemcpyHostToDevice), "upload k");
+    check(gpuMemcpy(dx.ptr, x, x_bytes, gpuMemcpyHostToDevice), "upload X(R)");
+    check(gpuMemcpy(dpairs.ptr, pairs.data(), pairs.size() * sizeof(Pair), gpuMemcpyHostToDevice), "upload pairs");
+    check(gpuMemcpy(dR.ptr, R.data(), R.size() * sizeof(int), gpuMemcpyHostToDevice), "upload R");
+    check(gpuMemcpy(dk.ptr, kvec.data(), kvec.size() * sizeof(double), gpuMemcpyHostToDevice), "upload k");
 
     const int chunk = k_chunk(nk, nr, nloc, 0);
     Device dphase(static_cast<std::size_t>(nr) * chunk * sizeof(double2));
@@ -354,21 +354,21 @@ void fold(const std::vector<Pair>& pairs, const std::vector<int>& R, const void*
     {
         const int kn = std::min(chunk, nk - k0);
         make_phase(dR.as<int>(), nr, dk.as<double>() + 3 * k0, kn, dphase.as<double2>());
-        check(hipMemset(dout.ptr, 0, nloc * kn * sizeof(double2)), "clear H(k)");
+        check(gpuMemset(dout.ptr, 0, nloc * kn * sizeof(double2)), "clear H(k)");
         const dim3 grid((width + threads - 1) / threads, static_cast<unsigned>(pairs.size()),
                         (kn + k_per_thread - 1) / k_per_thread);
         if (x_complex)
         {
-            hipLaunchKernelGGL(fold_kernel<true>, grid, dim3(threads), 0, 0, dpairs.as<Pair>(), dphase.as<double2>(),
+            fold_kernel<true><<<grid, dim3(threads)>>>(dpairs.as<Pair>(), dphase.as<double2>(),
                                dx.as<double>(), kn, nrow, nloc, dout.as<double2>());
         }
         else
         {
-            hipLaunchKernelGGL(fold_kernel<false>, grid, dim3(threads), 0, 0, dpairs.as<Pair>(), dphase.as<double2>(),
+            fold_kernel<false><<<grid, dim3(threads)>>>(dpairs.as<Pair>(), dphase.as<double2>(),
                                dx.as<double>(), kn, nrow, nloc, dout.as<double2>());
         }
-        check(hipGetLastError(), "fold kernel");
-        check(hipMemcpy(out + nloc * k0, dout.ptr, nloc * kn * sizeof(double2), hipMemcpyDeviceToHost),
+        check(gpuGetLastError(), "fold kernel");
+        check(gpuMemcpy(out + nloc * k0, dout.ptr, nloc * kn * sizeof(double2), gpuMemcpyDeviceToHost),
               "download H(k)");
     }
 }
@@ -390,10 +390,10 @@ void unfold(const std::vector<Pair>& pairs, const std::vector<int>& R, const std
     Device dpairs(pairs.size() * sizeof(Pair));
     Device dR(R.size() * sizeof(int));
     Device dkv(kvec.size() * sizeof(double));
-    check(hipMemset(dxt.ptr, 0, nnr * sizeof(double2)), "clear X(R)");
-    check(hipMemcpy(dpairs.ptr, pairs.data(), pairs.size() * sizeof(Pair), hipMemcpyHostToDevice), "upload pairs");
-    check(hipMemcpy(dR.ptr, R.data(), R.size() * sizeof(int), hipMemcpyHostToDevice), "upload R");
-    check(hipMemcpy(dkv.ptr, kvec.data(), kvec.size() * sizeof(double), hipMemcpyHostToDevice), "upload k");
+    check(gpuMemset(dxt.ptr, 0, nnr * sizeof(double2)), "clear X(R)");
+    check(gpuMemcpy(dpairs.ptr, pairs.data(), pairs.size() * sizeof(Pair), gpuMemcpyHostToDevice), "upload pairs");
+    check(gpuMemcpy(dR.ptr, R.data(), R.size() * sizeof(int), gpuMemcpyHostToDevice), "upload R");
+    check(gpuMemcpy(dkv.ptr, kvec.data(), kvec.size() * sizeof(double), gpuMemcpyHostToDevice), "upload k");
 
     if (nk > 0)
     {
@@ -408,18 +408,18 @@ void unfold(const std::vector<Pair>& pairs, const std::vector<int>& R, const std
             make_phase(dR.as<int>(), nr, dkv.as<double>() + 3 * k0, kn, dphase.as<double2>());
             for (int j = 0; j < kn; ++j)
             {
-                check(hipMemcpy(ddk.as<double2>() + nloc * j, dk[k0 + j], nloc * sizeof(double2), hipMemcpyHostToDevice),
+                check(gpuMemcpy(ddk.as<double2>() + nloc * j, dk[k0 + j], nloc * sizeof(double2), gpuMemcpyHostToDevice),
                       "upload D(k)");
             }
             const dim3 grid((width + threads - 1) / threads, static_cast<unsigned>(pairs.size()), depth);
-            hipLaunchKernelGGL(unfold_kernel, grid, dim3(threads), 0, 0, dpairs.as<Pair>(), dphase.as<double2>(),
+            unfold_kernel<<<grid, dim3(threads)>>>(dpairs.as<Pair>(), dphase.as<double2>(),
                                ddk.as<double2>(), kn, nrow, nloc, dxt.as<double2>());
-            check(hipGetLastError(), "unfold kernel");
+            check(gpuGetLastError(), "unfold kernel");
         }
     }
     if (store == Store::real || store == Store::complex)
     {
-        hipLaunchKernelGGL(store_plain_kernel, dim3(blocks_for(nnr)), dim3(threads), 0, 0, dxt.as<double2>(), nnr,
+        store_plain_kernel<<<dim3(blocks_for(nnr)), dim3(threads)>>>(dxt.as<double2>(), nnr,
                            keep_complex, dx.as<double>());
     }
     else
@@ -431,11 +431,11 @@ void unfold(const std::vector<Pair>& pairs, const std::vector<int>& R, const std
         }
         // Elements outside the pairs' blocks do not exist: the pairs tile the container.
         const dim3 grid(blocks_for(most), static_cast<unsigned>(pairs.size()));
-        hipLaunchKernelGGL(store_soc_kernel, grid, dim3(threads), 0, 0, dpairs.as<Pair>(), dxt.as<double2>(),
+        store_soc_kernel<<<grid, dim3(threads)>>>(dpairs.as<Pair>(), dxt.as<double2>(),
                            keep_complex, dx.as<double>());
     }
-    check(hipGetLastError(), "store kernel");
-    check(hipMemcpy(x, dx.ptr, x_bytes, hipMemcpyDeviceToHost), "download X(R)");
+    check(gpuGetLastError(), "store kernel");
+    check(gpuMemcpy(x, dx.ptr, x_bytes, gpuMemcpyDeviceToHost), "download X(R)");
 }
 
 void density(const std::complex<double>* v, const double* w, int n, int nb, const std::vector<int>& rows,
@@ -457,24 +457,24 @@ void density(const std::complex<double>* v, const double* w, int n, int nb, cons
     Device dv(static_cast<std::size_t>(n) * nb * chunk * sizeof(double2));
     Device dw(static_cast<std::size_t>(nb) * chunk * sizeof(double));
     Device dout(nloc * chunk * sizeof(double2));
-    check(hipMemcpy(drows.ptr, rows.data(), rows.size() * sizeof(int), hipMemcpyHostToDevice), "upload rows");
-    check(hipMemcpy(dcols.ptr, cols.data(), cols.size() * sizeof(int), hipMemcpyHostToDevice), "upload cols");
+    check(gpuMemcpy(drows.ptr, rows.data(), rows.size() * sizeof(int), gpuMemcpyHostToDevice), "upload rows");
+    check(gpuMemcpy(dcols.ptr, cols.data(), cols.size() * sizeof(int), gpuMemcpyHostToDevice), "upload cols");
     for (int k0 = 0; k0 < nk; k0 += chunk)
     {
         const int kn = std::min(chunk, nk - k0);
-        check(hipMemcpy(dv.ptr, v + static_cast<std::size_t>(n) * nb * k0,
-                        static_cast<std::size_t>(n) * nb * kn * sizeof(double2), hipMemcpyHostToDevice),
+        check(gpuMemcpy(dv.ptr, v + static_cast<std::size_t>(n) * nb * k0,
+                        static_cast<std::size_t>(n) * nb * kn * sizeof(double2), gpuMemcpyHostToDevice),
               "upload vectors");
-        check(hipMemcpy(dw.ptr, w + static_cast<std::size_t>(nb) * k0, static_cast<std::size_t>(nb) * kn * sizeof(double),
-                        hipMemcpyHostToDevice),
+        check(gpuMemcpy(dw.ptr, w + static_cast<std::size_t>(nb) * k0, static_cast<std::size_t>(nb) * kn * sizeof(double),
+                        gpuMemcpyHostToDevice),
               "upload weights");
         const dim3 grid((nrow + tile - 1) / tile, (ncol + tile - 1) / tile, kn);
-        hipLaunchKernelGGL(density_kernel, grid, dim3(tile, tile), 0, 0, dv.as<double2>(), dw.as<double>(), n, nb,
+        density_kernel<<<grid, dim3(tile, tile)>>>(dv.as<double2>(), dw.as<double>(), n, nb,
                            drows.as<int>(), nrow, dcols.as<int>(), ncol, dout.as<double2>());
-        check(hipGetLastError(), "density kernel");
+        check(gpuGetLastError(), "density kernel");
         for (int j = 0; j < kn; ++j)
         {
-            check(hipMemcpy(out[k0 + j], dout.as<double2>() + nloc * j, nloc * sizeof(double2), hipMemcpyDeviceToHost),
+            check(gpuMemcpy(out[k0 + j], dout.as<double2>() + nloc * j, nloc * sizeof(double2), gpuMemcpyDeviceToHost),
                   "download D(k)");
         }
     }

@@ -8,7 +8,7 @@
 #include "source_base/module_external/scalapack_connector.h"
 #include "source_base/timer.h"
 #include "source_psi/psi.h"
-#if defined(__ROCM) && defined(__MPI)
+#if (defined(__ROCM) || defined(__CUDA)) && defined(__MPI)
 #include "source_hamilt/module_hcontainer/hcontainer_fold.h"
 
 #include <algorithm>
@@ -290,11 +290,11 @@ void dm_from_psi(const Parallel_Orbitals* ParaV,
     ModuleBase::timer::end("elecstate", "dm_from_psi");
 }
 
-#if defined(__ROCM) && defined(__MPI)
+#if (defined(__ROCM) || defined(__CUDA)) && defined(__MPI)
 namespace
 {
 /**
- * @brief dm_from_psi on the DCU (ABACUS_HIP_FOLD=1)
+ * @brief dm_from_psi on the GPU (ABACUS_GPU_FOLD=1)
  *
  * Every process gathers all eigenvectors whole (they are small next to D(k)) and then builds its
  * own block of every D(k) in one batched product. Returns false on every process, with D(k)
@@ -437,9 +437,11 @@ void dm_from_psi(const Parallel_Orbitals* ParaV,
     assert(ParaV != nullptr);
     ModuleBase::TITLE("elecstate", "dm_from_psi");
     ModuleBase::timer::start("elecstate", "dm_from_psi");
-#if defined(__ROCM) && defined(__MPI)
-    if (hamilt::hip_fold_enabled() && dm_from_psi_hip(ParaV, wg, wfc, DM))
+#if (defined(__ROCM) || defined(__CUDA)) && defined(__MPI)
+    if (hamilt::gpu_fold_enabled() && dm_from_psi_hip(ParaV, wg, wfc, DM))
     {
+        static const int announced = std::fprintf(stdout, "GPU fold: dm_from_psi active\n");
+        (void)announced;
         ModuleBase::timer::end("elecstate", "dm_from_psi");
         return;
     }

@@ -19,7 +19,7 @@
 
 #include "module_operator_lcao/operator_lcao.h"
 #include "module_operator_lcao/overlap.h"
-#ifdef __ROCM
+#if defined(__ROCM) || defined(__CUDA)
 #include "source_hamilt/module_hcontainer/hcontainer_fold.h"
 #endif
 
@@ -254,7 +254,7 @@ void HamiltLCAO<TK, TR>::refresh(bool yes)
 
 namespace
 {
-#ifdef __ROCM
+#if defined(__ROCM) || defined(__CUDA)
 inline bool holds_complex(const double*)
 {
     return false;
@@ -264,7 +264,7 @@ inline bool holds_complex(const std::complex<double>*)
     return true;
 }
 
-// X(k) = sum_R exp(2 pi i k.R) X(R) for every k of kvec on the DCU, local column-major blocks.
+// X(k) = sum_R exp(2 pi i k.R) X(R) for every k of kvec on the GPU, local column-major blocks.
 template <typename TR>
 bool fold_to_k(const HContainer<TR>& c, const std::vector<double>& kvec, const int nrow, const int ncol,
                std::complex<double>* out)
@@ -304,8 +304,8 @@ template <typename TK, typename TR>
 bool HamiltLCAO<TK, TR>::updateHks(const std::vector<int>& iks, std::vector<TK>& hk, std::vector<TK>& sk,
                                    bool* sk_same)
 {
-#ifdef __ROCM
-    if (iks.empty() || !hip_fold_enabled() || (this->nspin != 1 && this->nspin != 4) || !this->hR || !this->sR || !this->hsk)
+#if defined(__ROCM) || defined(__CUDA)
+    if (iks.empty() || !gpu_fold_enabled() || (this->nspin != 1 && this->nspin != 4) || !this->hR || !this->sR || !this->hsk)
     {
         return false;
     }
@@ -424,7 +424,7 @@ bool HamiltLCAO<TK, TR>::updateHks(const std::vector<int>& iks, std::vector<TK>&
         ok = diff <= 1e-10 * std::max(1.0, scale);
         if (!ok)
         {
-            std::fprintf(stderr, "HIP fold: H(k) differs from updateHk by %.3e, using updateHk\n", diff);
+            std::fprintf(stderr, "GPU fold: H(k) differs from updateHk by %.3e, using updateHk\n", diff);
         }
         else if (reuse_sk)
         {

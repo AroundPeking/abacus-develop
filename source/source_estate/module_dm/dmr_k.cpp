@@ -6,7 +6,7 @@
 #include "source_base/constants.h"
 #include "source_base/timer.h"
 #include "source_cell/klist.h"
-#ifdef __ROCM
+#if defined(__ROCM) || defined(__CUDA)
 #include "source_hamilt/module_hcontainer/hcontainer_fold.h"
 
 #include <cstdio>
@@ -85,7 +85,7 @@ void accumulate_dmr(
 }
 
 // calculate DMR from DMK using blas for multi-k calculation
-#ifdef __ROCM
+#if defined(__ROCM) || defined(__CUDA)
 namespace
 {
 inline bool holds_complex(const double*)
@@ -99,7 +99,7 @@ inline bool holds_complex(const std::complex<double>*)
 } // namespace
 
 /**
- * @brief DM(R) from DM(k) of all k points on the DCU (ABACUS_HIP_FOLD=1), as accumulate_dmr does.
+ * @brief DM(R) from DM(k) of all k points on the GPU (ABACUS_GPU_FOLD=1), as accumulate_dmr does.
  *
  * Returns false on every process, leaving DM(R) to the CPU code, when any of them cannot.
  */
@@ -181,10 +181,12 @@ void cal_dmr(
                                  "ik_in out of range: must be -1 (all k) or 0 <= ik_in < nk");
     }
 
-#ifdef __ROCM
-    if (ik_in == -1 && hamilt::hip_fold_enabled()
+#if defined(__ROCM) || defined(__CUDA)
+    if (ik_in == -1 && hamilt::gpu_fold_enabled()
         && unfold_dmr_hip(dm.spin_mult, dm.nspin, dm._nk, dm._kvec_d, dm.dmk, dm.pv, dmR_out))
     {
+        static const int announced = std::fprintf(stdout, "GPU fold: cal_dmr active\n");
+        (void)announced;
         dm._dmr_ready = true;
         ModuleBase::timer::end("DensityMatrix", "cal_dmr");
         return;

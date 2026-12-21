@@ -35,6 +35,7 @@ project(
 option(ENABLE_MPI "Enable MPI" ON)
 option(ENABLE_OPENMP "Enable OpenMP" ON)
 option(USE_CUDA "Enable CUDA" OFF)
+option(ENABLE_DDLA_K_BATCH "Enable LibDDLA batched complex LCAO eigensolves" OFF)
 option(USE_ROCM "Enable ROCm" OFF)
 option(ENABLE_ROCSOLVER_K_BATCH "Enable experimental rocSOLVER batched complex LCAO eigensolves" OFF)
 option(USE_DSP "Enable DSP" OFF)
@@ -495,6 +496,15 @@ endif()
 # Warning: CMake add support to HIP in version 3.21. This is rather a new
 # version. Use cmake with AMD-ROCm:
 # https://rocmdocs.amd.com/en/latest/Installation_Guide/Using-CMake-with-AMD-ROCm.html
+if(ENABLE_DDLA_K_BATCH
+   AND NOT
+       (ENABLE_DDLA
+        AND ENABLE_ELPA
+        AND (USE_CUDA OR USE_ROCM)))
+  message(
+    FATAL_ERROR
+      "ENABLE_DDLA_K_BATCH requires ENABLE_DDLA, ELPA and CUDA or ROCm")
+endif()
 if(ENABLE_ROCSOLVER_K_BATCH AND NOT (USE_ROCM AND ENABLE_MPI AND ENABLE_ELPA AND ENABLE_LCAO))
   message(FATAL_ERROR "ENABLE_ROCSOLVER_K_BATCH needs ROCm, MPI, ELPA and LCAO")
 endif()

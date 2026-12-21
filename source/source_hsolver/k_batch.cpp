@@ -1,4 +1,8 @@
 #include "k_batch.h"
+#include "k_batch_panel.h"
+#ifdef ABACUS_DDLA_K_BATCH
+#include "k_batch_ddla.h"
+#endif
 #include "parallel_k2d.h"
 #include "k_batch_check.h"
 #include "hs_matrix.h"
@@ -10,8 +14,10 @@
 #include "source_base/tool_quit.h"
 
 #include <mpi.h>
+#ifdef ABACUS_ROCSOLVER_K_BATCH
 #include <hip/hip_runtime_api.h>
 #include <rocsolver/rocsolver.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -26,36 +32,10 @@ namespace hsolver
 namespace
 {
 using Z = std::complex<double>;
+using Panel = KBatchPanel;
+#ifdef ABACUS_ROCSOLVER_K_BATCH
 using RZ = rocblas_double_complex;
 static_assert(sizeof(Z) == sizeof(RZ), "complex ABI mismatch");
-
-struct Panel
-{
-    int n;
-    int bands;
-    int count;
-    std::vector<Z> h;
-    std::vector<Z> s;
-    std::vector<Z> vectors;
-    std::vector<double> values;
-    std::vector<int> status;
-    const Z* s_held = nullptr; // S of this panel kept from an earlier SCF step, used instead of s
-    long s_id = 0;             // id of the kept S that s_data() holds, 0 if it is not kept
-
-    const Z* s_data() const
-    {
-        return s_held != nullptr ? s_held : s.data();
-    }
-
-    Panel(int order, int nev, int capacity) : n(order), bands(nev), count(0)
-    {
-        h.resize(n * n * capacity);
-        s.resize(h.size());
-        vectors.resize(n * bands * capacity);
-        values.resize(n * capacity);
-        status.resize(capacity);
-    }
-};
 
 // Cholesky factor U (S = U^H U) of the S of a panel, kept on the device between SCF steps while
 // that S is kept unchanged (Panel::s_id). Lives as long as the process.
@@ -204,6 +184,8 @@ int solve_dcu(DevicePanel& device, Panel& p)
     ModuleBase::timer::end("KBatch", "solve_dcu");
     return status;
 }
+
+#endif
 
 // The global 2D layout of every process (its local rows and columns) and the pool it is in.
 struct Layouts
@@ -405,7 +387,14 @@ bool try_k_batch(Parallel_K2D<Z>& layout, HSMatrix<Z>& matrices, psi::Psi<Z>& wa
     std::string mode = option ? option : "";
     Parallel_Common::bcast_string(mode);
     if (mode.empty() || mode == "off") return false;
-    if (mode != "jacobi")
+    bool supported = false;
+#ifdef ABACUS_ROCSOLVER_K_BATCH
+    supported = mode == "jacobi";
+#endif
+#ifdef ABACUS_DDLA_K_BATCH
+    supported = supported || mode == "ddla";
+#endif
+    if (!supported)
     {
         ModuleBase::WARNING_QUIT("KBatch", "Unknown ABACUS_K_BATCH mode");
     }
@@ -430,9 +419,28 @@ bool try_k_batch(Parallel_K2D<Z>& layout, HSMatrix<Z>& matrices, psi::Psi<Z>& wa
         ModuleBase::WARNING_QUIT("KBatch", "ABACUS_K_WIDTH must be between 1 and 32");
     }
     width = std::min(width, max_count);
-    Panel p(order, bands, width);
+    // Reuse one host workspace across SCF calls. H, eigenvectors and
+    // statuses are overwritten for every active slot. Only the separately
+    // validated overlap cache can supply numerical data from an earlier call.
+    static thread_local std::unique_ptr<Panel> workspace;
+    if (!workspace || workspace->n != order || workspace->bands != bands
+        || workspace->status.size() != static_cast<std::size_t>(width))
+    {
+        workspace.reset();
+        workspace.reset(new Panel(order, bands, width));
+    }
+    Panel& p = *workspace;
+    p.s_held = nullptr;
+    p.s_id = 0;
+    p.count = 0;
+    int error = 0;
+#ifdef ABACUS_ROCSOLVER_K_BATCH
     DevicePanel device;
-    int error = !device.prepare(p);
+    if (mode == "jacobi") error = !device.prepare(p);
+#endif
+#ifdef ABACUS_DDLA_K_BATCH
+    if (mode == "ddla") error = !prepare_ddla_batch(p);
+#endif
     Parallel_Reduce::reduce_max(error);
     if (error)
     {
@@ -453,7 +461,7 @@ bool try_k_batch(Parallel_K2D<Z>& layout, HSMatrix<Z>& matrices, psi::Psi<Z>& wa
     double residual = 0;
     double orthogonality = 0;
     // Build each panel's H(k), S(k) together and move them in one exchange when the
-    // Hamiltonian can (ABACUS_HIP_FOLD); otherwise one k point at a time.
+    // Hamiltonian can (ABACUS_GPU_FOLD); otherwise one k point at a time.
     bool together = true;
     const Layouts lay = gather_layouts(*layout.get_p2D_global(), me);
     for (int first = 0; first < max_count; first += width)
@@ -493,7 +501,12 @@ bool try_k_batch(Parallel_K2D<Z>& layout, HSMatrix<Z>& matrices, psi::Psi<Z>& wa
         int status = 0;
         if (p.count > 0)
         {
-            status = solve_dcu(device, p);
+#ifdef ABACUS_ROCSOLVER_K_BATCH
+            if (mode == "jacobi") status = solve_dcu(device, p);
+#endif
+#ifdef ABACUS_DDLA_K_BATCH
+            if (mode == "ddla") status = solve_ddla_batch(p);
+#endif
         }
         error = status != 0 || !valid(p);
         if (!error && verify)

@@ -568,6 +568,9 @@ add_library(
   OBJECT
   source_main/driver.cpp
   source_main/driver_run.cpp)
+if(ENABLE_DDLA_K_BATCH)
+  target_compile_definitions(driver PRIVATE ABACUS_DDLA_K_BATCH)
+endif()
 
 # __USE_NVTX gates the NVTX code in source_base/timer.cpp (target base) and
 # source_main/driver.cpp (target driver), so it must be defined on those
@@ -652,6 +655,10 @@ if(USE_CUDA)
     source_pw/module_pwdft/kernels/cuda/vec_mul_vec_complex.cu
     source_pw/module_pwdft/kernels/cuda/exx_cal_energy_op.cu
     source_pw/module_pwdft/kernels/cuda/exx_batch_op.cu)
+  if(ENABLE_LCAO)
+    list(APPEND device_srcs
+         source_hamilt/module_hcontainer/kernel/fold_hip.hip.cu)
+  endif()
 endif()
 
 if(USE_ROCM)
