@@ -5,6 +5,8 @@
 #include "source_io/module_mulliken/output_dmk.h"
 #include "source_io/module_mulliken/output_sk.h"
 
+#include <sstream>
+
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -99,6 +101,27 @@ TYPED_TEST(OutputMullikenTest, nspin4)
     EXPECT_THAT(str, testing::HasSubstr("total charge    on atom 1     4.0000"));
     EXPECT_THAT(str, testing::HasSubstr("total magnetism on atom 1     0.0000     0.0000     2.0000"));
     remove("./mulliken.txt");
+}
+
+TEST(OutputMullikenSpinTest, Nspin4ZeroMomentPrintsZeroAngles)
+{
+    const int nspin = 4;
+    const int nw = 52;
+    Parallel_Orbitals paraV;
+    ASSERT_EQ(paraV.init(nw, nw, 1, MPI_COMM_WORLD, 0), 0);
+    CellIndex cell_index({"Si"}, {2}, {{2, 2, 1}}, nspin);
+    ModuleIO::Output_Sk<std::complex<double>> output_sk(nullptr, &paraV, nspin, 1);
+    ModuleIO::Output_DMK<std::complex<double>> output_dmk(nullptr, &paraV, nspin, 1);
+    ModuleIO::Output_Mulliken<std::complex<double>> mulliken(
+        &output_sk, &output_dmk, &paraV, &cell_index, {0}, nspin);
+
+    // charge, Mx, My, Mz: the first atom has no moment, the second one points along -z
+    const std::vector<std::vector<double>> atom_chg = {{4.0, 0.0, 0.0, 0.0}, {4.0, 0.0, 0.0, -1.0}};
+    std::ostringstream os;
+    mulliken.print_atom_mag(atom_chg, os);
+
+    EXPECT_THAT(os.str(), testing::Not(testing::HasSubstr("nan")));
+    EXPECT_THAT(os.str(), testing::HasSubstr("180.0000000000"));
 }
 
 #include "mpi.h"
