@@ -337,6 +337,8 @@ OBJS_GINT=batch_biggrid.o\
       big_grid.o\
       biggrid_info.o\
       divide_info.o\
+      grid_partition.o\
+      grid_redistribution.o\
       gint_atom.o\
       gint_common.o\
       gint_dvlocal.o\

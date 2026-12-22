@@ -1,5 +1,6 @@
 #include "gint_env_gamma.h"
 #include "gint_common.h"
+#include "grid_redistribution.h"
 #include "phi_operator.h"
 
 namespace ModuleGint
@@ -21,8 +22,10 @@ void Gint_env_gamma::cal_env_band(const int iband)
 {
     ModuleBase::TITLE("Gint", "cal_gint_env");
     ModuleBase::timer::start("Gint", "cal_gint_env");
-    ModuleBase::GlobalFunc::ZEROS(rho_, gint_info_->get_local_mgrid_num());
-    const double* wfc_gint_band = &wfc_gint_[iband * gint_info_->get_lgd()];
+    BoxOutput<double> out(gint_info_->get_redistribution(), std::vector<double *>(1, rho_));
+    double *rho = out.fields()[0];
+    ModuleBase::GlobalFunc::ZEROS(rho, gint_info_->get_local_mgrid_num());
+    const double *wfc_gint_band = &wfc_gint_[iband * gint_info_->get_lgd()];
 #pragma omp parallel
     {
         PhiOperator phi_op;
@@ -39,9 +42,10 @@ void Gint_env_gamma::cal_env_band(const int iband)
             const int phi_len = phi_op.get_rows() * phi_op.get_cols();
             phi.resize(phi_len);
             phi_op.set_phi(phi.data());
-            phi_op.cal_env_gamma(phi.data(), wfc_gint_band, gint_info_->get_trace_lo(), rho_);
+            phi_op.cal_env_gamma(phi.data(), wfc_gint_band, gint_info_->get_trace_lo(), rho);
         }
     }
+    out.store();
     ModuleBase::timer::end("Gint", "cal_gint_env");
 }
 
