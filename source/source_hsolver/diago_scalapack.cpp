@@ -11,7 +11,9 @@
 #include "source_base/matrix_block.h"
 #include "source_base/module_external/blacs_connector.h"
 #include "source_base/module_external/scalapack_connector.h"
+#include "source_base/tool_quit.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 
@@ -28,6 +30,9 @@ int blacs_grid_size(const int* const desc)
     return nprow * npcol;
 }
 } // namespace
+
+    template<typename T>
+    int DiagoScalapack<T>::degeneracy_max = 12; // The first guess follows SIESTA.
 
     template<>
     void DiagoScalapack<double>::diag(ModuleBase::MatrixBlock<double>& h_mat,
@@ -153,7 +158,7 @@ int blacs_grid_size(const int* const desc)
                                  + std::to_string(__LINE__));
 }
 
-    lwork = work[0];
+    lwork = work[0] + this->degeneracy_max * this->nlocal;
     work.resize(std::max(lwork,3), 0);
     liwork = iwork[0];
     iwork.resize(liwork, 0);
@@ -429,7 +434,13 @@ int blacs_grid_size(const int* const desc)
         }
         else
         {
-            this->degeneracy_max = degeneracy_need;
+            // Clusters change during the SCF. The margin keeps a slightly larger
+            // one from repeating the eigensolve again.
+            const int with_margin = degeneracy_need + degeneracy_need / 4;
+            this->degeneracy_max = std::min(with_margin, this->nlocal);
+            const std::string message = "a cluster of " + ModuleBase::GlobalFunc::TO_STRING(degeneracy_need + 1)
+                                        + " close eigenvalues needs more memory, the eigensolve is repeated";
+            ModuleBase::WARNING("DiagoScalapack", message);
             return;
         }
     }

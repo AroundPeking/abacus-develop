@@ -181,6 +181,22 @@ if(ENABLE_MPI)
     )
   endif()
 
+  # The test counts the ScaLAPACK calls with GNU linker wrappers.
+  if(ENABLE_LCAO AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    AddTest(
+      TARGET MODULE_HSOLVER_LCAO_scalapack
+      LIBS parameter base psi device
+      SOURCES test_diago_scalapack.cpp ../diago_scalapack.cpp
+    )
+    target_link_libraries(MODULE_HSOLVER_LCAO_scalapack PRIVATE
+      "-Wl,--wrap=pdsygvx_" "-Wl,--wrap=pzhegvx_")
+    add_test(
+      NAME MODULE_HSOLVER_LCAO_scalapack_np4
+      COMMAND mpirun -np 4 ./MODULE_HSOLVER_LCAO_scalapack
+      WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    )
+  endif()
+
   AddTest(
     TARGET MODULE_HSOLVER_linear_trans
     LIBS parameter base device MPI::MPI_CXX
