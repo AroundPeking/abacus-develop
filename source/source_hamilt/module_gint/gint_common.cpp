@@ -134,6 +134,46 @@ void hr_gint_to_hR(const HContainer<T>& hr_gint, HContainer<T>& hR)
     ModuleBase::timer::end("Gint", "hr_gint_to_hR");
 }
 
+#ifdef __MPI
+namespace
+{
+// Atom pairs and cells of hR within the orbital cutoffs, in the format of HContainer::get_ijr_info.
+// A rank needs all of them and not only those of its own grid points, because its matrix blocks
+// also receive the integrals from the grid points of the other ranks.
+std::vector<int> orbital_range_ijr(const UnitCell& ucell, const hamilt::HContainer<std::complex<double>>& hR)
+{
+    const double tolerance = 1.0e-6;
+    std::vector<int> ijr(1, 0);
+    for (int iap = 0; iap < hR.size_atom_pairs(); ++iap)
+    {
+        const hamilt::AtomPair<std::complex<double>>& pair = hR.get_atom_pair(iap);
+        const int iat1 = pair.get_atom_i();
+        const int iat2 = pair.get_atom_j();
+        const double rcut = ucell.atoms[ucell.iat2it[iat1]].Rcut + ucell.atoms[ucell.iat2it[iat2]].Rcut;
+        std::vector<int> cells;
+        for (int ir = 0; ir < pair.get_R_size(); ++ir)
+        {
+            const ModuleBase::Vector3<int> R_index = pair.get_R_index(ir);
+            if (ucell.cal_dtau(iat1, iat2, R_index).norm() * ucell.lat0 < rcut + tolerance)
+            {
+                cells.push_back(R_index.x);
+                cells.push_back(R_index.y);
+                cells.push_back(R_index.z);
+            }
+        }
+        if (!cells.empty())
+        {
+            ++ijr[0];
+            ijr.push_back(iat1);
+            ijr.push_back(iat2);
+            ijr.push_back(static_cast<int>(cells.size() / 3));
+            ijr.insert(ijr.end(), cells.begin(), cells.end());
+        }
+    }
+    return ijr;
+}
+} // namespace
+#endif
 
 void merge_hr_part_to_hR(const std::vector<hamilt::HContainer<double>>& hr_gint_tmp ,
                          hamilt::HContainer<std::complex<double>>* hR,
@@ -142,9 +182,9 @@ void merge_hr_part_to_hR(const std::vector<hamilt::HContainer<double>>& hr_gint_
     ModuleBase::timer::start("Gint_k", "transfer_pvpR");
 
     const UnitCell* ucell_in = gint_info.get_ucell();
-    // Both work containers hold only the (i, j, R) set of the grid integral. hR can hold many
-    // more R (with hybrid functionals it covers the EXX supercell); Veff is the first operator,
-    // so hR is zero there and only the grid R are written.
+    // The work containers hold only the orbital range. hR can hold many more R (with hybrid
+    // functionals it covers the EXX supercell); Veff is the first operator, so hR is zero there
+    // and only the orbital range is written.
     hamilt::HContainer<std::complex<double>> serial(ucell_in->nat);
     serial.insert_ijrs(&(gint_info.get_ijr_info()), *(ucell_in));
     serial.allocate(nullptr, true);
@@ -160,7 +200,8 @@ void merge_hr_part_to_hR(const std::vector<hamilt::HContainer<double>>& hr_gint_
     Parallel_Orbitals pv;
     pv.set(mg, ng, nb, blacs_ctxt);
     pv.set_atomic_trace(iat2iwt.data(), ucell_in->nat, mg);
-    hamilt::HContainer<std::complex<double>> block(&pv, nullptr, &(gint_info.get_ijr_info()));
+    const std::vector<int> block_ijr = orbital_range_ijr(*ucell_in, *hR);
+    hamilt::HContainer<std::complex<double>> block(&pv, nullptr, &block_ijr);
 #else
     hamilt::HContainer<std::complex<double>>& block = serial;
 #endif
