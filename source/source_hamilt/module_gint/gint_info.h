@@ -38,6 +38,8 @@ class GintInfo
 
   private:
     std::shared_ptr<HipGrid::Plan> hip_grid_;
+    // the big grids on the device in the order of the plan
+    std::vector<const BigGrid*> hip_order_;
     bool hip_grid_checked_ = false;
 
   public:

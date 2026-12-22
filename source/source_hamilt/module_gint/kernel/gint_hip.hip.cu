@@ -1,4 +1,5 @@
 #include "gint_hip.h"
+#include "gint_hip_sample.cuh"
 
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
@@ -46,6 +47,9 @@ struct Batch
 {
     int first;
     int size;
+    int pitch;
+    int image_begin;
+    int images;
     int pair_begin;
     int pairs;
 };
@@ -102,45 +106,12 @@ __global__ void gather(const Pair* pairs, const double* dm, int pitch, double* d
 
 constexpr int threads = 256;
 
-// Copy each grid's row-major phi (rows x pitch) into column-major rows x pitch
-// storage, so the density GEMM can run as phi^T * D with both operands untransposed.
-constexpr int tile = 32;
-__global__ void transpose_phi(const double* phi, int rows, int pitch, double* phit)
-{
-    __shared__ double buffer[tile][tile + 1];
-    const size_t panel = static_cast<size_t>(rows) * pitch;
-    const double* in = phi + blockIdx.z * panel;
-    double* out = phit + blockIdx.z * panel;
-    const int j0 = blockIdx.x * tile;
-    const int r0 = blockIdx.y * tile;
-    for (int y = threadIdx.y; y < tile; y += blockDim.y)
-    {
-        const int r = r0 + y;
-        const int j = j0 + threadIdx.x;
-        if (r < rows && j < pitch)
-        {
-            buffer[y][threadIdx.x] = in[static_cast<size_t>(r) * pitch + j];
-        }
-    }
-    __syncthreads();
-    for (int y = threadIdx.y; y < tile; y += blockDim.y)
-    {
-        const int j = j0 + y;
-        const int r = r0 + threadIdx.x;
-        if (r < rows && j < pitch)
-        {
-            out[static_cast<size_t>(j) * rows + r] = buffer[threadIdx.x][y];
-        }
-    }
-    return;
-}
-
 // rho(r) += sum_k phit(r, k) * phi_dm(r, k), both column-major rows x pitch per grid.
 // threadIdx.x walks grid points (coalesced), threadIdx.y splits the orbital sum.
 constexpr int reduce_points = 64;
 constexpr int reduce_slices = 16;
-__global__ void __launch_bounds__(reduce_points * reduce_slices) reduce_density_t(const double* phit, const double* phi_dm, int rows, int pitch,
-                                 const int* points, double* rho)
+__global__ void __launch_bounds__(reduce_points * reduce_slices)
+    reduce_density_t(const double* phit, const double* phi_dm, int rows, int pitch, const int* points, double* rho)
 {
     __shared__ double partial[reduce_slices][reduce_points];
     const size_t panel = static_cast<size_t>(rows) * pitch;
@@ -177,24 +148,31 @@ __global__ void __launch_bounds__(reduce_points * reduce_slices) reduce_density_
 struct Plan
 {
     int device = -1;
+    int grids = 0;
     int rows = 0;
     int pitch = 0;
     int batch = 0;
     int points = 0;
     int nnr = 0;
-    int capacity = 0;
-    int used = 0;
+    int max_pairs = 0;
+    int max_images = 0;
+    int used_grids = 0;
+    int used_pairs = 0;
+    int used_images = 0;
+    Tables tables{};
+    double* numbers = nullptr;
+    int* flags = nullptr;
     hipblasHandle_t handle = nullptr;
     double* force = nullptr;
     std::vector<int> owners;
     double* phi = nullptr;
     double* temp = nullptr;
-    double* phit = nullptr;
     double* dense = nullptr;
     double* mesh = nullptr;
     double* blocks = nullptr;
     int* indices = nullptr;
     Pair* pairs = nullptr;
+    Image* images = nullptr;
     std::vector<Batch> batches;
 
     ~Plan()
@@ -215,12 +193,14 @@ struct Plan
         (void)hipFree(force);
         (void)hipFree(phi);
         (void)hipFree(temp);
-        (void)hipFree(phit);
         (void)hipFree(dense);
         (void)hipFree(mesh);
         (void)hipFree(blocks);
         (void)hipFree(indices);
         (void)hipFree(pairs);
+        (void)hipFree(images);
+        (void)hipFree(numbers);
+        (void)hipFree(flags);
         if (previous != device)
         {
             (void)hipSetDevice(previous);
@@ -238,20 +218,71 @@ struct Plan
     }
 };
 
-std::shared_ptr<Plan> allocate(int grids, int rows, int pitch, int points, int nnr, int max_pairs)
+namespace
+{
+// Append one host table to a packed device buffer and return its device address.
+template <typename T>
+const T* append(std::vector<T>& packed, const std::vector<T>& table, const T* device)
+{
+    const size_t offset = packed.size();
+    packed.insert(packed.end(), table.begin(), table.end());
+    return device + offset;
+}
+
+bool upload_tables(Plan& p, const Orbitals& o)
+{
+    const size_t numbers = o.rcut.size() + o.dr.size() + o.psi.size() + o.dpsi.size() + o.mesh.size();
+    const size_t flags = o.counts.size() + o.lmax.size() + o.radial.size() + o.ylm.size();
+    if (!reserve(p.numbers, numbers) || !reserve(p.flags, flags))
+    {
+        return false;
+    }
+    std::vector<double> packed_numbers;
+    std::vector<int> packed_flags;
+    p.tables.radial_points = o.radial_points;
+    p.tables.max_orbitals = o.max_orbitals;
+    p.tables.rcut = append<double>(packed_numbers, o.rcut, p.numbers);
+    p.tables.dr = append<double>(packed_numbers, o.dr, p.numbers);
+    p.tables.psi = append<double>(packed_numbers, o.psi, p.numbers);
+    p.tables.dpsi = append<double>(packed_numbers, o.dpsi, p.numbers);
+    p.tables.mesh = append<double>(packed_numbers, o.mesh, p.numbers);
+    p.tables.counts = append<int>(packed_flags, o.counts, p.flags);
+    p.tables.lmax = append<int>(packed_flags, o.lmax, p.flags);
+    p.tables.radial = append<int>(packed_flags, o.radial, p.flags);
+    p.tables.ylm = append<int>(packed_flags, o.ylm, p.flags);
+    check(hipMemcpy(p.numbers, packed_numbers.data(), numbers * sizeof(double), hipMemcpyHostToDevice));
+    check(hipMemcpy(p.flags, packed_flags.data(), flags * sizeof(int), hipMemcpyHostToDevice));
+    return true;
+}
+
+// Evaluate the orbitals of one batch into p.phi.
+void sample(Plan& p, const Batch& b, int row_stride, int column_stride)
+{
+    const size_t panel = static_cast<size_t>(b.pitch) * p.rows;
+    check(hipMemset(p.phi, 0, b.size * panel * sizeof(double)));
+    sample_orbitals<<<b.images, sample_threads>>>(p.images + b.image_begin, p.tables, p.rows, panel, row_stride,
+                                                  column_stride, p.phi);
+    check(hipGetLastError());
+}
+} // namespace
+
+std::shared_ptr<Plan> allocate(int grids, int rows, int pitch, int points, int nnr, int max_pairs, int max_images,
+                               const Orbitals& orbitals)
 {
     const size_t square = static_cast<size_t>(pitch) * pitch;
     const size_t panel = static_cast<size_t>(pitch) * rows;
     // Bound the transient GEMM buffers and reserve at least half the available
     // memory for ELPA, EXX and the rest of the application.
     const size_t limit = 256u * 1024 * 1024 / sizeof(double);
-    if (!square || !panel || !max_pairs || square + panel > limit)
+    if (!square || !panel || !max_pairs || !max_images || square + panel > limit)
     {
         return {};
     }
     const int batch = std::min(16, static_cast<int>(limit / (square + panel)));
-    const size_t elements = grids * panel + batch * (square + 2 * panel) + points + nnr;
-    const size_t bytes = elements * sizeof(double) + points * sizeof(int) + max_pairs * sizeof(Pair);
+    const size_t samples = static_cast<size_t>(grids) * rows;
+    const size_t elements = batch * (square + 2 * panel) + points + nnr;
+    const size_t bytes = elements * sizeof(double) + samples * sizeof(int) + max_pairs * sizeof(Pair)
+                         + max_images * sizeof(Image);
     size_t available = 0;
     size_t total = 0;
     check(hipMemGetInfo(&available, &total));
@@ -259,17 +290,19 @@ std::shared_ptr<Plan> allocate(int grids, int rows, int pitch, int points, int n
     {
         return {};
     }
-    auto p = std::make_shared<Plan>();
+    std::shared_ptr<Plan> p = std::make_shared<Plan>();
     check(hipGetDevice(&p->device));
+    p->grids = grids;
     p->rows = rows;
     p->pitch = pitch;
     p->batch = batch;
     p->points = points;
     p->nnr = nnr;
-    p->capacity = max_pairs;
-    if (!reserve(p->phi, grids * panel) || !reserve(p->temp, batch * panel) || !reserve(p->phit, batch * panel)
-        || !reserve(p->dense, batch * square) || !reserve(p->blocks, nnr)
-        || !reserve(p->indices, points) || !reserve(p->pairs, max_pairs) || !reserve(p->mesh, points))
+    p->max_pairs = max_pairs;
+    p->max_images = max_images;
+    if (!reserve(p->phi, batch * panel) || !reserve(p->temp, batch * panel) || !reserve(p->dense, batch * square)
+        || !reserve(p->blocks, nnr) || !reserve(p->indices, samples) || !reserve(p->pairs, max_pairs)
+        || !reserve(p->images, max_images) || !reserve(p->mesh, points) || !upload_tables(*p, orbitals))
     {
         return {};
     }
@@ -282,44 +315,53 @@ int batch_size(const Plan& plan)
     return plan.batch;
 }
 
-void upload(Plan& p, int first, int n, const double* phi, const int* points, const std::vector<Pair>& pairs)
+void upload(Plan& p, int n, int pitch, const std::vector<int>& points, const std::vector<Image>& images,
+            const std::vector<Pair>& pairs)
 {
-    const size_t start = static_cast<size_t>(first) * p.rows;
-    const size_t count = static_cast<size_t>(n) * p.rows;
-    if (n > p.batch || start + count > p.points || pairs.size() > static_cast<size_t>(p.capacity - p.used))
+    const size_t start = static_cast<size_t>(p.used_grids) * p.rows;
+    if (n > p.batch || n > p.grids - p.used_grids || pitch > p.pitch
+        || points.size() != static_cast<size_t>(n) * p.rows || images.empty() || pairs.empty()
+        || images.size() > static_cast<size_t>(p.max_images - p.used_images)
+        || pairs.size() > static_cast<size_t>(p.max_pairs - p.used_pairs))
     {
         throw std::runtime_error("HIP Gint: grid metadata exceeds plan capacity");
     }
-    check(hipMemcpy(p.phi + start * p.pitch, phi, count * p.pitch * sizeof(double), hipMemcpyHostToDevice));
-    check(hipMemcpy(p.indices + start, points, count * sizeof(int), hipMemcpyHostToDevice));
-    if (!pairs.empty())
-    {
-        check(hipMemcpy(p.pairs + p.used, pairs.data(), pairs.size() * sizeof(Pair), hipMemcpyHostToDevice));
-        const int length = static_cast<int>(pairs.size());
-        p.batches.push_back({first, n, p.used, length});
-        p.used += length;
-    }
+    check(hipMemcpy(p.indices + start, points.data(), points.size() * sizeof(int), hipMemcpyHostToDevice));
+    check(hipMemcpy(p.images + p.used_images, images.data(), images.size() * sizeof(Image), hipMemcpyHostToDevice));
+    check(hipMemcpy(p.pairs + p.used_pairs, pairs.data(), pairs.size() * sizeof(Pair), hipMemcpyHostToDevice));
+    Batch batch;
+    batch.first = p.used_grids;
+    batch.size = n;
+    batch.pitch = pitch;
+    batch.image_begin = p.used_images;
+    batch.images = static_cast<int>(images.size());
+    batch.pair_begin = p.used_pairs;
+    batch.pairs = static_cast<int>(pairs.size());
+    p.batches.push_back(batch);
+    p.used_grids += n;
+    p.used_images += batch.images;
+    p.used_pairs += batch.pairs;
 }
 
 void potential(Plan& p, const double* v, double volume, double* hr)
 {
     p.check_device();
-    const int ld = p.pitch;
-    const int panel = ld * p.rows;
-    const int square = ld * ld;
     const double one = 1;
     const double zero = 0;
     check(hipMemcpy(p.mesh, v, p.points * sizeof(double), hipMemcpyHostToDevice));
     check(hipMemset(p.blocks, 0, p.nnr * sizeof(double)));
-    for (const auto& b : p.batches)
+    for (const Batch& b : p.batches)
     {
+        const int ld = b.pitch;
+        const int panel = ld * p.rows;
+        const int square = ld * ld;
         const size_t start = static_cast<size_t>(b.first) * p.rows;
-        const double* phi = p.phi + start * ld;
-        weight<<<b.size * p.rows, threads>>>(phi, p.mesh, p.indices + start, volume, ld, p.temp);
+        sample(p, b, ld, 1);
+        weight<<<b.size * p.rows, threads>>>(p.phi, p.mesh, p.indices + start, volume, ld, p.temp);
         check(hipGetLastError());
         // hipBLAS sees the transpose of each row-major matrix.
         blas_check(hipblasDgemmStridedBatched(p.handle, HIPBLAS_OP_N, HIPBLAS_OP_T, ld, ld, p.rows,
-                                              &one, p.temp, ld, panel, phi, ld, panel,
+                                              &one, p.temp, ld, panel, p.phi, ld, panel,
                                               &zero, p.dense, ld, square, b.size));
         scatter<<<b.pairs, threads>>>(p.pairs + b.pair_begin, p.dense, ld, p.blocks);
         check(hipGetLastError());
@@ -331,31 +373,28 @@ void potential(Plan& p, const double* v, double volume, double* hr)
 void density(Plan& p, const double* dm, double* rho, bool symmetric)
 {
     p.check_device();
-    const int ld = p.pitch;
-    const int panel = ld * p.rows;
-    const int square = ld * ld;
     const double one = 1;
     const double zero = 0;
     check(hipMemcpy(p.blocks, dm, p.nnr * sizeof(double), hipMemcpyHostToDevice));
     check(hipMemcpy(p.mesh, rho, p.points * sizeof(double), hipMemcpyHostToDevice));
-    for (const auto& b : p.batches)
+    for (const Batch& b : p.batches)
     {
+        const int ld = b.pitch;
+        const int panel = ld * p.rows;
+        const int square = ld * ld;
         const size_t start = static_cast<size_t>(b.first) * p.rows;
-        const double* phi = p.phi + start * ld;
-        check(hipMemset(p.dense, 0, b.size * square * sizeof(double)));
+        check(hipMemset(p.dense, 0, static_cast<size_t>(b.size) * square * sizeof(double)));
         gather<<<b.pairs, threads>>>(p.pairs + b.pair_begin, p.blocks, ld, p.dense, symmetric);
         check(hipGetLastError());
         // rho_r = phi_r^T D phi_r is evaluated as (phi^T D)_r . phi_r with phi^T stored
         // column-major: on gfx906 this NN GEMM (rows x ld x ld) runs about 3x faster
         // than D * phi (ld x rows x ld).
-        transpose_phi<<<dim3((ld + tile - 1) / tile, (p.rows + tile - 1) / tile, b.size), dim3(tile, 8)>>>(
-            phi, p.rows, ld, p.phit);
-        check(hipGetLastError());
+        sample(p, b, 1, p.rows);
         blas_check(hipblasDgemmStridedBatched(p.handle, HIPBLAS_OP_N, HIPBLAS_OP_N, p.rows, ld, ld,
-                                              &one, p.phit, p.rows, panel, p.dense, ld, square,
+                                              &one, p.phi, p.rows, panel, p.dense, ld, square,
                                               &zero, p.temp, p.rows, panel, b.size));
         reduce_density_t<<<dim3((p.rows + reduce_points - 1) / reduce_points, b.size),
-                           dim3(reduce_points, reduce_slices)>>>(p.phit, p.temp, p.rows, ld,
+                           dim3(reduce_points, reduce_slices)>>>(p.phi, p.temp, p.rows, ld,
                                                                  p.indices + start, p.mesh);
         check(hipGetLastError());
     }
@@ -391,7 +430,7 @@ bool reserve_force(Plan& p, int& pitch)
         return true;
     }
     pitch = p.pitch;
-    const size_t columns = static_cast<size_t>(pitch) * (p.points / p.rows);
+    const size_t columns = static_cast<size_t>(pitch) * p.grids;
     const size_t elements = columns * (4 * p.rows + 3);
     size_t available = 0;
     size_t total = 0;
@@ -403,7 +442,7 @@ bool reserve_force(Plan& p, int& pitch)
 
 void upload_force(Plan& p, int first, int grids, const double* values, const int* owners)
 {
-    const size_t stride = static_cast<size_t>(p.points) * p.pitch;
+    const size_t stride = static_cast<size_t>(p.grids) * p.rows * p.pitch;
     const size_t col = static_cast<size_t>(first) * p.pitch;
     const size_t count = static_cast<size_t>(grids) * p.pitch;
     if (!p.force || col + count > p.owners.size()) throw std::out_of_range("HIP force grids");
@@ -421,7 +460,7 @@ void force(Plan& p, const double* dm, const double* v, double volume, double* re
     const int ld = p.pitch;
     const int panel = ld * p.rows;
     const int square = ld * ld;
-    const size_t stride = static_cast<size_t>(p.points) * ld;
+    const size_t stride = static_cast<size_t>(p.grids) * p.rows * ld;
     double* out = p.force + 4 * stride;
     const double one = 1.;
     const double zero = 0.;
@@ -435,11 +474,11 @@ void force(Plan& p, const double* dm, const double* v, double volume, double* re
         check(hipMemset(p.dense, 0, b.size * square * sizeof(double)));
         gather<<<b.pairs, threads>>>(p.pairs + b.pair_begin, p.blocks, ld, p.dense, false);
         check(hipGetLastError());
-        weight<<<b.size * p.rows, threads>>>(phi, p.mesh, p.indices + start, volume, ld, p.phit);
+        weight<<<b.size * p.rows, threads>>>(phi, p.mesh, p.indices + start, volume, ld, p.phi);
         check(hipGetLastError());
         // Row-major (V * phi) D is D^T (V * phi)^T in column-major BLAS.
         blas_check(hipblasDgemmStridedBatched(p.handle, HIPBLAS_OP_N, HIPBLAS_OP_N, ld, p.rows, ld,
-                                              &one, p.dense, ld, square, p.phit, ld, panel,
+                                              &one, p.dense, ld, square, p.phi, ld, panel,
                                               &zero, p.temp, ld, panel, b.size));
         reduce_force_columns<<<dim3((ld + threads - 1) / threads, b.size), threads>>>(
             p.temp, phi, ld, p.rows, stride, out + 3 * static_cast<size_t>(b.first) * ld);

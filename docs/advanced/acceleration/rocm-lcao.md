@@ -2,18 +2,20 @@
 
 For a nonmagnetic multi-k calculation built with `USE_ROCM=ON` and
 `ENABLE_LCAO=ON`, set `device gpu`, `nspin 1` and `gamma_only 0` in INPUT.
-Export the following environment variables to every MPI rank before launch.
-Both overrides are disabled by default.
+The FP64 grid integration then runs on the GPU. Export the following
+environment variables to every MPI rank before launch to change the defaults.
 
 ```sh
-export ABACUS_HIP_GINT=1
-export ABACUS_ELPA_CPU=1
+export ABACUS_HIP_GINT=0   # grid integration on the CPU
+export ABACUS_ELPA_CPU=1   # native ELPA on the CPU
 ```
 
-* `ABACUS_HIP_GINT=1` enables experimental FP64 grid integration for the local
-  potential and the charge density from a symmetric density matrix. Each
-  rank samples its local orbitals once per grid geometry and caches them on
-  its current GPU. The implementation uses hipBLAS for the batched products.
+* The GPU grid integration covers the local
+  potential and the charge density from a symmetric density matrix. The
+  orbitals are evaluated on the current GPU for up to 16 big grids at a time
+  and are not kept, so the device memory does not grow with the number of
+  grid points times orbitals. The implementation uses hipBLAS for the batched
+  products.
   Check for `HIP Gint FP64 ready` on each rank. Unsupported grid sizes and
   insufficient memory for the initial workspace use the CPU implementation.
   It covers multi-k `nspin 1` and `nspin 4` (spin-orbit coupling and
@@ -62,15 +64,15 @@ when they exceed the timer reporting threshold.
 With `cal_force 1`, the analytical exchange derivatives still use LibRI.
 Use a Libxc build with third derivatives (KXC) for LR gradients. Stress,
 rotated auxiliary bases and multiple exchange channels are unsupported.
-The orbital grid cache is optional and requires `device gpu` and
-`ABACUS_HIP_GINT=1` for the two-spin Gamma path. It retains both image
+The grid integration on the DCU for the two-spin Gamma path requires
+`device gpu`. Turn it off with `ABACUS_HIP_GINT=0`. It retains both image
 directions for a nonsymmetric transition density. Confirm the device has
 room for the grid and the exchange workspace together.
 
 ### Real Gamma force integration
 
-For two-spin FP64 calculations with `device gpu`, `ABACUS_HIP_GINT=1`
-and no stress, `ABACUS_HIP_GINT_FORCE=1` enables local-potential forces
+For two-spin FP64 calculations with `device gpu` and no stress,
+`ABACUS_HIP_GINT_FORCE=1` enables local-potential forces
 on the DCU. The grid plan samples orbitals and their three derivatives
 at the current geometry, then reuses the samples across applications.
 The force path accepts either one or both spin channels and uses both
@@ -227,3 +229,13 @@ the final energy by at most 2e-8 eV:
 | 9x9x9 mesh, no spin-orbit coupling | 72 -> 32 | 340 s -> 283 s |
 | 3x3x3 mesh, spin-orbit coupling | 78 -> 35 | 470 s -> 389 s |
 | 3x3x3 mesh, no spin-orbit coupling | 73 -> 32 | 217 s -> 192 s |
+
+### Distribution of the grid points
+
+The FFT grid is distributed in slabs along the third lattice vector. For a
+layer or a molecule in vacuum only a few slabs contain orbitals. If one rank
+would do over 20 % more work than the average, the grid integration cuts the
+cell into boxes of nearly equal work instead. The potential and the density
+move between the slabs and the boxes in every call. This applies to the CPU,
+CUDA and ROCm paths and needs no input. The `GridRedistribution exchange`
+timer appears when the boxes are in use.
