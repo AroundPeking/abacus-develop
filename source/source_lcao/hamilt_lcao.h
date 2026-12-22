@@ -126,12 +126,12 @@ class HamiltLCAO : public Hamilt<TK>
     }
 #endif
 
-    /// Atom pairs and cells (HContainer::get_ijr_info) H(R) held before exact exchange added the
-    /// cells of the Born-von Karman supercell; empty when exact exchange did not change H(R).
-    /// Every other term of H(R), and D(R) for them, lives within this orbital range.
-    const std::vector<int>& get_orbital_ijr() const
+    /// Atom pairs and cells of H(R), in the format of HContainer::get_ijr_info(), before exact exchange
+    /// added all cells of the Born-von Karman supercell. Empty if exact exchange added nothing on this
+    /// rank, or if this rank held no atom pair before.
+    const std::vector<int>& get_ijr_before_exx() const
     {
-        return this->orbital_ijr_;
+        return this->ijr_before_exx_;
     }
 
     /// get hRS2 buffer for NSPIN=2 case (spin-up in first half, spin-down in second half)
@@ -196,8 +196,8 @@ class HamiltLCAO : public Hamilt<TK>
 
     int refresh_times = 1;
 
-    //! sparsity of H(R) before exact exchange extended it, see get_orbital_ijr()
-    std::vector<int> orbital_ijr_;
+    //! see get_ijr_before_exx()
+    std::vector<int> ijr_before_exx_;
 
     //! updateHks: H(k) of the operators' separate H(R) terms by k-point list, for separate_version_
     std::map<std::vector<int>, std::vector<TK>> separate_hk_;

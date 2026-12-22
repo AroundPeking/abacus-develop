@@ -120,6 +120,32 @@ void LCAO_domain::set_pot(
     return;
 }
 
+template <typename TK, typename TR>
+void LCAO_domain::init_dmr(
+    const Input_para& inp,
+    const hamilt::HamiltLCAO<TK, TR>& hamilt_lcao,
+    module_dm::DensityMatrix<TK, double>& dm)
+{
+    const hamilt::HContainer<TR>& hr = *hamilt_lcao.getHR();
+    const std::vector<int>& ijr_info = hamilt_lcao.get_ijr_before_exx();
+    // Input, output, forces and stress, RT-TDDFT and on-site moments use DM(R) over the range of H(R).
+    const bool full_range = inp.out_dmr[0] != 0 || inp.out_dm_npz || inp.init_chg == "dm"
+                            || inp.init_chg == "dm_no_renormalize" || inp.cal_force || inp.cal_stress
+                            || inp.esolver_type == "tddft" || inp.onsite_radius > 0;
+    if (full_range || ijr_info.empty())
+    {
+        dm.init_dmr(hr);
+        return;
+    }
+    hamilt::HContainer<TR> pattern(hr.get_paraV());
+    pattern.insert_ijrs(&ijr_info);
+    if (hr.is_gamma_only())
+    {
+        pattern.fix_gamma();
+    }
+    dm.init_dmr(pattern);
+}
+
 template <typename TK>
 void LCAO_domain::init_dm_from_file(
     const std::string& readin_dir,
@@ -311,6 +337,19 @@ template void LCAO_domain::set_pot<std::complex<double>>(
         Setup_DeePKS<std::complex<double>> &deepks,
         const Input_para &inp,
         Exx_Info& exx_info);
+
+template void LCAO_domain::init_dmr<double, double>(
+    const Input_para& inp,
+    const hamilt::HamiltLCAO<double, double>& hamilt_lcao,
+    module_dm::DensityMatrix<double, double>& dm);
+template void LCAO_domain::init_dmr<std::complex<double>, double>(
+    const Input_para& inp,
+    const hamilt::HamiltLCAO<std::complex<double>, double>& hamilt_lcao,
+    module_dm::DensityMatrix<std::complex<double>, double>& dm);
+template void LCAO_domain::init_dmr<std::complex<double>, std::complex<double>>(
+    const Input_para& inp,
+    const hamilt::HamiltLCAO<std::complex<double>, std::complex<double>>& hamilt_lcao,
+    module_dm::DensityMatrix<std::complex<double>, double>& dm);
 
 template void LCAO_domain::init_dm_from_file<double>(
     const std::string& readin_dir,
