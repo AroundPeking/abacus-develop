@@ -1,6 +1,9 @@
 #ifndef ABACUS_RPA_OVERLAP_SOLVER_H
 #define ABACUS_RPA_OVERLAP_SOLVER_H
 
+#ifdef __MPI
+#include <mpi.h>
+#endif
 #include <complex>
 #include <string>
 #include <vector>
@@ -18,6 +21,55 @@ enum class OverlapSolverBackend
     Scalapack,
     Lapack,
 };
+
+#ifdef __MPI
+struct BlacsGrid2D
+{
+    MPI_Comm comm = MPI_COMM_SELF;
+    int nproc = 1;
+    int rank = 0;
+    int ictxt = -1;
+    int nprow = 1;
+    int npcol = 1;
+    int myprow = 0;
+    int mypcol = 0;
+    int n = 0;
+    int nb = 64;
+    int nrows_loc = 0;
+    int ncols_loc = 0;
+    int lld = 1;
+    int desc[9] = {0};
+
+    BlacsGrid2D(int n_in, MPI_Comm comm_in);
+    ~BlacsGrid2D();
+    void invert_real(OverlapSolverBackend backend, int device, double cutoff,
+                     std::vector<double>& local, std::vector<double>& inverse) const;
+    BlacsGrid2D(const BlacsGrid2D&) = delete;
+    BlacsGrid2D& operator=(const BlacsGrid2D&) = delete;
+
+    inline int global_to_local_row(int gi) const
+    {
+        const int blk = gi / nb;
+        if (blk % nprow != myprow) return -1;
+        return (blk / nprow) * nb + (gi % nb);
+    }
+
+    inline int global_to_local_col(int gj) const
+    {
+        const int blk = gj / nb;
+        if (blk % npcol != mypcol) return -1;
+        return (blk / npcol) * nb + (gj % nb);
+    }
+
+    inline int local_to_global_col(int lc) const
+    {
+        const int blk = lc / nb;
+        return (blk * npcol + mypcol) * nb + (lc % nb);
+    }
+};
+
+OverlapSolverBackend select_overlap_solver(OverlapSolverBackend requested, MPI_Comm comm, int n, int& device);
+#endif
 
 struct OverlapBlockView
 {

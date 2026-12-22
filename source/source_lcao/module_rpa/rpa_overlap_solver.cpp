@@ -2,6 +2,7 @@
 
 
 #ifdef __MPI
+#include "source_base/parallel_comm.h"
 #include "source_base/module_external/blacs_connector.h"
 #include "source_base/module_external/scalapack_connector.h"
 #include <mpi.h>
@@ -366,84 +367,48 @@ void invert_local_lapack(int n,
 
 #ifdef __MPI
 
-struct BlacsGrid2D
+} // namespace
+
+BlacsGrid2D::BlacsGrid2D(int n_in, MPI_Comm comm_in) : comm(comm_in), n(n_in)
 {
-    MPI_Comm comm = MPI_COMM_SELF;
-    int nproc = 1;
-    int rank = 0;
-    int ictxt = -1;
-    int nprow = 1;
-    int npcol = 1;
-    int myprow = 0;
-    int mypcol = 0;
-    int n = 0;
-    int nb = 64;
-    int nrows_loc = 0;
-    int ncols_loc = 0;
-    int lld = 1;
-    int desc[9] = {0};
-
-    BlacsGrid2D(int n_in, MPI_Comm comm_in) : comm(comm_in), n(n_in)
+    const MPICommGroup group(comm);
+    nproc = group.gsize;
+    rank = group.grank;
+    nprow = static_cast<int>(std::floor(std::sqrt(static_cast<double>(nproc))));
+    while (nprow > 1 && (nproc % nprow) != 0)
     {
-        MPI_Comm_size(comm, &nproc);
-        MPI_Comm_rank(comm, &rank);
-        nprow = static_cast<int>(std::floor(std::sqrt(static_cast<double>(nproc))));
-        while (nprow > 1 && (nproc % nprow) != 0)
-        {
-            --nprow;
-        }
-        npcol = nproc / nprow;
-
-        ictxt = Csys2blacs_handle(comm);
-        char layout = 'R';
-        Cblacs_gridinit(&ictxt, &layout, nprow, npcol);
-        Cblacs_gridinfo(ictxt, &nprow, &npcol, &myprow, &mypcol);
-
-        nb = std::min(64, std::max(1, n));
-        const int izero = 0;
-        nrows_loc = numroc_(&n, &nb, &myprow, &izero, &nprow);
-        ncols_loc = numroc_(&n, &nb, &mypcol, &izero, &npcol);
-        lld = std::max(1, nrows_loc);
-        int info = 0;
-        descinit_(desc, &n, &n, &nb, &nb, &izero, &izero, &ictxt, &lld, &info);
-        if (info != 0)
-        {
-            throw std::runtime_error("descinit_ failed in RPA overlap solver, info=" + std::to_string(info));
-        }
+        --nprow;
     }
+    npcol = nproc / nprow;
 
-    ~BlacsGrid2D()
+    ictxt = Csys2blacs_handle(comm);
+    char layout = 'R';
+    Cblacs_gridinit(&ictxt, &layout, nprow, npcol);
+    Cblacs_gridinfo(ictxt, &nprow, &npcol, &myprow, &mypcol);
+
+    nb = std::min(64, std::max(1, n));
+    const int izero = 0;
+    nrows_loc = numroc_(&n, &nb, &myprow, &izero, &nprow);
+    ncols_loc = numroc_(&n, &nb, &mypcol, &izero, &npcol);
+    lld = std::max(1, nrows_loc);
+    int info = 0;
+    descinit_(desc, &n, &n, &nb, &nb, &izero, &izero, &ictxt, &lld, &info);
+    if (info != 0)
     {
-        if (ictxt >= 0)
-        {
-            Cblacs_gridexit(ictxt);
-        }
+        throw std::runtime_error("descinit_ failed in RPA overlap solver, info=" + std::to_string(info));
     }
+}
 
-    BlacsGrid2D(const BlacsGrid2D&) = delete;
-    BlacsGrid2D& operator=(const BlacsGrid2D&) = delete;
-
-    inline int global_to_local_row(int gi) const
+BlacsGrid2D::~BlacsGrid2D()
+{
+    if (ictxt >= 0)
     {
-        const int blk = gi / nb;
-        if (blk % nprow != myprow) return -1;
-        return (blk / nprow) * nb + (gi % nb);
+        Cblacs_gridexit(ictxt);
     }
+}
 
-    inline int global_to_local_col(int gj) const
-    {
-        const int blk = gj / nb;
-        if (blk % npcol != mypcol) return -1;
-        return (blk / npcol) * nb + (gj % nb);
-    }
-
-    inline int local_to_global_col(int lc) const
-    {
-        const int blk = lc / nb;
-        return (blk * npcol + mypcol) * nb + (lc % nb);
-    }
-};
-
+namespace
+{
 bool check_gpu_one_rank_per_device(MPI_Comm comm, int& device_id)
 {
     device_id = 0;
@@ -1214,16 +1179,13 @@ OverlapSolverBackend resolve_backend(OverlapSolverBackend requested, MPI_Comm co
 }
 
 template <typename Scalar>
-void solve_distributed_typed(const BlacsGrid2D& grid,
-                             OverlapSolverBackend backend,
-                             int device_id,
-                             const std::vector<OverlapBlockView>& blocks,
-                             double cutoff)
+void invert_distributed(const BlacsGrid2D& grid,
+                        OverlapSolverBackend backend,
+                        int device_id,
+                        double cutoff,
+                        std::vector<Scalar>& a_loc,
+                        std::vector<Scalar>& c_loc)
 {
-    std::vector<Scalar> a_loc;
-    scatter_blocks_to_2d(grid, blocks, a_loc);
-
-    std::vector<Scalar> c_loc;
     switch (backend)
     {
 #if defined(__DDLA)
@@ -1255,13 +1217,39 @@ void solve_distributed_typed(const BlacsGrid2D& grid,
     default:
         throw std::runtime_error("Unsupported distributed overlap backend");
     }
+}
 
+template <typename Scalar>
+void solve_distributed_typed(const BlacsGrid2D& grid,
+                             OverlapSolverBackend backend,
+                             int device_id,
+                             const std::vector<OverlapBlockView>& blocks,
+                             double cutoff)
+{
+    std::vector<Scalar> a_loc;
+    scatter_blocks_to_2d(grid, blocks, a_loc);
+
+    std::vector<Scalar> c_loc;
+    invert_distributed(grid, backend, device_id, cutoff, a_loc, c_loc);
     gather_2d_to_blocks(grid, c_loc, blocks);
 }
 
 #endif // __MPI
 
 } // namespace
+
+#ifdef __MPI
+OverlapSolverBackend select_overlap_solver(OverlapSolverBackend requested, MPI_Comm comm, int n, int& device)
+{
+    return resolve_backend(requested, comm, n, device);
+}
+
+void BlacsGrid2D::invert_real(OverlapSolverBackend backend, int device, double cutoff,
+                              std::vector<double>& local, std::vector<double>& inverse) const
+{
+    invert_distributed(*this, backend, device, cutoff, local, inverse);
+}
+#endif
 
 std::string invert_overlap_matrix_unified(int n,
                                           const std::vector<OverlapBlockView>& blocks,

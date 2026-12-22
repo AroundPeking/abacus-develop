@@ -66,6 +66,15 @@ public:
 		const std::vector<TAC> &list_A1,
 		const std::map<std::string,bool> &flags);						// "cal_dC", "writable_Cws", "writable_dCws", "writable_Vws", "writable_dVws"
 
+	// Free the cached V, C and derivative blocks. The radial tables stay.
+	void clear_cache()
+	{
+		this->Vws.clear();
+		this->Cws.clear();
+		this->dVws.clear();
+		this->dCws.clear();
+	}
+
 	size_t get_index_abfs_size(const size_t &iat){return this->index_abfs[iat].count_size; }
 	inline double get_V_Rcut(const int it0, const int it1) { return this->cal_V_Rcut(it0, it1); }
 

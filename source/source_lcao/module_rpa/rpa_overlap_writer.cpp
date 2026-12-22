@@ -1,6 +1,12 @@
 #include "rpa_overlap_writer.h"
 #include "module_librpa_io/librpa_binary.h"
 
+#include "rpa_overlap_solver.h"
+#ifdef __MPI
+#include "source_base/module_external/scalapack_connector.h"
+#endif
+#include <iostream>
+#include <limits>
 #include <cstdint>
 #include <iomanip>
 
@@ -22,7 +28,7 @@ struct SinvSRecord
     std::vector<std::complex<double>> payload;
 };
 
-void write_v1(std::ofstream& ofs, const std::string& out_name, std::vector<SinvSRecord>& records)
+void write_directory(std::ofstream& ofs, const std::string& out_name, std::vector<SinvSRecord>& records)
 {
     const std::int64_t record_bytes = 7 * static_cast<std::int64_t>(sizeof(std::int32_t))
         + static_cast<std::int64_t>(sizeof(double)) + static_cast<std::int64_t>(sizeof(std::int64_t));
@@ -31,7 +37,9 @@ void write_v1(std::ofstream& ofs, const std::string& out_name, std::vector<SinvS
     for (auto& record: records)
     {
         record.offset = offset;
-        offset += static_cast<std::int64_t>(record.payload.size() * sizeof(std::complex<double>));
+        const std::int64_t rows = record.end_row - record.begin_row + 1;
+        const std::int64_t cols = record.end_col - record.begin_col + 1;
+        offset += rows * cols * static_cast<std::int64_t>(sizeof(std::complex<double>));
     }
 
     const std::int32_t marker = -30241621;
@@ -50,6 +58,11 @@ void write_v1(std::ofstream& ofs, const std::string& out_name, std::vector<SinvS
         RpaLriDetail::write_scalar(ofs, record.q_weight, out_name);
         RpaLriDetail::write_scalar(ofs, record.offset, out_name);
     }
+}
+
+void write_v1(std::ofstream& ofs, const std::string& out_name, std::vector<SinvSRecord>& records)
+{
+    write_directory(ofs, out_name, records);
     for (const auto& record: records)
     {
         RpaLriDetail::checked_write(ofs, record.payload.data(),
@@ -75,6 +88,10 @@ std::vector<int> offsets(const std::vector<std::size_t>& sizes)
     std::vector<int> result(1, 0);
     for (const auto size : sizes)
     {
+        if (!size || size > static_cast<std::size_t>(std::numeric_limits<int>::max() - result.back()))
+        {
+            throw std::overflow_error("Invalid auxiliary basis dimension");
+        }
         result.push_back(result.back() + size);
     }
     return result;
@@ -214,4 +231,235 @@ template void write_overlap_projection(const ReciprocalOverlaps&,
                                        const std::string&,
                                        OverlapFormat,
                                        bool);
+#ifdef __MPI
+namespace
+{
+// Each rank owns a rectangle of whole atoms. The solver uses the same
+// process grid but cyclic basis-function blocks, including partial tails.
+struct AtomRange
+{
+    int first;
+    int end;
+    AtomRange(int atoms, int coord, int parts)
+    {
+        first = static_cast<long long>(atoms) * coord / parts;
+        end = static_cast<long long>(atoms) * (coord + 1) / parts;
+    }
+};
+
+struct GammaTiles
+{
+    const BlacsGrid2D& grid;
+    const std::vector<int>& rows;
+    const std::vector<int>& cols;
+    AtomRange ri;
+    AtomRange cj;
+    int ld;
+    int width;
+    int desc[9];
+    std::size_t local_size;
+
+    GammaTiles(const BlacsGrid2D& g, const std::vector<int>& small, const std::vector<int>& other, int atoms)
+        : grid(g), rows(small), cols(other), ri(atoms, g.myprow, g.nprow), cj(atoms, g.mypcol, g.npcol)
+    {
+        ld = rows[ri.end] - rows[ri.first];
+        width = cols[cj.end] - cols[cj.first];
+        const int zero = 0;
+        const int n = cols.back();
+        const int local_cols = numroc_(&n, &g.nb, &g.mypcol, &zero, &g.npcol);
+        local_size = static_cast<std::size_t>(g.lld) * std::max(1, local_cols);
+        int info = 0;
+        descinit_(desc, &g.n, &n, &g.nb, &g.nb, &zero, &zero, &g.ictxt, &g.lld, &info);
+        if (info != 0) throw std::runtime_error("Invalid distributed overlap descriptor");
+    }
+
+    std::size_t index(int i, int j) const
+    {
+        return rows[i] - rows[ri.first] + static_cast<std::size_t>(cols[j] - cols[cj.first]) * ld;
+    }
+
+    // Describe each disjoint rectangle as one source/destination block
+    // on its owner. No rank stages the other ranks' atom blocks.
+    void redistribute(std::vector<double>& atoms, std::vector<double>& cyclic, bool to_cyclic) const
+    {
+        const int nat = rows.size() - 1;
+        const int one = 1;
+        for (int r = 0; r < grid.nprow; ++r)
+        {
+            const AtomRange ir(nat, r, grid.nprow);
+            const int nr = rows[ir.end] - rows[ir.first];
+            const int ia = rows[ir.first] + 1;
+            for (int c = 0; c < grid.npcol; ++c)
+            {
+                const AtomRange jc(nat, c, grid.npcol);
+                const int nc = cols[jc.end] - cols[jc.first];
+                if (!nr || !nc) continue;
+                const int ja = cols[jc.first] + 1;
+                int owner[9];
+                int info = 0;
+                descinit_(owner, &nr, &nc, &nr, &nc, &r, &c, &grid.ictxt, &nr, &info);
+                if (info != 0) throw std::runtime_error("Invalid atom rectangle descriptor");
+                if (to_cyclic)
+                {
+                    pdgemr2d_(&nr, &nc, atoms.data(), &one, &one, owner,
+                               cyclic.data(), &ia, &ja, desc, &grid.ictxt);
+                }
+                else
+                {
+                    pdgemr2d_(&nr, &nc, cyclic.data(), &ia, &ja, desc,
+                               atoms.data(), &one, &one, owner, &grid.ictxt);
+                }
+            }
+        }
+    }
+
+    void assemble(const GammaPair& fill, bool cross, std::vector<double>& cyclic) const
+    {
+        std::vector<double> atoms;
+        run_local_overlap_step(grid.nproc, [&]()
+        {
+            const std::size_t size = static_cast<std::size_t>(ld) * width;
+            atoms.resize(std::max<std::size_t>(1, size));
+            cyclic.resize(local_size);
+            const int columns = cj.end - cj.first;
+            const std::size_t count = static_cast<std::size_t>(ri.end - ri.first) * columns;
+            run_overlap_tasks(count, 0, [&](std::size_t task)
+            {
+                const int i = ri.first + task / columns;
+                const int j = cj.first + task % columns;
+                double* dst = atoms.data() + index(i, j);
+                fill(i, j, cross, dst, ld);
+            });
+        });
+        redistribute(atoms, cyclic, true);
+    }
+
+    void write(const std::string& path, double weight, const std::vector<double>& atoms) const
+    {
+        std::ofstream out(path, std::ios::binary);
+        const std::size_t count = static_cast<std::size_t>(ri.end - ri.first) * (cj.end - cj.first);
+        if (count > std::numeric_limits<std::int32_t>::max()) throw std::overflow_error("Too many v1 records");
+        std::vector<SinvSRecord> records;
+        records.reserve(count);
+        for (int i = ri.first; i < ri.end; ++i)
+        {
+            for (int j = cj.first; j < cj.end; ++j)
+            {
+                records.emplace_back();
+                SinvSRecord& rec = records.back();
+                rec.iq = 1;
+                rec.q_weight = weight;
+                rec.nrow_total = rows.back();
+                rec.ncol_total = cols.back();
+                rec.begin_row = rows[i] + 1;
+                rec.end_row = rows[i+1];
+                rec.begin_col = cols[j] + 1;
+                rec.end_col = cols[j+1];
+            }
+        }
+        write_directory(out, path, records);
+        // Only the current atom pair needs complex storage for the v1 ABI.
+        std::vector<std::complex<double>> block;
+        for (int i = ri.first; i < ri.end; ++i)
+        {
+            const int m = rows[i+1] - rows[i];
+            for (int j = cj.first; j < cj.end; ++j)
+            {
+                const int n = cols[j+1] - cols[j];
+                const double* src = atoms.data() + index(i, j);
+                block.resize(static_cast<std::size_t>(m) * n);
+                for (int v = 0; v < n; ++v)
+                {
+                    for (int u = 0; u < m; ++u)
+                    {
+                        block[static_cast<std::size_t>(u)*n + v] = src[static_cast<std::size_t>(v)*ld + u];
+                    }
+                }
+                const std::size_t bytes = block.size() * sizeof(block[0]);
+                RpaLriDetail::checked_write(out, block.data(), bytes, path);
+            }
+        }
+        out.close();
+        if (!out.good()) throw std::runtime_error("Failed to write " + path);
+    }
+};
+} // namespace
+
+bool write_distributed_gamma(const OverlapOutput& output, const std::string& prefix, double cutoff,
+                             MPI_Comm comm, int nproc, const GammaPair& fill)
+{
+    if (nproc < 2 || output.point_count() != 1 || output.points.at(0).norm2() != 0.) return false;
+#ifdef __RPA_ELPA_GPU
+    const char* gpu = std::getenv("ABACUS_RPA_GAMMA_GPU");
+    if (gpu && std::string(gpu) == "1") return false;
+#endif
+    const char* setting = std::getenv("ABACUS_RPA_OVERLAP_BACKEND");
+    const OverlapSolverBackend request = parse_overlap_backend(setting);
+    const std::vector<int> small = offsets(output.small_sizes);
+    const std::vector<int> full = offsets(output.full_sizes);
+    const int nat = output.small_sizes.size();
+    const int n = small.back();
+    const int m = full.back();
+    if (nat == 0 || full.size() != small.size()) throw std::invalid_argument("Invalid Gamma overlap sizes");
+    int device = 0;
+    const OverlapSolverBackend backend = select_overlap_solver(request, comm, n, device);
+    if (backend == OverlapSolverBackend::Lapack) return false;
+
+    const BlacsGrid2D grid(n, comm);
+    const GammaTiles ss(grid, small, small, nat);
+    const GammaTiles sf(grid, small, full, nat);
+    const int one = 1;
+    const double alpha = 1.;
+    const double beta = 0.;
+    std::vector<double> inverse;
+    {
+        std::vector<double> metric;
+        ss.assemble(fill, false, metric);
+        std::vector<double> delta;
+        run_local_overlap_step(nproc, [&]() { delta = metric; });
+        const double minus_one = -1.;
+        pdtran_(&n, &n, &alpha, metric.data(), &one, &one, ss.desc, &minus_one, delta.data(), &one, &one, ss.desc);
+        const char norm = 'M';
+        double work = 0.;
+        const double defect = pdlange_(&norm, &n, &n, delta.data(), &one, &one, ss.desc, &work);
+        std::vector<double>().swap(delta);
+        if (!grid.rank && defect > 1e-10)
+        {
+            std::cout << "Warning: non-Hermitian auxiliary overlap at Gamma, maximum defect " << defect << std::endl;
+        }
+        grid.invert_real(backend, device, cutoff, metric, inverse);
+    }
+    if (!grid.rank)
+    {
+        std::cout << "LibRPA distributed Gamma overlap (N=" << n << ", M=" << m
+                  << ") inverted with unified backend: " << overlap_backend_name(backend)
+                  << "(real), grid=" << grid.nprow << "x" << grid.npcol << std::endl;
+    }
+
+    std::vector<double> cross;
+    sf.assemble(fill, true, cross);
+    std::vector<double> result;
+    run_local_overlap_step(nproc, [&]() { result.resize(sf.local_size); });
+    const char trans = 'N';
+    pdgemm_(&trans, &trans, &n, &m, &n, &alpha, inverse.data(), &one, &one, ss.desc,
+            cross.data(), &one, &one, sf.desc, &beta, result.data(), &one, &one, sf.desc);
+    std::vector<double>().swap(inverse);
+    std::vector<double>().swap(cross);
+    std::vector<double> atoms;
+    run_local_overlap_step(nproc, [&]()
+    {
+        const std::size_t size = static_cast<std::size_t>(sf.ld) * sf.width;
+        atoms.resize(std::max<std::size_t>(1, size));
+    });
+    sf.redistribute(atoms, result, false);
+    std::vector<double>().swap(result);
+    run_local_overlap_step(nproc, [&]()
+    {
+        const std::string path = prefix + std::to_string(output.rank) + ".txt";
+        const double weight = output.weights.at(0) / 2.0 * output.nspin;
+        sf.write(path, weight, atoms);
+    });
+    return true;
+}
+#endif
 } // namespace ModuleRI

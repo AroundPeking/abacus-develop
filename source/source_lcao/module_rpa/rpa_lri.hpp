@@ -26,6 +26,7 @@
 
 #include "rpa_lri.h"
 #include "rpa_overlap_writer.h"
+#include "source_lcao/module_ri/gamma_coulomb.h"
 #include "module_librpa_io/librpa_binary.h"
 #include "source_lcao/module_rpa/module_librpa_io/librpa_2d_coulomb_head.h"
 #include "source_lcao/module_rpa/module_librpa_io/librpa_bz_sampling.h"
@@ -1326,33 +1327,35 @@ void RPA_LRI<T, Tdata>::output_cut_coulomb_cs(const UnitCell& ucell, Exx_LRI<dou
     std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> Cs;
     std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> tmp;
     std::cout << "Use rpa_ccp_rmesh_times=" << this->ccp_rmesh_times_cut << " to calculate cut Coulomb" << std::endl;
-    // Shrink_ABFS_ORBITAL cannot exceed this angular momentum of MGT
-    exx_lri_rpa->cal_cut_coulomb_cs(Vs_cut_IJR, Cs, ucell, this->runtime.input.out_ri_cv);
-    // MPI: {ia0, {ia1, R}} to {ia0, ia1}
+    const TC period = {p_kv->nmp[0], p_kv->nmp[1], p_kv->nmp[2]};
     std::vector<TA> atoms(ucell.nat);
-    for (int iat = 0; iat < ucell.nat; ++iat)
-        atoms[iat] = iat;
-    const std::array<Tcell, Ndim> period_Vs
-        = LRI_CV_Tools::cal_latvec_range<Tcell>(1 + this->ccp_rmesh_times_cut, ucell, this->orb_cutoff_);
-    const std::pair<std::vector<TA>, std::vector<std::vector<std::pair<TA, TC>>>> list_As_Vs_atoms
-        = RI::Distribute_Equally::distribute_atoms(this->mpi_comm, atoms, period_Vs, 2, false);
-    const auto list_A0_pair_R = list_As_Vs_atoms.first;
-    const auto list_A1_pair_R = list_As_Vs_atoms.second[0];
-    std::set<TA> atoms00;
-    std::set<TA> atoms01;
-    for (const auto& I: list_A0_pair_R)
+    for (int i = 0; i < ucell.nat; ++i) atoms[i] = i;
+    const TC images = LRI_CV_Tools::cal_latvec_range<Tcell>(1 + this->ccp_rmesh_times_cut, ucell, this->orb_cutoff_);
+    using Partition = std::pair<std::vector<TA>, std::vector<std::vector<TAC>>>;
+    const Partition owners = RI::Distribute_Equally::distribute_atoms(this->mpi_comm, atoms, images, 2, false);
+    const bool local_export = this->runtime.input.rpa_export_only && !this->runtime.input.out_ri_cv
+                              && this->runtime.input.out_librpa_reader_version == 1
+                              && period == TC{1, 1, 1} && p_kv->get_nks() == 1 && p_kv->kvec_c[0].norm2() == 0.;
+    if (local_export)
     {
-        atoms00.insert(I);
+        // Each pair owner has all its translations. Fold each row batch
+        // before computing the next, without registering EXX contraction data.
+        LRI_CV<double>& cv = exx_lri_rpa->exx_objs.at(Conv_Coulomb_Pot_K::Coulomb_Method::Center2).cv;
+        std::map<TA, std::map<TAC, std::array<RI::Tensor<double>, 3>>> unused;
+        ExxLriDetail::gamma_coulomb(cv, ucell, owners.first, owners.second[0], false, this->Vs_period, unused);
+        ModuleBase::GlobalFunc::DONE(this->runtime.log, "distributed Gamma cut Coulomb");
     }
-    for (const auto& JR: list_A1_pair_R)
+    else
     {
-        atoms01.insert(JR.first);
+        exx_lri_rpa->cal_cut_coulomb_cs(Vs_cut_IJR, Cs, ucell, this->runtime.input.out_ri_cv);
+        const std::set<TA> rows(owners.first.begin(), owners.first.end());
+        std::set<TA> cols;
+        for (const TAC& atom : owners.second[0]) cols.insert(atom.first);
+        const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> owned
+            = RI_2D_Comm::comm_map2_first(this->mpi_comm, Vs_cut_IJR, rows, cols);
+        Vs_cut_IJR.clear();
+        this->Vs_period = RI::RI_Tools::cal_period(owned, period);
     }
-    std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> Vs_cut_IJ
-        = RI_2D_Comm::comm_map2_first(this->mpi_comm, Vs_cut_IJR, atoms00, atoms01);
-    Vs_cut_IJR.clear();
-    const std::array<Tcell, Ndim> period = {p_kv->nmp[0], p_kv->nmp[1], p_kv->nmp[2]};
-    this->Vs_period = RI::RI_Tools::cal_period(Vs_cut_IJ, period);
     if (this->runtime.input.out_librpa_reader_version == 1)
     {
         const bool use_shrink = this->info.shrink_abfs_pca_thr >= 0.0;
@@ -1369,8 +1372,18 @@ void RPA_LRI<T, Tdata>::output_cut_coulomb_cs(const UnitCell& ucell, Exx_LRI<dou
     Vs_period.clear();
     Vs_period.swap(tmp);
 
-    this->Cs_period = RI::RI_Tools::cal_period(Cs, period);
-    this->Cs_period = exx_lri_rpa->exx_lri.post_2D.set_tensors_map2(this->Cs_period);
+    if (local_export)
+    {
+        LRI_CV<double>& cv = exx_lri_rpa->exx_objs.at(Conv_Coulomb_Pot_K::Coulomb_Method::Center2).cv;
+        const TC fit_images = LRI_CV_Tools::cal_latvec_range<Tcell>(2, ucell, this->orb_cutoff_);
+        const Partition fit = RI::Distribute_Equally::distribute_atoms(this->mpi_comm, atoms, fit_images, 2, false);
+        ExxLriDetail::gamma_coefficients(cv, ucell, fit.first, fit.second[0], this->Cs_period);
+    }
+    else
+    {
+        this->Cs_period = RI::RI_Tools::cal_period(Cs, period);
+        this->Cs_period = exx_lri_rpa->exx_lri.post_2D.set_tensors_map2(this->Cs_period);
+    }
 
     if (this->runtime.input.out_librpa_reader_version == 1)
     {
@@ -1734,6 +1747,26 @@ void RPA_LRI<T, Tdata>::cal_large_Cs(const UnitCell& ucell, const LCAO_Orbitals&
     {
         throw std::invalid_argument("RPA_LRI::cal_large_Cs expected a Center2 cut-Coulomb object after init_spencer.");
     }
+    // init_spencer already built both radial tables for this basis.
+    if (this->runtime.input.rpa_export_only && !this->runtime.input.out_unshrinked_v
+        && this->runtime.input.out_librpa_reader_version == 1
+        && period == TC{1, 1, 1} && kv.get_nks() == 1 && kv.kvec_c[0].norm2() == 0.)
+    {
+        const TC images = LRI_CV_Tools::cal_latvec_range<Tcell>(2, ucell, orb_cutoff_);
+        using Partition = std::pair<std::vector<TA>, std::vector<std::vector<TAC>>>;
+        const Partition fit = RI::Distribute_Equally::distribute_atoms(this->mpi_comm, atoms, images, 2, false);
+        ExxLriDetail::gamma_coefficients(center2_obj_it->second.cv, ucell, fit.first, fit.second[0], this->Cs_period);
+        ModuleBase::GlobalFunc::DONE(this->runtime.log, "cal_large_Cs");
+        this->out_librpa_basis_v1(ucell, exx_cut_coulomb.get());
+        this->out_Cs_v1(ucell, this->Cs_period, "v1_Cs_data_");
+        this->Cs_period.clear();
+        exx_cut_coulomb.reset();
+        RpaLriDetail::trim_malloc_cache();
+        ModuleBase::GlobalFunc::DONE(this->runtime.log, "out_large_Cs");
+        ModuleBase::timer::end("RPA_LRI", "cal_large_Cs");
+        return;
+    }
+
     center2_obj_it->second.cv.set_orbitals(ucell,
                                            orb,
                                            this->lcaos,
@@ -1837,9 +1870,6 @@ void RPA_LRI<T, Tdata>::cal_abfs_overlap(const UnitCell& ucell, const LCAO_Orbit
     m_abfs_abfs.MGT = this->MGT;
     m_abfs_abfs.init(abfs_s, abfs_s, ucell, orb, this->info.kmesh_times);
     m_abfs_abfs.init_radial_table();
-    // get Rlist
-    const std::array<Tcell, Ndim> period = RI_Util::get_Born_vonKarmen_period(kv);
-    const auto R_period = RI_Util::get_Born_von_Karmen_cells(period);
     std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> overlap_abfs_abfs;
     std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> overlap_abfs_abf;
 
@@ -1854,28 +1884,60 @@ void RPA_LRI<T, Tdata>::cal_abfs_overlap(const UnitCell& ucell, const LCAO_Orbit
 
     auto orb_cutoff_ = orb.cutoffs();
     const std::array<Tcell, Ndim> period_Vs = LRI_CV_Tools::cal_latvec_range<Tcell>(2, ucell, orb_cutoff_);
+#ifdef __MPI
+    if (this->runtime.input.out_librpa_reader_version == 1 && !this->runtime.input.out_librpa_abf_overlap)
+    {
+        std::vector<std::size_t> small;
+        std::vector<std::size_t> full;
+        for (int i = 0; i < ucell.nat; ++i)
+        {
+            const int type = ucell.iat2it[i];
+            small.push_back(index_abfs_s[type].count_size);
+            full.push_back(index_abfs[type].count_size);
+        }
+        const ModuleRI::OverlapOutput out{small, full, kv.kvec_c, kv.wk, kv.get_nks(),
+                                          this->runtime.input.nspin, this->runtime.rank};
+        const std::vector<double> rs = Exx_Abfs::Construct_Orbs::get_Rcut(abfs_s);
+        const std::vector<double> rf = Exx_Abfs::Construct_Orbs::get_Rcut(this->abfs);
+        // Match the lexicographic translation order of the original I,J,R map.
+        std::vector<TC> cells = RI_Util::get_Born_von_Karmen_cells(period_Vs);
+        std::sort(cells.begin(), cells.end());
+        const ModuleRI::GammaPair fill = [&](int i, int j, bool cross, double* dst, int ld)
+        {
+            const int ti = ucell.iat2it[i];
+            const int tj = ucell.iat2it[j];
+            const ModuleBase::Vector3<double>& a = ucell.atoms[ti].tau[ucell.iat2ia[i]];
+            const ModuleBase::Vector3<double>& b = ucell.atoms[tj].tau[ucell.iat2ia[j]];
+            const ModuleBase::Vector3<double> origin(0., 0., 0.);
+            const double cutoff = rs[ti] + (cross ? rf[tj] : rs[tj]);
+            const Matrix_Orbs11& integrals = cross ? m_abfs_abf : m_abfs_abfs;
+            const ModuleBase::Element_Basis_Index::IndexLNM& right = cross ? index_abfs : index_abfs_s;
+            for (const TC& cell : cells)
+            {
+                const ModuleBase::Vector3<double> delta = b + RI_Util::array3_to_Vector3(cell) * ucell.latvec - a;
+                // Same strict support bound as Orb11::cal_overlap.
+                if ((delta * ucell.lat0).norm() > cutoff) continue;
+                const RI::Tensor<double> image = integrals.template cal_overlap_matrix<double>(
+                    ti, tj, origin, delta, index_abfs_s, right, Matrix_Orbs11::Matrix_Order::AB);
+                for (std::size_t v = 0; v < image.shape[1]; ++v)
+                    for (std::size_t u = 0; u < image.shape[0]; ++u)
+                        dst[v * ld + u] += image(u, v);
+            }
+        };
+        const std::string path = this->runtime.input.rpa_outdir + "v1_shrink_sinvS_";
+        if (ModuleRI::write_distributed_gamma(out, path, this->info.shrink_LU_inv_thr,
+                                              this->mpi_comm, this->runtime.nproc, fill))
+        {
+            return;
+        }
+    }
+#endif
     std::vector<TA> atoms(ucell.nat);
     for (int iat = 0; iat < ucell.nat; ++iat)
         atoms[iat] = iat;
     const std::pair<std::vector<TA>, std::vector<std::vector<std::pair<TA, std::array<Tcell, Ndim>>>>> list_As_Vs
         = RI::Distribute_Equally::distribute_atoms(this->mpi_comm, atoms, period_Vs, 2, false);
 
-// Huanjing Gong debug
-// std::stringstream ss;
-//  ss << "IJR_" << this->runtime.rank << ".txt";
-// std::ofstream ofs;
-// ofs.open(ss.str().c_str(), std::ios::out);
-// for (size_t iA = 0; iA < list_As_Vs.first.size(); ++iA)
-// {
-//     const auto& A = list_As_Vs.first[iA];
-//     for (const auto& BR: list_As_Vs.second[0])
-//     {
-//         const auto& B = BR.first;
-//         const auto& R = BR.second;
-//         ofs << "ABR: " << A << B << "," << R.at(0) << R.at(1) << R.at(2) << std::endl;
-//     }
-// }
-// ofs.close();
 #pragma omp parallel
     {
         using LocalMapType = std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<double>>;
@@ -1927,61 +1989,23 @@ void RPA_LRI<T, Tdata>::cal_abfs_overlap(const UnitCell& ucell, const LCAO_Orbit
 
 #pragma omp critical(RPA_LRI_merge)
         {
-            for (auto& aPair: overlap_abfs_abfs_local)
-            {
-                auto& aKey = aPair.first;
-                auto& aSubMap = aPair.second;
-                for (auto& subPair: aSubMap)
-                {
-                    auto& key = subPair.first;
-                    auto& value = subPair.second;
-                    overlap_abfs_abfs[aKey][key] = std::move(value);
-                }
-            }
-            for (auto& aPair: overlap_abfs_abf_local)
-            {
-                auto& aKey = aPair.first;
-                auto& aSubMap = aPair.second;
-                for (auto& subPair: aSubMap)
-                {
-                    auto& key = subPair.first;
-                    auto& value = subPair.second;
-                    overlap_abfs_abf[aKey][key] = std::move(value);
-                }
-            }
+            using Row = std::pair<const int, LocalMapType>;
+            for (Row& row : overlap_abfs_abfs_local)
+                overlap_abfs_abfs[row.first] = std::move(row.second);
+            for (Row& row : overlap_abfs_abf_local)
+                overlap_abfs_abf[row.first] = std::move(row.second);
         }
     }
-    // MPI: {ia0, {ia1, R}} to {ia0, ia1}
-    const std::array<Tcell, Ndim> period_Vs_IJ = LRI_CV_Tools::cal_latvec_range<Tcell>(2, ucell, orb_cutoff_);
-    const std::pair<std::vector<TA>, std::vector<std::vector<std::pair<TA, TC>>>> list_As_Vs_atoms
-        = RI::Distribute_Equally::distribute_atoms(this->mpi_comm, atoms, period_Vs, 2, false);
-    const auto list_A0_pair_R = list_As_Vs_atoms.first;
-    const auto list_A1_pair_R = list_As_Vs_atoms.second[0];
-    std::set<TA> atoms00;
-    std::set<TA> atoms01;
-    for (const auto& I: list_A0_pair_R)
-    {
-        atoms00.insert(I);
-    }
-    for (const auto& JR: list_A1_pair_R)
-    {
-        atoms01.insert(JR.first);
-    }
-    std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> overlap_abfs_abfs_IJ
-        = RI_2D_Comm::comm_map2_first(mpi_comm, overlap_abfs_abfs, atoms00, atoms01);
-    overlap_abfs_abfs.clear();
-    std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> overlap_abfs_abf_IJ
-        = RI_2D_Comm::comm_map2_first(mpi_comm, overlap_abfs_abf, atoms00, atoms01);
-    overlap_abfs_abf.clear();
-
+    // distribute_atoms assigns every image of an atom pair to the same
+    // rank. The output ownership is identical, including empty ranks.
     if (this->runtime.input.out_librpa_reader_version == 1)
     {
-        out_abfs_overlap_v1(ucell, overlap_abfs_abfs_IJ, overlap_abfs_abf_IJ,
+        out_abfs_overlap_v1(ucell, overlap_abfs_abfs, overlap_abfs_abf,
                             "v1_shrink_sinvS_", index_abfs_s, index_abfs);
     }
     else
     {
-        out_abfs_overlap(ucell, overlap_abfs_abfs_IJ, overlap_abfs_abf_IJ,
+        out_abfs_overlap(ucell, overlap_abfs_abfs, overlap_abfs_abf,
                          "shrink_sinvS_", index_abfs_s, index_abfs);
     }
 }
@@ -3648,52 +3672,5 @@ void RPA_LRI<T, Tdata>::out_coulomb_k_v1(const UnitCell& ucell,
 // }
 
 
-
-// template<typename Tdata>
-// void RPA_LRI<T, Tdata>::cal_rpa_ions()
-// {
-// 	// this->rpa_lri.set_parallel(this->mpi_comm, atoms_pos, latvec, period);
-
-// 	if(this->info == this->exx.info)
-// 		exx_lri_rpa.cv.Vws = std::move(this->exx.cv.Vws);
-
-// 	const std::array<Tcell,Ndim> period_Vs =
-// LRI_CV_Tools::cal_latvec_range<Tcell>(1+this->info.ccp_rmesh_times); const
-// std::pair<std::vector<TA>,
-// std::vector<std::vector<std::pair<TA,std::array<Tcell,Ndim>>>>> 		list_As_Vs
-// = RI::Distribute_Equally::distribute_atoms(this->mpi_comm, atoms, period_Vs,
-// 2, false);
-
-// 	std::map<TA,std::map<TAC,RI::Tensor<Tdata>>>
-// 		Vs = exx_lri_rpa.cv.cal_Vs(
-// 			list_As_Vs.first, list_As_Vs.second[0],
-// 			{{"writable_Vws",true}});
-
-// 	// Vs[iat0][{iat1,cell1}]	distributed across processes by (iat0,iat1); each process holds all cell1
-// 	Vqs = FFT(Vs);
-// 	out_Vs(Vqs);
-
-// 	if(this->info == this->exx.info)
-// 		exx_lri_rpa.cv.Cws = std::move(this->exx.cv.Cws);
-
-// 	const std::array<Tcell,Ndim> period_Cs =
-// LRI_CV_Tools::cal_latvec_range<Tcell>(2); 	const std::pair<std::vector<TA>,
-// std::vector<std::vector<std::pair<TA,std::array<Tcell,Ndim>>>>> 		list_As_Cs
-// = RI::Distribute_Equally::distribute_atoms_periods(this->mpi_comm, atoms,
-// period_Cs, 2, false);
-
-// 	std::pair<std::map<TA,std::map<TAC,RI::Tensor<Tdata>>>,
-// std::array<std::map<TA,std::map<TAC,RI::Tensor<Tdata>>>,3>> 		Cs_dCs =
-// exx_lri_rpa.cv.cal_Cs_dCs( 			list_As_Cs.first, list_As_Cs.second[0],
-// 			{{"cal_dC",false},
-// 			 {"writable_Cws",true}, {"writable_dCws",true},
-// {"writable_Vws",false},
-// {"writable_dVws",false}}); 	std::map<TA,std::map<TAC,RI::Tensor<Tdata>>> &Cs
-// = std::get<0>(Cs_dCs);
-
-// 	out_Cs(Cs);
-
-// 	// rpa_lri.set_Cs(Cs);
-// }
 
 #endif

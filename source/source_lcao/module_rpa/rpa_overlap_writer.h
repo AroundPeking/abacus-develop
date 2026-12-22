@@ -3,6 +3,9 @@
 
 #include "rpa_overlap.h"
 #include <string>
+#ifdef __MPI
+#include <mpi.h>
+#endif
 
 namespace ModuleRI
 {
@@ -29,6 +32,14 @@ struct OverlapOutput
         return nspin == 2 ? nks / 2 : nks;
     }
 };
+
+#ifdef __MPI
+// Accumulate one atom pair into a zeroed column-major tile. The boolean
+// selects the cross overlap (true) or the reduced metric (false).
+using GammaPair = std::function<void(int, int, bool, double*, int)>;
+bool write_distributed_gamma(const OverlapOutput& output, const std::string& prefix, double cutoff,
+                             MPI_Comm comm, int nproc, const GammaPair& fill);
+#endif
 
 template <typename T>
 void write_overlap_projection(const ReciprocalOverlaps& inverse,

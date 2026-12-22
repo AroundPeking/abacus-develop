@@ -90,8 +90,20 @@ with at least four atoms distribute atom pairs across threads. Independent
 inversions run concurrently when their estimated workspaces fit the parallel
 budget. If OpenMP supplies fewer threads than requested, those threads
 handle all tasks, including when the runtime serializes the region.
-A single q point has only one inversion. Each MPI rank still holds the
-complete reciprocal-space matrices.
+A single q point has only one inversion. For a v1 export at exactly Gamma
+with multiple MPI ranks and a distributed solver, leave
+`out_librpa_abf_overlap` off and `ABACUS_RPA_GAMMA_GPU` unset. Each rank
+sums the translations of its atom pairs directly into real tiles.
+The pseudoinverse and projection stay on a 2D process grid. Each rank
+writes its own atom pairs in the existing complex v1 format. Check for
+`LibRPA distributed Gamma overlap` and the grid dimensions in the log.
+Compare output by block coordinates, since the rank owning a block may
+change. Other paths can still replicate the reciprocal-space matrices.
+
+For a single Gamma point on a 1×1×1 grid with `rpa_export_only 1` and
+`out_ri_cv` disabled, the v1 exporter also folds translated cut Coulomb
+blocks and RI coefficients in batches on their owning ranks. It avoids
+building the large-basis Coulomb table when `out_unshrinked_v` is off.
 
 For many q points, use single-threaded BLAS to avoid oversubscription.
 Use `MKL_NUM_THREADS=1` with MKL or `OPENBLAS_NUM_THREADS=1` with a
@@ -164,11 +176,13 @@ ELPA and hipBLAS` to confirm the backend used.
 
 ### Distributed Auxiliary Overlap Inversion (`ABACUS_RPA_OVERLAP_BACKEND`)
 
-During LibRPA auxiliary basis orthogonalization (`RPA_LRI::inverse_olp`), ABACUS supports a unified 2D BLACS distributed eigensolver backend that automatically selects real-symmetric (`double`) or complex-Hermitian (`std::complex<double>`) diagonalization per unique $\mathbf{q}$-point and avoids $O(N^2)$ host memory duplication when distributing blocks.
+The solver uses a real symmetric or complex Hermitian eigensystem
+for each distinct q point. The distributed Gamma path above also keeps
+the input matrices and the projected result distributed.
 
 Set `ABACUS_RPA_OVERLAP_BACKEND` to control backend selection:
 
-- `auto` (default): selects `ddla_gpu` (when built with `ENABLE_DDLA=ON` and GPUs are available), then `elpa_gpu`, `elpa_cpu`, `ddla_cpu`, `scalapack`, and finally local `lapack`.
+- `auto` (default): uses local LAPACK below dimension 256. For larger matrices it selects `ddla_gpu` (when built with `ENABLE_DDLA=ON` and GPUs are available), then `elpa_gpu`, `elpa_cpu`, `ddla_cpu` or `scalapack` according to availability.
 - `ddla_gpu` / `ddla_cpu`: distributed `ddla::pheevd` + `ddla::pgemm`.
 - `elpa_gpu` / `elpa_cpu`: distributed ELPA eigensolver + ScaLAPACK `pdgemm`/`pzgemm`.
 - `scalapack`: distributed ScaLAPACK `pdsyevd`/`pzheevd` + `pdgemm`/`pzgemm`.
