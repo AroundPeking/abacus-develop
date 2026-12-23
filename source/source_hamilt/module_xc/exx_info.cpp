@@ -223,6 +223,12 @@ bool init_exx_info(Exx_Info& exx_info, const Input_para& inp)
             { exx_info.info_lip.lambda = std::stod(inp.exx_fock_lambda[0]); }
 
         exx_info.info_ri.real_number = std::stoi(inp.exx_real_number);
+        // RPA output on top of a semilocal functional only needs the real C and V.
+        if (exx_info.info_global.cal_exx && inp.basis_type == "lcao" && inp.nspin == 4
+            && exx_info.info_ri.real_number)
+        {
+            throw std::invalid_argument("nspin=4 (SOC or noncollinear) EXX requires exx_real_number=0");
+        }
         exx_info.info_ri.pca_threshold = inp.exx_pca_threshold;
         exx_info.info_ri.abfs_mode = inp.exx_abfs_mode;
         exx_info.info_ri.otf_eps_cut = inp.exx_otf_eps_cut;

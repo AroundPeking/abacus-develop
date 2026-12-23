@@ -1779,17 +1779,39 @@ TEST_F(InputTest, Item_test2)
         output = testing::internal::GetCapturedStdout();
         EXPECT_THAT(output, testing::HasSubstr("NOTICE"));
     }
-    { // exx_real_number
+    { // exx_real_number: real unless D(R) is complex
         auto it = find_label("exx_real_number", readinput.input_lists);
-        param.input.exx_real_number = "default";
-        param.input.gamma_only = true;
-        it->second.reset_value(it->second, param);
-        EXPECT_EQ(param.input.exx_real_number, "1");
-
-        param.input.exx_real_number = "default";
+        struct Case
+        {
+            std::string solver;
+            int nspin;
+            bool gamma_only;
+            std::string expected;
+        };
+        const std::vector<Case> cases = {
+            {"ksdft", 1, false, "1"}, {"ksdft", 2, false, "1"}, {"ksdft", 4, false, "0"},
+            {"ksdft", 1, true, "1"},  {"tddft", 1, false, "0"}, {"tddft", 2, false, "0"},
+            {"ks-lr", 1, false, "0"}, {"lr", 2, false, "0"},    {"ks-lr", 1, true, "1"},
+        };
+        const std::string solver = param.input.esolver_type;
+        const int nspin = param.input.nspin;
+        for (const Case& entry : cases)
+        {
+            param.input.esolver_type = entry.solver;
+            param.input.nspin = entry.nspin;
+            param.input.gamma_only = entry.gamma_only;
+            param.input.exx_real_number = "default";
+            it->second.reset_value(it->second, param);
+            EXPECT_EQ(param.input.exx_real_number, entry.expected) << entry.solver << " nspin " << entry.nspin;
+            // An explicit value is kept.
+            const std::string opposite = entry.expected == "1" ? "0" : "1";
+            param.input.exx_real_number = opposite;
+            it->second.reset_value(it->second, param);
+            EXPECT_EQ(param.input.exx_real_number, opposite);
+        }
+        param.input.esolver_type = solver;
+        param.input.nspin = nspin;
         param.input.gamma_only = false;
-        it->second.reset_value(it->second, param);
-        EXPECT_EQ(param.input.exx_real_number, "0");
     }
     { // exx_singluarity_correction
         auto it = find_label("exx_singularity_correction", readinput.input_lists);

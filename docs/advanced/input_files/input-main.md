@@ -3426,9 +3426,10 @@
 ### exx_real_number
 
 - **Type**: String
-- **Description**: - True: Enforce LibRI to use double data type.
-  - False: Enforce LibRI to use complex data type. Setting it to True can effectively improve the speed of self-consistent calculations with hybrid functionals.
-- **Default**: depends on the gamma_only option
+- **Description**: Data type of the RI coefficients, the Coulomb matrix, D(R) and Hexx(R) in LCAO exact exchange.
+  - 1: Real. Faster and needs less memory. D(R) must be real, as it is for `nspin` 1 and 2 with time-reversal symmetry.
+  - 0: Complex. Required for exact exchange with `nspin=4` (SOC or noncollinear) and for RT-TDDFT with complex D(R).
+- **Default**: 0 for `nspin=4`, and for `esolver_type` tddft, lr and ks-lr unless `gamma_only=1`; otherwise 1
 
 ### exx_singularity_correction
 
