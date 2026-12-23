@@ -8,6 +8,11 @@
 #include "source_base/module_external/scalapack_connector.h"
 #include "source_base/timer.h"
 #include "source_psi/psi.h"
+
+#ifdef __MPI
+#include <mpi.h>
+#endif
+
 #if (defined(__ROCM) || defined(__CUDA)) && defined(__MPI)
 #include "source_hamilt/module_hcontainer/hcontainer_fold.h"
 
@@ -16,7 +21,6 @@
 #include <cstdio>
 #include <exception>
 #include <limits>
-#include <mpi.h>
 #endif
 
 namespace module_dm
@@ -105,6 +109,32 @@ void fill_weighted_wfc(const Parallel_Orbitals* ParaV,
     }
 }
 
+/**
+ * @brief Number of leading bands that the GEMM of k-point ik has to include
+ *
+ * The bands behind the last nonzero weight are empty and add nothing to
+ * C W C^H. At least one band is kept, so that the GEMM still overwrites its
+ * output, and all of them when wg has fewer columns than there are bands (the
+ * legacy factor 1.0 of fill_weighted_wfc()). Collective over the grid of ParaV.
+ *
+ * @param nbands number of bands of the wavefunctions, over all processes
+ */
+int bands_in_dm(const Parallel_Orbitals* ParaV, const ModuleBase::matrix& wg, const int ik, const int nbands)
+{
+    int count = nbands;
+    while (nbands <= wg.nc && count > 1 && wg(ik, count - 1) == 0.0)
+    {
+        --count;
+    }
+#ifdef __MPI
+    // The GEMM needs the same count everywhere, also if the weights differ by roundoff.
+    MPI_Allreduce(MPI_IN_PLACE, &count, 1, MPI_INT, MPI_MAX, ParaV->comm());
+#else
+    (void)ParaV;
+#endif
+    return count;
+}
+
 #ifdef __MPI
 /**
  * @brief Distributed GEMM: dmk = wg_wfc * wfc^T (column-major perspective)
@@ -116,12 +146,15 @@ void fill_weighted_wfc(const Parallel_Orbitals* ParaV,
  * for 'T': 'T' and 'C' give identical operand dimensions, but 'C' additionally
  * conjugates the transposed operand, moving the conjugation to the second
  * index and producing the transpose of the stored conj-first DM block.
+ *
+ * @param nbands number of leading bands to include, see bands_in_dm()
  */
 void gemm_dm(const psi::Psi<double>& psi1,
              const psi::Psi<double>& psi2,
              double* dm_out,
              const int* desc_psi,
-             const int* desc_dm)
+             const int* desc_dm,
+             const int nbands)
 {
     ModuleBase::timer::start("dmk_from_psi", "pdgemm");
     const double one_float = 1.0;
@@ -130,7 +163,6 @@ void gemm_dm(const psi::Psi<double>& psi1,
     const char n_char = 'N';
     const char t_char = 'T';
     const int nlocal = desc_dm[2];
-    const int nbands = desc_psi[3];
     ScalapackConnector::gemm(n_char,
                              t_char,
                              nlocal,
@@ -157,7 +189,8 @@ void gemm_dm(const psi::Psi<std::complex<double>>& psi1,
              const psi::Psi<std::complex<double>>& psi2,
              std::complex<double>* dm_out,
              const int* desc_psi,
-             const int* desc_dm)
+             const int* desc_dm,
+             const int nbands)
 {
     ModuleBase::timer::start("dmk_from_psi", "pzgemm");
     const std::complex<double> one_complex = {1.0, 0.0};
@@ -166,7 +199,6 @@ void gemm_dm(const psi::Psi<std::complex<double>>& psi1,
     const char n_char = 'N';
     const char t_char = 'T';
     const int nlocal = desc_dm[2];
-    const int nbands = desc_psi[3];
     ScalapackConnector::gemm(n_char,
                              t_char,
                              nlocal,
@@ -192,7 +224,7 @@ void gemm_dm(const psi::Psi<std::complex<double>>& psi1,
 /**
  * @brief Serial GEMM: dmk = wg_wfc * wfc^T, see the MPI overload for the 'T' rationale
  */
-void gemm_dm(const psi::Psi<double>& psi1, const psi::Psi<double>& psi2, double* dm_out)
+void gemm_dm(const psi::Psi<double>& psi1, const psi::Psi<double>& psi2, double* dm_out, const int nbands)
 {
     const double one_float = 1.0;
     const double zero_float = 0.0;
@@ -200,7 +232,6 @@ void gemm_dm(const psi::Psi<double>& psi1, const psi::Psi<double>& psi2, double*
     const char n_char = 'N';
     const char t_char = 'T';
     const int nlocal = psi1.get_nbasis();
-    const int nbands = psi1.get_nbands();
     BlasConnector::gemm_cm(n_char,
                            t_char,
                            nlocal,
@@ -218,7 +249,8 @@ void gemm_dm(const psi::Psi<double>& psi1, const psi::Psi<double>& psi2, double*
 
 void gemm_dm(const psi::Psi<std::complex<double>>& psi1,
              const psi::Psi<std::complex<double>>& psi2,
-             std::complex<double>* dm_out)
+             std::complex<double>* dm_out,
+             const int nbands)
 {
     const std::complex<double> one_complex = {1.0, 0.0};
     const std::complex<double> zero_complex = {0.0, 0.0};
@@ -226,7 +258,6 @@ void gemm_dm(const psi::Psi<std::complex<double>>& psi1,
     const char n_char = 'N';
     const char t_char = 'T';
     const int nlocal = psi1.get_nbasis();
-    const int nbands = psi1.get_nbands();
     BlasConnector::gemm_cm(n_char,
                            t_char,
                            nlocal,
@@ -259,9 +290,10 @@ void dmk_from_psi_impl(const Parallel_Orbitals* ParaV,
     wfc.fix_k(ik);
     fill_weighted_wfc(ParaV, wg, ik, wfc, wg_wfc);
 #ifdef __MPI
-    gemm_dm(wg_wfc, wfc, dmk_out, ParaV->desc_wfc, ParaV->desc);
+    const int nbands = bands_in_dm(ParaV, wg, ik, ParaV->desc_wfc[3]);
+    gemm_dm(wg_wfc, wfc, dmk_out, ParaV->desc_wfc, ParaV->desc, nbands);
 #else
-    gemm_dm(wg_wfc, wfc, dmk_out);
+    gemm_dm(wg_wfc, wfc, dmk_out, bands_in_dm(ParaV, wg, ik, wfc.get_nbands()));
 #endif
 }
 } // namespace
