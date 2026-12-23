@@ -35,11 +35,14 @@ std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>> split_m2D_ktoR(
     const UnitCell& ucell, const K_Vectors& kv, const std::vector<const Tmatrix*>& mks_2D,
     const Parallel_2D& pv, int nspin, bool spgsym, bool use_fft);
 
-using ComplexBlocks = std::vector<std::map<TA, std::map<TAC, RI::Tensor<std::complex<double>>>>>;
+// Complex D(k) to a real or complex D(R); defined for Tdata = double and std::complex<double>.
+template <typename Tdata>
 bool try_exx_fft(const UnitCell& ucell, const K_Vectors& kv,
                  const std::vector<const std::vector<std::complex<double>>*>& matrices,
-                 const Parallel_2D& pv, int nspin, bool spgsym, bool column_major, ComplexBlocks& result);
+                 const Parallel_2D& pv, int nspin, bool spgsym, bool column_major,
+                 std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>>& result);
 
+// Any other D(k) type uses the direct sum.
 template <typename Tmatrix, typename Tdata>
 bool try_exx_fft(const UnitCell&, const K_Vectors&, const std::vector<const Tmatrix*>&,
                  const Parallel_2D&, int, bool, bool,

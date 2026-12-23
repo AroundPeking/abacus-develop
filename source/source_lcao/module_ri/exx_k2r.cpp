@@ -8,6 +8,16 @@
 
 namespace ExxK2R
 {
+static void store(const Complex& value, Complex& element)
+{
+    element = value;
+}
+
+static void store(const Complex& value, double& element)
+{
+    element = value.real();
+}
+
 std::vector<std::size_t> permutation(const Mesh& mesh, const std::vector<Point>& points)
 {
     std::size_t count = 1;
@@ -46,9 +56,10 @@ std::vector<std::size_t> permutation(const Mesh& mesh, const std::vector<Point>&
     return order;
 }
 
+template <typename Tdata>
 bool transform(const Mesh& mesh, const std::vector<std::size_t>& order,
                const std::vector<const std::vector<Complex>*>& dk,
-               double spin_factor, const std::vector<Output>& targets)
+               double spin_factor, const std::vector<Output<Tdata>>& targets)
 {
     if (order.empty() || order.size() != dk.size())
     {
@@ -98,8 +109,8 @@ bool transform(const Mesh& mesh, const std::vector<std::size_t>& order,
             {
                 for (std::size_t e = 0; e < len; ++e)
                 {
-                    const auto& dst = targets[start + e];
-                    (*dst.images)[r][dst.offset] = spin_factor * tile[r * width + e];
+                    const Output<Tdata>& dst = targets[start + e];
+                    store(spin_factor * tile[r * width + e], (*dst.images)[r][dst.offset]);
                 }
             }
         }
@@ -107,4 +118,11 @@ bool transform(const Mesh& mesh, const std::vector<std::size_t>& order,
     fftw_destroy_plan(plan);
     return true;
 }
+
+template bool transform<double>(const Mesh&, const std::vector<std::size_t>&,
+                                const std::vector<const std::vector<Complex>*>&, double,
+                                const std::vector<Output<double>>&);
+template bool transform<Complex>(const Mesh&, const std::vector<std::size_t>&,
+                                 const std::vector<const std::vector<Complex>*>&, double,
+                                 const std::vector<Output<Complex>>&);
 }

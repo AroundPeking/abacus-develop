@@ -11,6 +11,18 @@ namespace
 {
 using namespace ExxK2R;
 
+// D(k) is not Hermitian under k -> -k, so a real D(R) tests that the real part is taken.
+void assign(const Complex& value, Complex& element)
+{
+    element = value;
+}
+
+void assign(const Complex& value, double& element)
+{
+    element = value.real();
+}
+
+template <typename Tdata>
 void check(Mesh mesh, double spin_factor)
 {
     std::vector<Point> points;
@@ -45,10 +57,10 @@ void check(Mesh mesh, double spin_factor)
     const std::size_t n = points.size();
     const std::size_t width = 67;
     std::vector<std::vector<Complex>> dk(n, std::vector<Complex>(width));
-    std::vector<std::vector<Complex>> result(n, std::vector<Complex>(width));
+    std::vector<std::vector<Tdata>> result(n, std::vector<Tdata>(width));
     std::vector<const std::vector<Complex>*> matrices;
-    std::vector<Complex*> images;
-    std::vector<Output> outputs;
+    std::vector<Tdata*> images;
+    std::vector<Output<Tdata>> outputs;
     for (std::size_t k = 0; k < n; ++k)
     {
         matrices.push_back(&dk[k]);
@@ -88,7 +100,9 @@ void check(Mesh mesh, double spin_factor)
         }
         for (std::size_t e = 0; e < width; ++e)
         {
-            const double diff = std::abs(sum[e] - result[r][width - 1 - e]);
+            Tdata expected;
+            assign(sum[e], expected);
+            const double diff = std::abs(expected - result[r][width - 1 - e]);
             if (!(diff < 1e-12))
             {
                 throw std::runtime_error("incorrect D(R)");
@@ -105,7 +119,9 @@ int main()
 #ifdef _OPENMP
     fftw_init_threads();
 #endif
-    check({2, 3, 4}, 0.5);
-    check({9, 9, 9}, 0.5);
-    check({9, 9, 9}, 1.0);
+    check<Complex>({2, 3, 4}, 0.5);
+    check<Complex>({9, 9, 9}, 0.5);
+    check<Complex>({9, 9, 9}, 1.0);
+    check<double>({2, 3, 4}, 0.5);
+    check<double>({9, 9, 9}, 0.5);
 }
