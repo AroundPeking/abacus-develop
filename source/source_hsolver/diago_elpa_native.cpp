@@ -13,9 +13,95 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <vector>
+
+/*  ELPA_WITH_NVIDIA_GPU_VERSION is a symbol defined in elpa/elpa_configured_options.h
+    For example:
+    cat elpa/elpa_configured_options.h
+    #define ELPA_WITH_NVIDIA_GPU_VERSION 1
+    #define ELPA_WITH_AMD_GPU_VERSION 0
+    #define ELPA_WITH_SYCL_GPU_VERSION 0
+ */
+#if ELPA_WITH_NVIDIA_GPU_VERSION || (defined(__ROCM) && ELPA_WITH_AMD_GPU_VERSION && ELPA_API_VERSION >= 20241103)
+#define ABACUS_ELPA_GPU 1
+#else
+#define ABACUS_ELPA_GPU 0
+#endif
 
 namespace hsolver
 {
+#ifdef __MPI
+namespace
+{
+// Select the GPU backend of ELPA and set it up on the device of this process.
+void configure_gpu(elpa_t handle)
+{
+#if ABACUS_ELPA_GPU
+    int success = 0;
+#if ELPA_WITH_NVIDIA_GPU_VERSION
+    elpa_set(handle, "nvidia-gpu", 1, &success);
+    elpa_set(handle, "real_kernel", ELPA_2STAGE_REAL_NVIDIA_GPU, &success);
+#else
+    elpa_set(handle, "amd-gpu", 1, &success);
+    if (success != ELPA_OK)
+    {
+        ModuleBase::WARNING_QUIT("DiagoElpaNative", "ELPA rejected the AMD GPU backend");
+    }
+#endif
+    const int device_id = base_device::DeviceContext::instance().get_device_id();
+    elpa_set(handle, "use_gpu_id", device_id, &success);
+#if defined(__ROCM) && ELPA_WITH_AMD_GPU_VERSION
+    if (success != ELPA_OK || elpa_setup_gpu(handle) != ELPA_OK)
+    {
+        ModuleBase::WARNING_QUIT("DiagoElpaNative", "ELPA failed to initialize the selected DCU");
+    }
+#else
+    elpa_setup_gpu(handle);
+#endif
+#else
+    (void)handle;
+#endif
+}
+
+// An ELPA object that solves on the GPU, and the layout it was set up for.
+struct GpuHandle
+{
+    MPI_Comm comm; // a duplicate, because k-point pools free theirs after every SCF step
+    std::vector<int> layout;
+    elpa_t handle;
+};
+
+// elpa_setup_gpu() creates NCCL/RCCL communicators that elpa_deallocate() never
+// destroys (ELPA 2026.02.001). With one object per solve, a Hygon DCU lost about
+// 250 MiB in every solve. One object per layout is therefore kept until the
+// program ends; a destructor would run after MPI_Finalize().
+std::vector<GpuHandle> gpu_handles;
+
+// The kept object for this communicator and layout, or nullptr. Collective over
+// comm: the kept objects of one process group have the same order on all its
+// processes, and an object is used only if the layout matches on each of them.
+elpa_t find_gpu_handle(const MPI_Comm comm, const std::vector<int>& layout)
+{
+    for (const GpuHandle& kept: gpu_handles)
+    {
+        int relation = MPI_UNEQUAL;
+        MPI_Comm_compare(comm, kept.comm, &relation);
+        if (relation != MPI_IDENT && relation != MPI_CONGRUENT)
+        {
+            continue;
+        }
+        int same_layout = (kept.layout == layout) ? 1 : 0;
+        MPI_Allreduce(MPI_IN_PLACE, &same_layout, 1, MPI_INT, MPI_MIN, comm);
+        if (same_layout)
+        {
+            return kept.handle;
+        }
+    }
+    return nullptr;
+}
+} // namespace
+#endif
+
 #ifdef __MPI
 template <typename T>
 MPI_Comm DiagoElpaNative<T>::setmpicomm()
@@ -157,7 +243,6 @@ void DiagoElpaNative<T>::diag_pool(ModuleBase::MatrixBlock<T>& h_mat,
 
     // elpa_init(20210430);
     int success = 0;
-    elpa_t handle = elpa_allocate(&success);
 #ifdef _OPENMP
     // Threaded BLAS also reads the calling task's OpenMP limit. Small local
     // blocks may scale poorly with the much larger team used for integrals.
@@ -177,28 +262,7 @@ void DiagoElpaNative<T>::diag_pool(ModuleBase::MatrixBlock<T>& h_mat,
 #else
     int num_threads = 1;
 #endif
-    elpa_set(handle, "omp_threads", num_threads, &success);
-    elpa_set(handle, "na", (int)nFull, &success);
-    elpa_set(handle, "nev", (int)nev, &success);
-    elpa_set(handle, "local_nrows", (int)narows, &success);
-    elpa_set(handle, "local_ncols", (int)nacols, &success);
-    elpa_set(handle, "nblk", (int)nblk, &success);
-    elpa_set(handle, "mpi_comm_parent", (int)(MPI_Comm_c2f(comm)), &success);
-    elpa_set(handle, "process_row", (int)myprow, &success);
-    elpa_set(handle, "process_col", (int)mypcol, &success);
-    elpa_set(handle, "blacs_context", (int)cblacs_ctxt, &success);
-    elpa_setup(handle);
-    elpa_set(handle, "solver", ELPA_SOLVER_1STAGE, &success);
-
-/*  ELPA_WITH_NVIDIA_GPU_VERSION is a symbol defined in elpa/elpa_configured_options.h
-    For example:
-    cat elpa/elpa_configured_options.h
-    #define ELPA_WITH_NVIDIA_GPU_VERSION 1
-    #define ELPA_WITH_AMD_GPU_VERSION 0
-    #define ELPA_WITH_SYCL_GPU_VERSION 0
- */
-#if ELPA_WITH_NVIDIA_GPU_VERSION || (defined(__ROCM) && ELPA_WITH_AMD_GPU_VERSION && ELPA_API_VERSION >= 20241103)
-    bool accelerate = this->use_gpu;
+    bool accelerate = ABACUS_ELPA_GPU && this->use_gpu;
 #if defined(__ROCM) && ELPA_WITH_AMD_GPU_VERSION
     // Keep the device context available for grid integration and EXX.
     const char* cpu_only = std::getenv("ABACUS_ELPA_CPU");
@@ -212,30 +276,45 @@ void DiagoElpaNative<T>::diag_pool(ModuleBase::MatrixBlock<T>& h_mat,
         (void)reported;
     }
 #endif
-    if (accelerate)
+
+    const std::vector<int> layout
+        = {nFull, nev, nblk, narows, nacols, nprows, npcols, myprow, mypcol, num_threads};
+    elpa_t handle = accelerate ? find_gpu_handle(comm, layout) : nullptr;
+    if (handle != nullptr)
     {
-#if ELPA_WITH_NVIDIA_GPU_VERSION
-        elpa_set(handle, "nvidia-gpu", 1, &success);
-        elpa_set(handle, "real_kernel", ELPA_2STAGE_REAL_NVIDIA_GPU, &success);
-#else
-        elpa_set(handle, "amd-gpu", 1, &success);
+        // The same process grid may have a new BLACS context.
+        elpa_set(handle, "blacs_context", (int)cblacs_ctxt, &success);
         if (success != ELPA_OK)
         {
-            ModuleBase::WARNING_QUIT("DiagoElpaNative", "ELPA rejected the AMD GPU backend");
+            ModuleBase::WARNING_QUIT("DiagoElpaNative", "ELPA rejected the BLACS context of a kept GPU object");
         }
-#endif
-        const int device_id = base_device::DeviceContext::instance().get_device_id();
-        elpa_set(handle, "use_gpu_id", device_id, &success);
-#if defined(__ROCM) && ELPA_WITH_AMD_GPU_VERSION
-        if (success != ELPA_OK || elpa_setup_gpu(handle) != ELPA_OK)
-        {
-            ModuleBase::WARNING_QUIT("DiagoElpaNative", "ELPA failed to initialize the selected DCU");
-        }
-#else
-        elpa_setup_gpu(handle);
-#endif
     }
-#endif
+    else
+    {
+        MPI_Comm handle_comm = comm;
+        if (accelerate)
+        {
+            MPI_Comm_dup(comm, &handle_comm);
+        }
+        handle = elpa_allocate(&success);
+        elpa_set(handle, "omp_threads", num_threads, &success);
+        elpa_set(handle, "na", (int)nFull, &success);
+        elpa_set(handle, "nev", (int)nev, &success);
+        elpa_set(handle, "local_nrows", (int)narows, &success);
+        elpa_set(handle, "local_ncols", (int)nacols, &success);
+        elpa_set(handle, "nblk", (int)nblk, &success);
+        elpa_set(handle, "mpi_comm_parent", (int)(MPI_Comm_c2f(handle_comm)), &success);
+        elpa_set(handle, "process_row", (int)myprow, &success);
+        elpa_set(handle, "process_col", (int)mypcol, &success);
+        elpa_set(handle, "blacs_context", (int)cblacs_ctxt, &success);
+        elpa_setup(handle);
+        elpa_set(handle, "solver", ELPA_SOLVER_1STAGE, &success);
+        if (accelerate)
+        {
+            configure_gpu(handle);
+            gpu_handles.push_back({handle_comm, layout, handle});
+        }
+    }
 
     elpa_generalized_eigenvectors(handle,
                                   h_elpa,
@@ -248,7 +327,10 @@ void DiagoElpaNative<T>::diag_pool(ModuleBase::MatrixBlock<T>& h_mat,
     {
         ModuleBase::WARNING_QUIT("DiagoElpaNative", "ELPA generalized eigensolver failed");
     }
-    elpa_deallocate(handle, &success);
+    if (!accelerate)
+    {
+        elpa_deallocate(handle, &success);
+    }
     elpa_uninit(&success);
 
     ModuleBase::timer::end("DiagoElpaNative", "elpa_solve");
