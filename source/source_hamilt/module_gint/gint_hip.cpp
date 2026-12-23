@@ -154,8 +154,8 @@ std::shared_ptr<HipGrid::Plan> build_plan(const GintInfo& info, const std::vecto
     {
         return {};
     }
-    // Gamma transition densities use both orientations. HContainer maps
-    // every periodic image onto the same zero-cell block for this geometry.
+    // Two-spin transition densities use both orientations. With gamma_only,
+    // HContainer maps every periodic image onto the same zero-cell block.
     const bool directed = info.get_nspin() == 2;
     const int batch = HipGrid::batch_size(*plan);
     for (int first = 0; first < count; first += batch)
@@ -191,7 +191,7 @@ HipGrid::Plan* GintInfo::hip_grid()
         hip_grid_checked_ = true;
         const char* request = std::getenv("ABACUS_HIP_GINT");
         const bool disabled = request != nullptr && std::strcmp(request, "0") == 0;
-        const bool supported = gamma_only_ ? nspin_ == 2 : (nspin_ == 1 || nspin_ == 4);
+        const bool supported = nspin_ == 2 || (!gamma_only_ && (nspin_ == 1 || nspin_ == 4));
         if (use_gpu_ && supported && !disabled)
         {
             hip_order_ = order_grids(biggrids_);

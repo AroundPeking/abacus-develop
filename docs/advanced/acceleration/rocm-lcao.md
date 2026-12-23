@@ -1,7 +1,7 @@
 # ROCm grid integration for LCAO
 
-For a nonmagnetic multi-k calculation built with `USE_ROCM=ON` and
-`ENABLE_LCAO=ON`, set `device gpu`, `nspin 1` and `gamma_only 0` in INPUT.
+For a multi-k calculation built with `USE_ROCM=ON` and
+`ENABLE_LCAO=ON`, set `device gpu` and `gamma_only 0` in INPUT.
 The FP64 grid integration then runs on the GPU. Export the following
 environment variables to every MPI rank before launch to change the defaults.
 
@@ -18,7 +18,7 @@ export ABACUS_ELPA_CPU=1   # native ELPA on the CPU
   products.
   Check for `HIP Gint FP64 ready` on each rank. Unsupported grid sizes and
   insufficient memory for the initial workspace use the CPU implementation.
-  It covers multi-k `nspin 1` and `nspin 4` (spin-orbit coupling and
+  It covers multi-k `nspin 1`, `nspin 2` and `nspin 4` (spin-orbit coupling and
   noncollinear spin), one spin component at a time. For Gamma-only
   `nspin 2` it also supports directed transition densities. Force and
   stress kernels and other precisions keep their existing paths.
