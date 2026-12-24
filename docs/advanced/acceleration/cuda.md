@@ -40,9 +40,9 @@ export ABACUS_GPU_FOLD=1
 ```
 
 Each process solves up to 32 independent complex generalized problems
-in one batch. Widths 1 to 32 are supported. Use spin mode 1 or 4, zero
-overlap cutoff, order at most 1024 and enough k points for at least one
-pool to have two problems and all pools to have work. Other layouts use
+in one batch. Widths 1 to 32 are supported. Use spin mode 1 or 4, order at
+most 1024 and enough k points for at least one pool to have two problems and
+all pools to have work. Other layouts use
 the standard solver. Check for `K batch solver=ddla` on each process.
 When the overlap is unchanged the solver reuses its Cholesky factor.
 It returns only the requested bands. Set `ABACUS_K_CHECK=1` in a separate

@@ -8,6 +8,13 @@ namespace ModuleGint
 {
 namespace HipGrid
 {
+// Offset of the block of two atom images. The cell difference has the sign of PhiOperator's H and density lookups.
+template <class Shape, class Atom>
+int pair_offset(const Shape& shape, const Atom& row, const Atom& col)
+{
+    return shape.find_matrix_offset(row.get_iat(), col.get_iat(), row.get_R() - col.get_R());
+}
+
 // One translated pair, with offsets into a padded grid row and a serial HContainer.
 struct Pair
 {

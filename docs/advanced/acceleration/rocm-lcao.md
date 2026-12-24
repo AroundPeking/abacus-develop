@@ -19,9 +19,9 @@ export ABACUS_ELPA_CPU=1   # native ELPA on the CPU
   Check for `HIP Gint FP64 ready` on each rank. Unsupported grid sizes and
   insufficient memory for the initial workspace use the CPU implementation.
   It covers multi-k `nspin 1`, `nspin 2` and `nspin 4` (spin-orbit coupling and
-  noncollinear spin), one spin component at a time. For Gamma-only
-  `nspin 2` it also supports directed transition densities. Force and
-  stress kernels and other precisions keep their existing paths.
+  noncollinear spin), one spin component at a time, and Gamma-only `nspin 2`.
+  Except for the local-potential force below, force and stress kernels and
+  other precisions keep their existing paths.
 * `ABACUS_ELPA_CPU=1` keeps the native `ks_solver elpa` diagonalization on
   the CPU in a build with AMD GPU ELPA. Grid integration and GDLA exchange
   can still use the GPU. Compare this setting with GPU diagonalization for
@@ -41,50 +41,13 @@ and the total runtime with and without the grid override, keeping the solver
 and MPI layout fixed. Include the first iteration and peak device memory
 when evaluating the cost of the orbital cache.
 
-## Gamma-point PBE0 linear response
-
-For an LCAO single point built with MPI, LibRI and `ENABLE_GDLA=ON`,
-use the following settings together with the system-specific basis, spin,
-electron count, hybrid fraction and LR window in INPUT.
-
-```text
-calculation                  scf
-esolver_type                 ks-lr
-basis_type                   lcao
-gamma_only                   1
-symmetry                     -1
-dft_functional               pbe0
-xc_kernel                    pbe0
-exx_singularity_correction   spencer
-exx_real_number              1
-exx_backend                  gdla_gpu
-```
-
-The real Gamma backend distributes atom pairs over a two-dimensional
-process grid for both KS and LR exchange. It supports `nspin 1` and
-`nspin 2` with standard screening. LR uses a zero density cutoff to
-preserve linearity for small Davidson and Z-vector directions. Check for
-both `Gamma 2D exchange backend gdla_gpu` and `LR Gamma 2D exchange backend
-gdla_gpu` at runtime. Check the `gdla_contract` and `gdla_response` timers
-when they exceed the timer reporting threshold.
-
-With `cal_force 1`, the analytical exchange derivatives still use LibRI.
-Use a Libxc build with third derivatives (KXC) for LR gradients. Stress,
-rotated auxiliary bases and multiple exchange channels are unsupported.
-The grid integration on the DCU for the two-spin Gamma path requires
-`device gpu`. Turn it off with `ABACUS_HIP_GINT=0`. It retains both image
-directions for a nonsymmetric transition density. Confirm the device has
-room for the grid and the exchange workspace together.
-
-### Real Gamma force integration
+## Real Gamma force integration
 
 For two-spin FP64 calculations with `device gpu` and no stress,
 `ABACUS_HIP_GINT_FORCE=1` enables local-potential forces
 on the DCU. The grid plan samples orbitals and their three derivatives
 at the current geometry, then reuses the samples across applications.
-The force path accepts either one or both spin channels and uses both
-directions of a transition density. It accumulates into the supplied
-force array. Look for `HIP Gint force FP64 ready` and the `Gint hip_force`
+Look for `HIP Gint force FP64 ready` and the `Gint hip_force`
 timer. Ranks without a suitable grid or enough free memory for the cache
 retain the CPU path. Include setup when comparing short calculations.
 
@@ -234,7 +197,7 @@ the final energy by at most 2e-8 eV:
 | 3x3x3 mesh, spin-orbit coupling | 78 -> 35 | 470 s -> 389 s |
 | 3x3x3 mesh, no spin-orbit coupling | 73 -> 32 | 217 s -> 192 s |
 
-### Distribution of the grid points
+## Distribution of the grid points
 
 The FFT grid is distributed in slabs along the third lattice vector. For a
 layer or a molecule in vacuum only a few slabs contain orbitals. If one rank

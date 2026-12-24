@@ -83,8 +83,7 @@ void pack(const BigGrid& grid, int index, const HContainer<double>& shape, bool 
             {
                 continue;
             }
-            const auto image = a->get_R() - b->get_R();
-            const int off = shape.find_matrix_offset(a->get_iat(), b->get_iat(), image);
+            const int off = HipGrid::pair_offset(shape, *a, *b);
             if (off >= 0)
             {
                 const HipGrid::Pair pair{index, starts[i], starts[j], a->get_nw(), b->get_nw(), off, upper};

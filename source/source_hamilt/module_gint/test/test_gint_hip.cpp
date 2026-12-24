@@ -87,7 +87,7 @@ int main()
     {
         int find_matrix_offset(int i, int j, int r) const
         {
-            return i == 2 && j == 3 && r == 3 ? 4 : (i == 3 && j == 2 && r == -3 ? 7 : -1);
+            return i == 2 && j == 3 && r == -3 ? 4 : (i == 3 && j == 2 && r == 3 ? 7 : -1);
         }
     };
     const Image row{2, -1};
