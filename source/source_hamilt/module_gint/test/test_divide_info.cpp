@@ -35,6 +35,12 @@ GridBox make_slab(const ModuleBase::CommunicationDomain &comm)
     return slab;
 }
 
+int sum(const ModuleBase::CommunicationDomain &comm, int value)
+{
+    comm.sum(&value, 1);
+    return value;
+}
+
 // Orbitals on the planes first <= z < last only.
 std::vector<int> layer_orbitals(const int first, const int last)
 {
@@ -87,8 +93,8 @@ TEST(DivideInfo, BalancesLayerInVacuum)
     {
         work += orbitals[local->get_bgrid_global_idx_1D(i)];
     }
-    EXPECT_EQ(comm.max(work) * comm.size(), comm.sum(work));
-    EXPECT_EQ(comm.sum(local->get_bgrids_num()), nbx * nby * nbz);
+    EXPECT_EQ(comm.max(work) * comm.size(), sum(comm, work));
+    EXPECT_EQ(sum(comm, local->get_bgrids_num()), nbx * nby * nbz);
     EXPECT_EQ(info.get_redistribution()->box_points(), local->get_mgrids_num());
 
     // Every box point receives the value of the same meshgrid of the unit cell.

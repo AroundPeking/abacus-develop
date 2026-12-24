@@ -1,6 +1,5 @@
 #include "gtest/gtest.h"
 #include "source_basis/module_ao/parallel_orbitals.h"
-#include "source_cell/klist.h"
 #include "source_estate/module_dm/density_matrix.h"
 #include "source_estate/module_dm/dm_from_psi.h"
 
@@ -67,10 +66,8 @@ TEST(DmFromPsi, EmptyBandsAddNothing)
         }
     }
 
-    K_Vectors kv;
-    kv.set_nks(nk);
-    kv.kvec_d.resize(nk);
-    module_dm::DensityMatrix<Complex, double> dm(&kv, &pv, 1);
+    const std::vector<ModuleBase::Vector3<double>> kvec_d(nk);
+    module_dm::DensityMatrix<Complex, double> dm(&pv, 1, kvec_d, nk);
     const int nrow = pv.get_row_size();
     const int ncol = pv.get_col_size();
     for (int ik = 0; ik < nk; ++ik)
