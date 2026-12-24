@@ -27,9 +27,16 @@ AddTest(
           test_rpa_overlap_writer.cpp
           ../../../source_base/test/mpi_test_main.cpp
           ../rpa_overlap.cpp
+          ../rpa_overlap_solver.cpp
           ../rpa_overlap_writer.cpp
           ../../module_ri/abfs_construct_pca.cpp
 )
+if(ENABLE_ELPA)
+  target_link_libraries(MODULE_RPA_overlap_test PRIVATE ELPA::ELPA)
+endif()
+if(ENABLE_DDLA)
+  target_link_libraries(MODULE_RPA_overlap_test PRIVATE ddla::ddla)
+endif()
 # Only the production tensor eigensolver is needed from the PCA translation unit.
 if(APPLE)
   target_link_options(MODULE_RPA_overlap_test PRIVATE -Wl,-dead_strip)

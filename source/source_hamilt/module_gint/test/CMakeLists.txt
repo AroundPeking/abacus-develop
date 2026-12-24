@@ -23,6 +23,8 @@ if(ENABLE_MPI)
     LIBS parameter base device MPI::MPI_CXX
     SOURCES test_grid_redistribution.cpp ../grid_redistribution.cpp
             ../grid_partition.cpp)
+  # This directory turns __MPI off, but these two tests share communicators with the base library.
+  target_compile_definitions(MODULE_LCAO_gint_grid_redistribution PRIVATE __MPI)
   add_test(
     NAME MODULE_LCAO_gint_grid_redistribution_np4
     COMMAND mpirun -np 4
@@ -38,6 +40,7 @@ if(ENABLE_MPI)
             ../localcell_info.cpp
             ../unitcell_info.cpp
             ../biggrid_info.cpp)
+  target_compile_definitions(MODULE_LCAO_gint_divide_info PRIVATE __MPI)
   add_test(NAME MODULE_LCAO_gint_divide_info_np4
            COMMAND mpirun -np 4 "$<TARGET_FILE:MODULE_LCAO_gint_divide_info>")
 endif()
