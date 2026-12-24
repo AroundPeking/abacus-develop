@@ -10,6 +10,8 @@
 #include "source_base/tool_quit.h"
 #include "source_hsolver/module_genelpa/elpa_new.h"
 #include "omp.h"
+#include <algorithm>
+#include <complex>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
@@ -99,6 +101,98 @@ elpa_t find_gpu_handle(const MPI_Comm comm, const std::vector<int>& layout)
     }
     return nullptr;
 }
+
+// Reconstruct a Hermitian matrix from the upper triangle of source. full has
+// the layout of source and must be distinct from it.
+template <typename T>
+void copy_hermitian_upper(const ModuleBase::MatrixBlock<T>& source, T* full)
+{
+    const int* desc = source.desc;
+    const int order = desc[2];
+    const int one = 1;
+    ScalapackConnector::tranc(order, order, T(1.0), source.p, one, one, desc, T(0.0), full, one, one, desc);
+    int nprows = 0;
+    int npcols = 0;
+    int myprow = 0;
+    int mypcol = 0;
+    Cblacs_gridinfo(desc[1], &nprows, &npcols, &myprow, &mypcol);
+    const auto local_to_global = [](const int local_index,
+                                    const int block_size,
+                                    const int process_coordinate,
+                                    const int source_coordinate,
+                                    const int process_count) {
+        if (source_coordinate < 0)
+        {
+            return local_index;
+        }
+        const int process_offset = (process_coordinate - source_coordinate + process_count) % process_count;
+        return ((local_index / block_size) * process_count + process_offset) * block_size + local_index % block_size;
+    };
+    const std::size_t nrow = source.row;
+    const std::size_t ncol = source.col;
+    for (std::size_t col = 0; col < ncol; ++col)
+    {
+        const int global_col = local_to_global(col, desc[5], mypcol, desc[7], npcols);
+        for (std::size_t row = 0; row < nrow; ++row)
+        {
+            if (local_to_global(row, desc[4], myprow, desc[6], nprows) <= global_col)
+            {
+                full[row + col * nrow] = source.p[row + col * nrow];
+            }
+        }
+    }
+}
+
+bool diag_real(const int, const int, const bool, const ModuleBase::MatrixBlock<double>&,
+               const ModuleBase::MatrixBlock<double>&, psi::Psi<double>&, double*, MPI_Comm&)
+{
+    return false;
+}
+
+// At the Gamma point H and S have no imaginary part. The real solver then takes
+// a quarter of the operations and half of the communication and memory.
+bool diag_real(const int nlocal,
+               const int nbands,
+               const bool use_gpu,
+               const ModuleBase::MatrixBlock<std::complex<double>>& h_mat,
+               const ModuleBase::MatrixBlock<std::complex<double>>& s_mat,
+               psi::Psi<std::complex<double>>& psi,
+               double* eigenvalue,
+               MPI_Comm& comm)
+{
+    const auto has_no_imaginary_part = [](const ModuleBase::MatrixBlock<std::complex<double>>& matrix) {
+        return std::all_of(matrix.p, matrix.p + matrix.row * matrix.col,
+                           [](const std::complex<double>& value) { return value.imag() == 0.0; });
+    };
+    int real = has_no_imaginary_part(h_mat) && has_no_imaginary_part(s_mat);
+    MPI_Allreduce(MPI_IN_PLACE, &real, 1, MPI_INT, MPI_MIN, comm);
+    if (!real)
+    {
+        return false;
+    }
+    const auto real_matrix = [](const ModuleBase::MatrixBlock<std::complex<double>>& matrix) {
+        const std::size_t size = matrix.row * matrix.col;
+        std::vector<double> upper(size);
+        std::transform(matrix.p, matrix.p + size, upper.begin(),
+                       [](const std::complex<double>& value) { return value.real(); });
+        std::vector<double> full(size);
+        copy_hermitian_upper(ModuleBase::MatrixBlock<double>{upper.data(), matrix.row, matrix.col, matrix.desc},
+                             full.data());
+        return full;
+    };
+    std::vector<double> h_real = real_matrix(h_mat);
+    std::vector<double> s_real = real_matrix(s_mat);
+    ModuleBase::MatrixBlock<double> h_block{h_real.data(), h_mat.row, h_mat.col, h_mat.desc};
+    ModuleBase::MatrixBlock<double> s_block{s_real.data(), s_mat.row, s_mat.col, s_mat.desc};
+    psi::Psi<double> psi_real(1, psi.get_nbands(), psi.get_nbasis(), psi.get_nbasis(), true);
+    // s_real is a new copy of the overlap in every solve, never a decomposed one.
+    DiagoElpaNative<double>::DecomposedState = 0;
+    DiagoElpaNative<double> solver(nlocal, nbands, use_gpu);
+    solver.diag_pool(h_block, s_block, psi_real, eigenvalue, comm);
+    DiagoElpaNative<double>::DecomposedState = 0;
+    std::copy(psi_real.get_pointer(), psi_real.get_pointer() + psi_real.size(), psi.get_pointer());
+    return true;
+}
 } // namespace
 #endif
 
@@ -146,6 +240,10 @@ void DiagoElpaNative<T>::diag_pool(ModuleBase::MatrixBlock<T>& h_mat,
                                    Real* eigenvalue_in,
                                    MPI_Comm& comm)
 {
+    if (diag_real(this->nlocal, this->nbands, this->use_gpu, h_mat, s_mat, psi, eigenvalue_in, comm))
+    {
+        return;
+    }
 
     ModuleBase::timer::start("DiagoElpaNative", "elpa_solve");
 
@@ -176,61 +274,8 @@ void DiagoElpaNative<T>::diag_pool(ModuleBase::MatrixBlock<T>& h_mat,
     {
         h_work.resize(narows * nacols);
         s_work.resize(narows * nacols);
-        const int one = 1;
-        ScalapackConnector::tranc(nFull,
-                                  nFull,
-                                  T(1.0),
-                                  h_mat.p,
-                                  one,
-                                  one,
-                                  h_mat.desc,
-                                  T(0.0),
-                                  h_work.data(),
-                                  one,
-                                  one,
-                                  h_mat.desc);
-        ScalapackConnector::tranc(nFull,
-                                  nFull,
-                                  T(1.0),
-                                  s_mat.p,
-                                  one,
-                                  one,
-                                  s_mat.desc,
-                                  T(0.0),
-                                  s_work.data(),
-                                  one,
-                                  one,
-                                  s_mat.desc);
-        const auto local_to_global = [](const int local_index,
-                                        const int block_size,
-                                        const int process_coordinate,
-                                        const int source_coordinate,
-                                        const int process_count) {
-            if (source_coordinate < 0)
-            {
-                return local_index;
-            }
-            const int process_offset
-                = (process_coordinate - source_coordinate + process_count) % process_count;
-            return ((local_index / block_size) * process_count + process_offset) * block_size
-                   + local_index % block_size;
-        };
-        for (int local_col = 0; local_col < nacols; ++local_col)
-        {
-            const int global_col
-                = local_to_global(local_col, h_mat.desc[5], mypcol, h_mat.desc[7], npcols);
-            for (int local_row = 0; local_row < narows; ++local_row)
-            {
-                const int global_row
-                    = local_to_global(local_row, h_mat.desc[4], myprow, h_mat.desc[6], nprows);
-                if (global_row <= global_col)
-                {
-                    const int local_index = local_row + local_col * narows;
-                    h_work[local_index] = h_mat.p[local_index];
-                    s_work[local_index] = s_mat.p[local_index];
-                }
-            }
-        }
+        copy_hermitian_upper(h_mat, h_work.data());
+        copy_hermitian_upper(s_mat, s_work.data());
         h_elpa = h_work.data();
         s_elpa = s_work.data();
         decomposed_state = 0;

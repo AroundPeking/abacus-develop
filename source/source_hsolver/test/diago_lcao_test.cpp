@@ -6,6 +6,7 @@
 #include "string.h"
 
 #include "gtest/gtest.h"
+#include <tuple>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -416,15 +417,31 @@ INSTANTIATE_TEST_SUITE_P(
         DiagoPrepare<std::complex<double>>(0, 0, 32, 0, "scalapack_gvx", "H-KPoints-Si64.dat", "S-KPoints-Si64.dat")));
 
 #ifdef __ELPA
-class DiagoElpaNativeUpperTest : public ::testing::TestWithParam<int>
+// Matrices of the Gamma point, for which the solver uses real arithmetic.
+void drop_imaginary_parts(DiagoPrepare<std::complex<double>>& dp)
+{
+    for (std::vector<std::complex<double>>* matrix: {&dp.h, &dp.s})
+    {
+        for (std::complex<double>& value: *matrix)
+        {
+            value = value.real();
+        }
+    }
+}
+
+class DiagoElpaNativeUpperTest : public ::testing::TestWithParam<std::tuple<int, bool>>
 {
 };
 
 TEST_P(DiagoElpaNativeUpperTest, PreservesInputsAndIgnoresLowerTriangle)
 {
     DiagoPrepare<std::complex<double>> dp(
-        0, 0, GetParam(), 0, "genelpa", "H-KPoints-Si2.dat", "S-KPoints-Si2.dat");
+        0, 0, std::get<0>(GetParam()), 0, "genelpa", "H-KPoints-Si2.dat", "S-KPoints-Si2.dat");
     ASSERT_TRUE(dp.produce_HS());
+    if (std::get<1>(GetParam()))
+    {
+        drop_imaginary_parts(dp);
+    }
 #ifdef _OPENMP
     const int caller_threads = omp_get_max_threads();
 #endif
@@ -440,7 +457,8 @@ TEST_P(DiagoElpaNativeUpperTest, PreservesInputsAndIgnoresLowerTriangle)
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(BlockSizes, DiagoElpaNativeUpperTest, ::testing::Values(1, 2, 3));
+INSTANTIATE_TEST_SUITE_P(BlockSizes, DiagoElpaNativeUpperTest,
+                         ::testing::Combine(::testing::Values(1, 2, 3), ::testing::Bool()));
 
 TEST(DiagoElpaComplexTest, UsesAuthoritativeUpperTriangle)
 {
