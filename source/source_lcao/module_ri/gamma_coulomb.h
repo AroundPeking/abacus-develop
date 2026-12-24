@@ -27,6 +27,13 @@ void add_gamma_image(std::array<RI::Tensor<T>, 3>& sum, const std::array<RI::Ten
     }
 }
 
+template <class T, class U>
+void add_gamma_image(std::pair<T, U>& sum, const std::pair<T, U>& image)
+{
+    add_gamma_image(sum.first, image.first);
+    add_gamma_image(sum.second, image.second);
+}
+
 using GammaNeighbor = std::pair<int, std::array<int, 3>>;
 template <class Block>
 using GammaRows = std::map<int, std::map<GammaNeighbor, Block>>;
@@ -44,8 +51,8 @@ void fold_gamma_rows(const GammaRows<Block>& batch, GammaRows<Block>& output)
     }
 }
 
-// Only for single-point Gamma with a single short-range channel. Preserve
-// every local image until its contribution is added; screening and inter-rank
+// Only for single-point Gamma with a single short-range channel. The images of
+// an atom pair are added up as they are computed. Screening and inter-rank
 // reduction are still the consumers' responsibility. Raw image values needed
 // for the three-centre fit can be regenerated from the radial tables.
 template <class T>
@@ -53,17 +60,10 @@ void gamma_coulomb(LRI_CV<T>& cv, const UnitCell& cell, const std::vector<int>& 
                    const std::vector<GammaNeighbor>& neighbors, bool derivatives,
                    GammaRows<RI::Tensor<T>>& v, GammaRows<std::array<RI::Tensor<T>, 3>>& dv)
 {
-    constexpr std::size_t chunk = 4;
-    for (std::size_t begin = 0; begin < rows.size(); begin += chunk)
+    v = cv.cal_Vs(cell, rows, neighbors, {{"writable_Vws", false}, {"sum_images", true}});
+    if (derivatives)
     {
-        const std::vector<int> batch(rows.begin() + begin, rows.begin() + std::min(begin + chunk, rows.size()));
-        fold_gamma_rows(cv.cal_Vs(cell, batch, neighbors, {{"writable_Vws", true}}), v);
-        cv.Vws.clear();
-        if (derivatives)
-        {
-            fold_gamma_rows(cv.cal_dVs(cell, batch, neighbors, {{"writable_dVws", true}}), dv);
-            cv.dVws.clear();
-        }
+        dv = cv.cal_dVs(cell, rows, neighbors, {{"writable_dVws", false}, {"sum_images", true}});
     }
 }
 
@@ -75,14 +75,13 @@ void gamma_coefficients(LRI_CV<T>& cv, const UnitCell& cell, const std::vector<i
 {
     const std::map<std::string, bool> flags{{"cal_dC", false}, {"writable_Cws", true},
                                              {"writable_dCws", false}, {"writable_Vws", true},
-                                             {"writable_dVws", false}};
+                                             {"writable_dVws", false}, {"sum_images", true}};
     constexpr std::size_t chunk = 4;
     for (std::size_t begin = 0; begin < rows.size(); begin += chunk)
     {
         const std::size_t end = std::min(begin + chunk, rows.size());
         const std::vector<int> batch(rows.begin() + begin, rows.begin() + end);
-        const GammaRows<RI::Tensor<T>> images = cv.cal_Cs_dCs(cell, batch, neighbors, flags).first;
-        fold_gamma_rows(images, result);
+        fold_gamma_rows(cv.cal_Cs_dCs(cell, batch, neighbors, flags).first, result);
         cv.clear_cache();
     }
 }

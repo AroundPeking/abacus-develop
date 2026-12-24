@@ -169,3 +169,45 @@ ModuleBase::Vector3<double> Center2_Orb::Orb21::cal_grad_overlap(const ModuleBas
 
     return grad_overlap;
 }
+
+void Center2_Orb::Orb21::cal_overlap(Orb11::Displacement& displacement, std::vector<double>& values) const
+{
+    const int LA1 = this->nA1.getL();
+    const int LA2 = this->nA2.getL();
+    const int count_A1 = 2 * LA1 + 1;
+    const int count_A2 = 2 * LA2 + 1;
+    const int count_B = 2 * this->nB.getL() + 1;
+    values.assign(count_A1 * count_A2 * count_B, 0.0);
+    static thread_local std::vector<double> overlaps;
+    for (const std::pair<const int, Center2_Orb::Orb11>& orbital: this->orb11s)
+    {
+        const int LA = orbital.first;
+        const int count_A = 2 * LA + 1;
+        // These two-center overlaps are shared by all ways to couple the
+        // magnetic components of the two original orbitals on center A.
+        overlaps.resize(count_A * count_B);
+        orbital.second.cal_overlap(displacement, overlaps.data());
+        for (int ma1 = 0; ma1 < count_A1; ++ma1)
+        {
+            const int idx1 = this->MGT.get_lm_index(LA1, ma1);
+            for (int ma2 = 0; ma2 < count_A2; ++ma2)
+            {
+                const int idx2 = this->MGT.get_lm_index(LA2, ma2);
+                double* result = values.data() + (ma1 * count_A2 + ma2) * count_B;
+                for (int ma = 0; ma < count_A; ++ma)
+                {
+                    const double coefficient
+                        = this->MGT.Gaunt_Coefficients(idx1, idx2, this->MGT.get_lm_index(LA, ma));
+                    if (coefficient == 0.0)
+                    {
+                        continue;
+                    }
+                    for (int mb = 0; mb < count_B; ++mb)
+                    {
+                        result[mb] += coefficient * overlaps[ma * count_B + mb];
+                    }
+                }
+            }
+        }
+    }
+}

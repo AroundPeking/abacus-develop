@@ -67,8 +67,10 @@ void TwoCenterIntegrator::calculate(const int itype1,
 
     // generate all necessary real (solid) spherical harmonics
     const int lmax = l1 + l2;
-	std::vector<double> Rl_Y((lmax+1) * (lmax+1));
-	std::vector<double> grad_Rl_Y((lmax+1) * (lmax+1) * 3);
+    // Kept per thread: an allocation for each orbital pair serializes the threads.
+    static thread_local std::vector<double> Rl_Y;
+    static thread_local std::vector<double> grad_Rl_Y;
+    grad_Rl_Y.resize((lmax+1) * (lmax+1) * 3);
     std::vector<std::vector<double>> hess_Rl_Y;
 
     // R^l * Y is necessary anyway

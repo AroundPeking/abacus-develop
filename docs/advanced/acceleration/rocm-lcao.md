@@ -90,15 +90,12 @@ retain the CPU path. Include setup when comparing short calculations.
 
 ## HSE auxiliary integrals on ROCm
 
-A ROCm LCAO build with LibRI and hipBLAS supports two independent
-experimental optimizations. Both are opt-in. Bind each rank to its device
-before constructing the exchange integrals. Keep the input thresholds and
-the exchange backend fixed for comparisons.
-
-```sh
-export ABACUS_RI_BATCH=1
-export ABACUS_RI_ANGULAR=1
-```
+A ROCm LCAO build with LibRI and hipBLAS evaluates the radial tables of the
+auxiliary integrals on the device if the input has `device gpu`. Set
+`ABACUS_RI_BATCH=0` to use the CPU, or `ABACUS_RI_BATCH=1` to use the device
+for a CPU run. `ABACUS_RI_ANGULAR=1` is a separate opt-in. Bind each rank to
+its device before constructing the exchange integrals. Keep the input
+thresholds and the exchange backend fixed for comparisons.
 
 * `ABACUS_RI_BATCH` reuses the transformed product of two orbitals across
   consecutive third orbitals. It groups full radial tables by angular

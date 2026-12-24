@@ -3,6 +3,7 @@
 #include "source_base/math_integral.h"
 #include "source_base/mathzone_add1.h"
 #include "source_base/timer.h"
+#include "source_io/module_parameter/parameter.h"
 #include "source_lcao/center2orb_orb11.h"
 
 #include <hip/hip_runtime_api.h>
@@ -91,7 +92,7 @@ struct Workspace
         size_t available = 0;
         size_t total = 0;
         check(hipMemGetInfo(&available, &total));
-        if (bytes > available / 3 || bytes > 256u * 1024 * 1024)
+        if (bytes > available / 3)
         {
             return false;
         }
@@ -201,7 +202,9 @@ void transform(const Key& key, const std::vector<Column>& columns,
 
 bool RiRadial::enabled()
 {
-    if (!requested("ABACUS_RI_BATCH"))
+    const char* setting = std::getenv("ABACUS_RI_BATCH");
+    const bool wanted = setting ? requested("ABACUS_RI_BATCH") : PARAM.inp.device == "gpu";
+    if (!wanted)
     {
         return false;
     }

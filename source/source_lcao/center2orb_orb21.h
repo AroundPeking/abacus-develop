@@ -43,6 +43,9 @@ class Center2_Orb::Orb21
                                                  const int& mA2,
                                                  const int& mB) const;
 
+    /// All magnetic components of cal_overlap(), ordered as [mA1][mA2][mB].
+    void cal_overlap(Orb11::Displacement& displacement, std::vector<double>& values) const;
+
   private:
     void build_product();
     const Numerical_Orbital_Lm& nA1;
