@@ -169,6 +169,16 @@ For Mo2C with HSE on a 9x9x9 mesh and 4 DCUs, the LibGDLA exchange time fell
 from 457 s to 314 s with spin-orbit coupling and from 217 s to 164 s
 without it. Energies agreed to 1e-8 eV.
 
+## Antiferromagnets with equal and opposite spin densities
+
+With LibGDLA and `nspin 2`, a pure translation of the cell may map the
+spin-up density onto the spin-down density. ABACUS checks this before every
+exchange update. If the densities agree within 1e-10, it contracts one spin and
+shifts the exchange matrix to the other. Otherwise, and for k meshes that do
+not contain Gamma, it contracts both spins. During a self-consistent run the
+densities usually drift apart after the first update.
+`ABACUS_EXX_AFM_SPINFLIP=0` turns this off.
+
 ## Inner SCF thresholds of the separate EXX loop
 
 With `exx_separate_loop 1`, every outer step rebuilds the exchange from the

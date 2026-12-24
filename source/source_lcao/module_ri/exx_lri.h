@@ -202,6 +202,15 @@ private:
 	void post_process_Hexx( std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> &Hexxs_io ) const;
 	double post_process_Eexx(const double& Eexx_in) const;
 
+	struct AfmSpinFlipState
+	{
+		bool valid = false;
+		std::vector<int> perm;
+		std::vector<std::array<int, 3>> shift_d;
+		std::array<double, 3> phase_shift{{0.0, 0.0, 0.0}};
+	};
+	AfmSpinFlipState afm_spin_flip_;
+
 	friend class RPA_LRI<double, Tdata>;
 	friend class RPA_LRI<std::complex<double>, Tdata>;
 	friend class Exx_LRI_Interface<double, Tdata>;

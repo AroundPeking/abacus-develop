@@ -113,6 +113,15 @@ add_executable(MODULE_RI_exx_k2r_test test_exx_k2r.cpp ../exx_k2r.cpp)
 target_link_libraries(MODULE_RI_exx_k2r_test PRIVATE abacus_linalg_libs)
 add_test(NAME MODULE_RI_exx_k2r_test COMMAND MODULE_RI_exx_k2r_test)
 
+AddTest(
+  TARGET MODULE_RI_exx_afm_spin_flip
+  LIBS base parameter device
+  SOURCES test_exx_afm_spin_flip.cpp ../exx_lri_detail.cpp
+)
+# The test calls the block helpers of exx_lri.hpp only; drop the integral assembly.
+target_compile_options(MODULE_RI_exx_afm_spin_flip PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(MODULE_RI_exx_afm_spin_flip PRIVATE -Wl,--gc-sections)
+
 if(ENABLE_GDLA)
   add_executable(MODULE_RI_gdla_exchange_test test_gdla_exchange.cpp ../gdla_exchange.cpp)
   target_link_libraries(MODULE_RI_gdla_exchange_test PRIVATE base device gdla::gdla abacus::link_libs)
