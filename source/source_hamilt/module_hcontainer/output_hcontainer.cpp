@@ -2,6 +2,8 @@
 
 #include "source_base/module_out/sparse_matrix.h"
 
+#include <algorithm>
+#include <cmath>
 #include <fstream>
 
 namespace hamilt
@@ -115,11 +117,8 @@ void Output_HContainer<T>::write_single_R(int rx, int ry, int rz)
     }
     this->_hcontainer->fix_R(rx, ry, rz);
 
-    ModuleIO::SparseMatrix<T> sparse_matrix
-        = ModuleIO::SparseMatrix<T>(_hcontainer->get_nbasis(), _hcontainer->get_nbasis());
-    assert(_hcontainer->get_nbasis()>0);
-
-    sparse_matrix.setSparseThreshold(this->_sparse_threshold);
+    assert(_hcontainer->get_nbasis() > 0);
+    std::vector<ModuleIO::SparseElement<T>> elements;
 
     for (int iap = 0; iap < this->_hcontainer->size_atom_pairs(); ++iap)
     {
@@ -133,17 +132,26 @@ void Output_HContainer<T>::write_single_R(int rx, int ry, int rz)
         {
             for (int icol = tmp_index[2]; icol < tmp_index[2] + tmp_index[3]; ++icol)
             {
-                sparse_matrix.insert(irow, icol, *tmp_data);
+                const T value = *tmp_data;
+                if (std::abs(value) > this->_sparse_threshold)
+                {
+                    elements.push_back({irow, icol, value});
+                }
                 tmp_data++;
                 // to do: consider 2D block-cyclic distribution
             }
         }
     }
 
-    if (sparse_matrix.getNNZ() != 0)
+    if (!elements.empty())
     {
-        _ofs << " " << rx << " " << ry << " " << rz << " " << sparse_matrix.getNNZ() << std::endl;
-        sparse_matrix.printToCSR(_ofs, _precision);
+        std::sort(elements.begin(),
+                  elements.end(),
+                  [](const ModuleIO::SparseElement<T>& a, const ModuleIO::SparseElement<T>& b) {
+                      return a.row != b.row ? a.row < b.row : a.col < b.col;
+                  });
+        _ofs << " " << rx << " " << ry << " " << rz << " " << elements.size() << std::endl;
+        ModuleIO::print_csr(_ofs, _hcontainer->get_nbasis(), elements, _precision);
     }
     else
     {

@@ -99,6 +99,19 @@ class SparseMatrix
     double _sparse_threshold = 1.0e-10;
 }; // class SparseMatrix
 
+/// One element of a sparse matrix.
+template <typename T>
+struct SparseElement
+{
+    int row;
+    int col;
+    T value;
+};
+
+/// Print elements that are ordered by row and column as CSR text.
+template <typename T>
+void print_csr(std::ostream& ofs, int rows, const std::vector<SparseElement<T>>& elements, int precision);
+
 } // namespace ModuleIO
 
 #endif // SPARSE_MATRIX_H

@@ -1,6 +1,7 @@
 #include "source_io/module_output/cube_io.h"
 #include <cstdint>
 #include <limits>
+#include "source_base/module_out/parallel_text.h"
 #include "source_base/parallel_grid.h"
 #include "source_io/module_parameter/parameter.h"
 #include <cstring>  // use std::memcpy
@@ -227,17 +228,6 @@ bool ModuleIO::read_cube(const std::string& file,
     {
         return false;
     }
-    const int nxyz = static_cast<int>(nxyz_64);
-    data.resize(nxyz);
-    for (int i = 0; i < nxyz; ++i)
-    {
-        ifs >> data[i];
-    }
-    if (ifs.fail())
-    {
-        return false;
-    }
-
-    ifs.close();
-    return true;
+    data.resize(nxyz_64);
+    return ModuleIO::read_numbers(ifs, data);
 }
