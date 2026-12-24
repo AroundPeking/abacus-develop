@@ -390,7 +390,6 @@ TEST(RpaOverlapWriter, LegacyAndV1ProjectionShards)
 TEST(RpaOverlapWriter, DistributedGammaProjection)
 {
     const MPICommGroup world(MPI_COMM_WORLD);
-    if (world.gsize < 2) GTEST_SKIP();
     const std::vector<std::size_t> small{83, 176};
     const std::vector<std::size_t> full{141, 193};
     const std::vector<Point> points{Point(0., 0., 0.)};

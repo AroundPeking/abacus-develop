@@ -2,9 +2,7 @@
 
 #include "source_base/constants.h"
 #include "source_base/module_external/lapack_connector.h"
-#ifdef __MPI
-#include "source_base/module_external/scalapack_connector.h"
-#endif
+#include "source_base/timer.h"
 
 #include <algorithm>
 #include <chrono>
@@ -13,13 +11,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 #ifdef __ROCM
 #include <hip/hip_runtime_api.h>
 #include <hipblas/hipblas.h>
@@ -1422,15 +1423,6 @@ std::complex<double> eval_fourier_coeff_with_harmonics(const BasisFunction& func
     return normalization * minus_i_to_power(function.radial.l) * harmonic_value * radial_value * center_phase;
 }
 
-void update_peak_bytes(std::size_t& peak_bytes,
-                       const std::vector<std::complex<double>>& primary,
-                       const std::vector<std::complex<double>>& secondary)
-{
-    const std::size_t bytes
-        = (primary.capacity() + secondary.capacity()) * sizeof(std::complex<double>);
-    peak_bytes = std::max(peak_bytes, bytes);
-}
-
 void ensure_distributed_matrix(DistributedMatrix& matrix,
                                const std::size_t dimension,
                                MPI_Comm comm,
@@ -1534,80 +1526,120 @@ void evaluate_subset_fourier(const std::vector<const BasisFunction*>& subset,
     }
 }
 
-void symmetrize_and_measure_hermitian_distributed(DistributedMatrix& matrix,
-                                                  MPI_Comm comm,
-                                                  double& hermitian_residual_out,
-                                                  std::size_t& local_peak_bytes)
+// Fills the lower triangle from the upper one. The residual is the largest imaginary part on the diagonal.
+void mirror_upper_triangle(DistributedMatrix& matrix,
+                           MPI_Comm comm,
+                           double& hermitian_residual_out,
+                           std::size_t& local_peak_bytes)
 {
-    const int nrow = matrix.desc.get_row_size();
-    const int ncol = matrix.desc.get_col_size();
-    const int dim_i = static_cast<int>(matrix.dimension);
-    std::vector<std::complex<double>> strict_upper(
-        matrix.local_values.size(), std::complex<double>(0.0, 0.0));
-    for (int lcol = 0; lcol < ncol; ++lcol)
+    ModuleBase::timer::start("Direct2dCoulomb", "mirror_triangle");
+    const Parallel_2D& desc = matrix.desc;
+    const int nprow = desc.get_dim0();
+    const int npcol = desc.get_dim1();
+    const int dimension = static_cast<int>(matrix.dimension);
+    const std::size_t nrow = desc.get_row_size();
+    std::vector<int> row_index(desc.get_row_size());
+    for (std::size_t row = 0; row < row_index.size(); ++row)
     {
-        const int gcol = matrix.desc.local2global_col(lcol);
-        for (int lrow = 0; lrow < nrow; ++lrow)
+        row_index[row] = desc.local2global_row(row);
+    }
+    std::vector<int> col_index(desc.get_col_size());
+    for (std::size_t col = 0; col < col_index.size(); ++col)
+    {
+        col_index[col] = desc.local2global_col(col);
+    }
+    // Local positions of the global indices in [first, last), for each of the
+    // processes that own these indices along the other dimension of the grid.
+    using Groups = std::vector<std::vector<int>>;
+    const auto group = [&desc](const std::vector<int>& index, const int first, const int last, const int parts) {
+        Groups groups(parts);
+        for (std::size_t i = 0; i < index.size(); ++i)
         {
-            const int grow = matrix.desc.local2global_row(lrow);
-            const std::size_t idx
-                = static_cast<std::size_t>(lcol) * static_cast<std::size_t>(nrow)
-                  + static_cast<std::size_t>(lrow);
-            if (grow == gcol)
+            if (index[i] >= first && index[i] < last)
             {
-                matrix.local_values[idx] = std::complex<double>(matrix.local_values[idx].real(), 0.0);
+                groups[index[i] / desc.get_block_size() % parts].push_back(i);
             }
-            else if (grow > gcol)
+        }
+        return groups;
+    };
+
+    // The elements (i, j) of a panel of columns j move to (j, i).
+    std::vector<std::complex<double>> send;
+    std::vector<std::complex<double>> receive;
+    const int panel = 256 * std::max(nprow, npcol);
+    for (int begin = 0; begin < dimension; begin += panel)
+    {
+        const int end = std::min(dimension, begin + panel);
+        const Groups send_i = group(row_index, 0, end, npcol);
+        const Groups send_j = group(col_index, begin, end, nprow);
+        const Groups receive_i = group(col_index, 0, end, nprow);
+        const Groups receive_j = group(row_index, begin, end, npcol);
+        std::vector<int> send_counts, send_starts(1, 0), receive_counts, receive_starts(1, 0);
+        for (int rank = 0; rank < nprow * npcol; ++rank)
+        {
+            send_counts.push_back(send_i[rank % npcol].size() * send_j[rank / npcol].size());
+            receive_counts.push_back(receive_i[rank / npcol].size() * receive_j[rank % npcol].size());
+            send_starts.push_back(send_starts.back() + send_counts.back());
+            receive_starts.push_back(receive_starts.back() + receive_counts.back());
+        }
+        send.resize(send_starts.back());
+        receive.resize(receive_starts.back());
+        for (int rank = 0; rank < nprow * npcol; ++rank)
+        {
+            const std::vector<int>& rows = send_i[rank % npcol];
+            const std::vector<int>& cols = send_j[rank / npcol];
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for (std::size_t j = 0; j < cols.size(); ++j)
             {
-                matrix.local_values[idx] = std::complex<double>(0.0, 0.0);
+                const std::complex<double>* column = matrix.local_values.data() + cols[j] * nrow;
+                std::complex<double>* packed = send.data() + send_starts[rank] + j * rows.size();
+                for (std::size_t i = 0; i < rows.size(); ++i)
+                {
+                    packed[i] = std::conj(column[rows[i]]);
+                }
             }
-            else
+        }
+        MPI_Alltoallv(send.data(), send_counts.data(), send_starts.data(), MPI_DOUBLE_COMPLEX,
+                      receive.data(), receive_counts.data(), receive_starts.data(), MPI_DOUBLE_COMPLEX, comm);
+        for (int rank = 0; rank < nprow * npcol; ++rank)
+        {
+            const std::vector<int>& rows = receive_j[rank % npcol];
+            const std::vector<int>& cols = receive_i[rank / npcol];
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for (std::size_t j = 0; j < rows.size(); ++j)
             {
-                strict_upper[idx] = matrix.local_values[idx];
+                const std::complex<double>* packed = receive.data() + receive_starts[rank] + j * cols.size();
+                for (std::size_t i = 0; i < cols.size(); ++i)
+                {
+                    if (col_index[cols[i]] < row_index[rows[j]])
+                    {
+                        matrix.local_values[cols[i] * nrow + rows[j]] = packed[i];
+                    }
+                }
             }
         }
     }
-    update_peak_bytes(local_peak_bytes, matrix.local_values, strict_upper);
-
-    std::complex<double> dummy_c(0.0, 0.0);
-    std::complex<double> dummy_w(0.0, 0.0);
-    std::complex<double>* c_ptr
-        = matrix.local_values.empty() ? &dummy_c : matrix.local_values.data();
-    std::complex<double>* w_ptr = strict_upper.empty() ? &dummy_w : strict_upper.data();
-    ScalapackConnector::tranc(dim_i,
-                              dim_i,
-                              std::complex<double>(1.0, 0.0),
-                              w_ptr,
-                              1,
-                              1,
-                              matrix.desc.get_desc(),
-                              std::complex<double>(1.0, 0.0),
-                              c_ptr,
-                              1,
-                              1,
-                              matrix.desc.get_desc());
-
-    strict_upper = matrix.local_values;
-    w_ptr = strict_upper.empty() ? &dummy_w : strict_upper.data();
-    ScalapackConnector::tranc(dim_i,
-                              dim_i,
-                              std::complex<double>(1.0, 0.0),
-                              c_ptr,
-                              1,
-                              1,
-                              matrix.desc.get_desc(),
-                              std::complex<double>(-1.0, 0.0),
-                              w_ptr,
-                              1,
-                              1,
-                              matrix.desc.get_desc());
+    local_peak_bytes = std::max(local_peak_bytes,
+                                (matrix.local_values.capacity() + send.capacity() + receive.capacity())
+                                    * sizeof(std::complex<double>));
 
     double local_residual = 0.0;
-    for (std::size_t i = 0; i < strict_upper.size(); ++i)
+    for (std::size_t col = 0; col < col_index.size(); ++col)
     {
-        local_residual = std::max(local_residual, std::abs(strict_upper[i]));
+        const int row = desc.global2local_row(col_index[col]);
+        if (row >= 0)
+        {
+            std::complex<double>& diagonal = matrix.local_values[col * nrow + row];
+            local_residual = std::max(local_residual, std::abs(diagonal.imag()));
+            diagonal = diagonal.real();
+        }
     }
     MPI_Allreduce(&local_residual, &hermitian_residual_out, 1, MPI_DOUBLE, MPI_MAX, comm);
+    ModuleBase::timer::end("Direct2dCoulomb", "mirror_triangle");
 }
 
 struct YlmNormTable
@@ -1792,13 +1824,14 @@ struct FactoredBasisSet
         return out;
     }
 
-    inline void fill_column_complex(const ReciprocalPoint& pt,
-                                    const double scaled_norm,
-                                    const std::vector<double>& harmonics,
-                                    std::vector<double>& rad_vals,
-                                    std::vector<double>& phase_re,
-                                    std::vector<double>& phase_im,
-                                    std::complex<double>* col_ptr) const
+    // One complex column.
+    inline void fill_columns(const ReciprocalPoint& pt,
+                             const double scaled_norm,
+                             const std::vector<double>& harmonics,
+                             std::vector<double>& rad_vals,
+                             std::vector<double>& phase_re,
+                             std::vector<double>& phase_im,
+                             std::complex<double>* col_ptr) const
     {
         const std::size_t nrad = unique_radials.size();
         rad_vals.resize(nrad);
@@ -1841,15 +1874,16 @@ struct FactoredBasisSet
         }
     }
 
-    inline void fill_column_real_pair(const ReciprocalPoint& pt,
-                                      const double scaled_norm,
-                                      const std::vector<double>& harmonics,
-                                      std::vector<double>& rad_vals,
-                                      std::vector<double>& phase_re,
-                                      std::vector<double>& phase_im,
-                                      double* col_re_ptr,
-                                      double* col_im_ptr) const
+    // Two real columns with the real and imaginary parts.
+    inline void fill_columns(const ReciprocalPoint& pt,
+                             const double scaled_norm,
+                             const std::vector<double>& harmonics,
+                             std::vector<double>& rad_vals,
+                             std::vector<double>& phase_re,
+                             std::vector<double>& phase_im,
+                             double* col_re_ptr) const
     {
+        double* col_im_ptr = col_re_ptr + entries.size();
         const std::size_t nrad = unique_radials.size();
         rad_vals.resize(nrad);
         for (std::size_t r = 0; r < nrad; ++r)
@@ -1896,40 +1930,65 @@ struct FactoredBasisSet
     }
 };
 
-#ifdef __ROCM
-bool direct_coulomb_gpu_enabled(MPI_Comm comm, int& selected_device)
+// Local columns [first, first + count) of the Gram matrix. Only the first
+// `rows` local rows reach the upper triangle there.
+struct GramColumns
 {
-    selected_device = -1;
+    int first;
+    int count;
+    int rows;
+};
+
+std::vector<GramColumns> upper_gram_columns(const Parallel_2D& desc)
+{
+    const int width = 1024;
+    std::vector<GramColumns> blocks;
+    int rows = 0;
+    for (int first = 0; first < desc.get_col_size(); first += width)
+    {
+        const int count = std::min(width, desc.get_col_size() - first);
+        const int last = desc.local2global_col(first + count - 1);
+        while (rows < desc.get_row_size() && desc.local2global_row(rows) <= last)
+        {
+            ++rows;
+        }
+        if (rows > 0)
+        {
+            blocks.push_back({first, count, rows});
+        }
+    }
+    return blocks;
+}
+
+#ifdef __ROCM
+// The ranks of a node share its visible devices. A rank uses more than one
+// device if there are fewer ranks than devices.
+std::vector<int> direct_coulomb_devices(MPI_Comm comm)
+{
+    std::vector<int> devices;
     const char* env = std::getenv("ABACUS_DIRECT_COULOMB_GPU");
     if (env != nullptr && (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0
                            || std::strcmp(env, "OFF") == 0 || std::strcmp(env, "false") == 0))
     {
-        return false;
+        return devices;
     }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev <= 0)
     {
-        return false;
+        return devices;
     }
     int local_rank = 0;
+    int local_size = 1;
     MPI_Comm shared_comm = MPI_COMM_NULL;
-    if (MPI_Comm_split_type(comm, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &shared_comm) == MPI_SUCCESS
-        && shared_comm != MPI_COMM_NULL)
+    MPI_Comm_split_type(comm, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &shared_comm);
+    MPI_Comm_rank(shared_comm, &local_rank);
+    MPI_Comm_size(shared_comm, &local_size);
+    MPI_Comm_free(&shared_comm);
+    for (int device = local_rank % ndev; device < ndev; device += local_size)
     {
-        MPI_Comm_rank(shared_comm, &local_rank);
-        MPI_Comm_free(&shared_comm);
+        devices.push_back(device);
     }
-    else
-    {
-        MPI_Comm_rank(comm, &local_rank);
-    }
-    selected_device = local_rank % ndev;
-    if (hipSetDevice(selected_device) != hipSuccess)
-    {
-        selected_device = -1;
-        return false;
-    }
-    return true;
+    return devices;
 }
 
 inline void check_hip_call(const hipError_t st, const char* what)
@@ -1949,18 +2008,198 @@ inline void check_hipblas_call(const hipblasStatus_t st, const char* what)
                                  + " (status=" + std::to_string(static_cast<int>(st)) + ")");
     }
 }
+inline hipblasStatus_t gram_gemm(hipblasHandle_t handle, const int m, const int n, const int k,
+                                 const double* a, const int lda, const double* b, const int ldb,
+                                 double* c, const int ldc)
+{
+    const double one = 1.0;
+    return hipblasDgemm(handle, HIPBLAS_OP_N, HIPBLAS_OP_T, m, n, k, &one, a, lda, b, ldb, &one, c, ldc);
+}
+
+inline hipblasStatus_t gram_gemm(hipblasHandle_t handle, const int m, const int n, const int k,
+                                 const std::complex<double>* a, const int lda,
+                                 const std::complex<double>* b, const int ldb,
+                                 std::complex<double>* c, const int ldc)
+{
+    const hipblasDoubleComplex one{1.0, 0.0};
+    return hipblasZgemm(handle, HIPBLAS_OP_N, HIPBLAS_OP_C, m, n, k, &one,
+                        reinterpret_cast<const hipblasDoubleComplex*>(a), lda,
+                        reinterpret_cast<const hipblasDoubleComplex*>(b), ldb, &one,
+                        reinterpret_cast<hipblasDoubleComplex*>(c), ldc);
+}
+
+// One device that accumulates its share of the panels. Two panels alternate,
+// so the next one is uploaded while the previous one is contracted.
+template <typename T>
+class GramDevice
+{
+  public:
+    GramDevice(const int device, const int nrow, const int ncol, const bool same_row_col, const std::size_t width)
+        : device_(device), nrow_(nrow), ncol_(ncol), same_row_col_(same_row_col),
+          row_bytes_(static_cast<std::size_t>(nrow) * width * sizeof(T)),
+          col_bytes_(same_row_col ? 0 : static_cast<std::size_t>(ncol) * width * sizeof(T))
+    {
+        try
+        {
+            check_hip_call(hipSetDevice(device_), "hipSetDevice");
+            check_hip_call(hipStreamCreate(&copy_), "hipStreamCreate");
+            check_hip_call(hipStreamCreate(&compute_), "hipStreamCreate");
+            check_hipblas_call(hipblasCreate(&handle_), "hipblasCreate");
+            check_hipblas_call(hipblasSetStream(handle_, compute_), "hipblasSetStream");
+            const std::size_t bytes = static_cast<std::size_t>(nrow) * ncol * sizeof(T);
+            check_hip_call(hipMalloc(reinterpret_cast<void**>(&result_), bytes), "hipMalloc result");
+            check_hip_call(hipMemsetAsync(result_, 0, bytes, compute_), "hipMemsetAsync result");
+            for (Slot& slot: slots_)
+            {
+                check_hip_call(hipEventCreateWithFlags(&slot.copied, hipEventDisableTiming), "hipEventCreate");
+                check_hip_call(hipEventCreateWithFlags(&slot.done, hipEventDisableTiming), "hipEventCreate");
+                check_hip_call(hipMalloc(reinterpret_cast<void**>(&slot.panel), row_bytes_ + col_bytes_),
+                               "hipMalloc panel");
+                check_hip_call(hipHostMalloc(reinterpret_cast<void**>(&slot.host), row_bytes_ + col_bytes_,
+                                             hipHostMallocDefault),
+                               "hipHostMalloc panel");
+            }
+        }
+        catch (...)
+        {
+            this->release();
+            throw;
+        }
+    }
+    GramDevice(const GramDevice&) = delete;
+    GramDevice& operator=(const GramDevice&) = delete;
+    ~GramDevice() { this->release(); }
+
+    std::size_t host_bytes() const { return 2 * (row_bytes_ + col_bytes_); }
+
+    // The host panel that is free next: first the row part, then the column part.
+    T* host_rows()
+    {
+        Slot& slot = slots_[next_];
+        if (slot.used)
+        {
+            check_hip_call(hipEventSynchronize(slot.done), "hipEventSynchronize");
+        }
+        return slot.host;
+    }
+    T* host_columns() { return same_row_col_ ? nullptr : slots_[next_].host + row_bytes_ / sizeof(T); }
+
+    void contract(const int k, const std::vector<GramColumns>& blocks)
+    {
+        Slot& slot = slots_[next_];
+        next_ ^= 1;
+        slot.used = true;
+        check_hip_call(hipSetDevice(device_), "hipSetDevice");
+        const T* rows = slot.panel;
+        const T* columns = same_row_col_ ? rows : slot.panel + row_bytes_ / sizeof(T);
+        check_hip_call(hipMemcpyAsync(slot.panel, slot.host, static_cast<std::size_t>(nrow_) * k * sizeof(T),
+                                      hipMemcpyHostToDevice, copy_),
+                       "hipMemcpyAsync rows");
+        if (!same_row_col_)
+        {
+            check_hip_call(hipMemcpyAsync(slot.panel + row_bytes_ / sizeof(T), slot.host + row_bytes_ / sizeof(T),
+                                          static_cast<std::size_t>(ncol_) * k * sizeof(T), hipMemcpyHostToDevice,
+                                          copy_),
+                           "hipMemcpyAsync columns");
+        }
+        check_hip_call(hipEventRecord(slot.copied, copy_), "hipEventRecord");
+        check_hip_call(hipStreamWaitEvent(compute_, slot.copied, 0), "hipStreamWaitEvent");
+        for (const GramColumns& block: blocks)
+        {
+            check_hipblas_call(gram_gemm(handle_, block.rows, block.count, k, rows, nrow_, columns + block.first, ncol_,
+                                         result_ + static_cast<std::size_t>(block.first) * nrow_, nrow_),
+                               "Gram contraction");
+        }
+        check_hip_call(hipEventRecord(slot.done, compute_), "hipEventRecord");
+    }
+
+    void read(std::vector<T>& result)
+    {
+        check_hip_call(hipSetDevice(device_), "hipSetDevice");
+        check_hip_call(hipStreamSynchronize(compute_), "hipStreamSynchronize");
+        check_hip_call(hipMemcpy(result.data(), result_, result.size() * sizeof(T), hipMemcpyDeviceToHost),
+                       "hipMemcpy result");
+    }
+
+  private:
+    struct Slot
+    {
+        T* host = nullptr;
+        T* panel = nullptr;
+        hipEvent_t copied = nullptr;
+        hipEvent_t done = nullptr;
+        bool used = false;
+    };
+
+    void release()
+    {
+        (void)hipSetDevice(device_);
+        if (copy_) { (void)hipStreamSynchronize(copy_); }
+        if (compute_) { (void)hipStreamSynchronize(compute_); }
+        for (Slot& slot: slots_)
+        {
+            if (slot.copied) { (void)hipEventDestroy(slot.copied); }
+            if (slot.done) { (void)hipEventDestroy(slot.done); }
+            if (slot.panel) { (void)hipFree(slot.panel); }
+            if (slot.host) { (void)hipHostFree(slot.host); }
+        }
+        if (result_) { (void)hipFree(result_); }
+        if (handle_) { (void)hipblasDestroy(handle_); }
+        if (compute_) { (void)hipStreamDestroy(compute_); }
+        if (copy_) { (void)hipStreamDestroy(copy_); }
+    }
+
+    int device_;
+    int nrow_;
+    int ncol_;
+    bool same_row_col_;
+    std::size_t row_bytes_;
+    std::size_t col_bytes_;
+    hipStream_t copy_ = nullptr;
+    hipStream_t compute_ = nullptr;
+    hipblasHandle_t handle_ = nullptr;
+    T* result_ = nullptr;
+    Slot slots_[2];
+    int next_ = 0;
+};
 #endif
 
-template <typename PointFn, typename ScaleFn>
-void accumulate_gram_panels_distributed(DistributedMatrix& matrix,
-                                        const std::vector<BasisFunction>& basis,
-                                        const std::size_t npoints,
-                                        PointFn point_fn,
-                                        ScaleFn scale_fn,
-                                        const double omega,
-                                        const std::size_t panel_cols,
-                                        std::size_t& local_peak_bytes,
-                                        const bool real_symmetric_halfspace = false)
+inline void gram_gemm(const int m, const int n, const int k, const double* a, const int lda,
+                      const double* b, const int ldb, double* c, const int ldc)
+{
+    const double one = 1.0;
+    dgemm_("N", "T", &m, &n, &k, &one, a, &lda, b, &ldb, &one, c, &ldc);
+}
+
+inline void gram_gemm(const int m, const int n, const int k, const std::complex<double>* a, const int lda,
+                      const std::complex<double>* b, const int ldb, std::complex<double>* c, const int ldc)
+{
+    const std::complex<double> one(1.0, 0.0);
+    zgemm_("N", "C", &m, &n, &k, &one, a, &lda, b, &ldb, &one, c, &ldc);
+}
+
+// A point is one complex column. In the real half-space form it is the pair
+// of real columns with its real and imaginary parts.
+template <typename T>
+constexpr int gram_columns_per_point()
+{
+    return std::is_same<T, double>::value ? 2 : 1;
+}
+
+// Add the upper triangle of sum_G rho_i(G) conj(rho_j(G)) to the matrix. The
+// lower triangle is left incomplete. The callers mirror the upper one.
+using PointAccess = std::function<const ReciprocalPoint&(std::size_t)>;
+using PointScale = std::function<double(std::size_t)>;
+
+template <typename T>
+void accumulate_gram_panels(DistributedMatrix& matrix,
+                            const std::vector<BasisFunction>& basis,
+                            const std::size_t npoints,
+                            const PointAccess& point_fn,
+                            const PointScale& scale_fn,
+                            const double omega,
+                            const std::size_t panel_cols,
+                            std::size_t& local_peak_bytes)
 {
     const auto t0 = std::chrono::steady_clock::now();
     int row_lmax = 0;
@@ -1969,492 +2208,130 @@ void accumulate_gram_panels_distributed(DistributedMatrix& matrix,
     const auto local_col_basis = collect_local_col_basis(matrix.desc, basis, col_lmax);
     const int nrow = matrix.desc.get_row_size();
     const int ncol = matrix.desc.get_col_size();
+    MPI_Comm comm = matrix.desc.comm();
+    int mpi_rank = 0;
+    MPI_Comm_rank(comm, &mpi_rank);
+#ifdef __ROCM
+    const std::vector<int> device_ids = direct_coulomb_devices(comm);
+#endif
     if (nrow <= 0 || ncol <= 0 || npoints == 0)
     {
         return;
     }
 
-    bool same_row_col = (nrow == ncol);
-    if (same_row_col)
-    {
-        for (int i = 0; i < nrow; ++i)
-        {
-            if (local_row_basis[static_cast<std::size_t>(i)]->global_index
-                != local_col_basis[static_cast<std::size_t>(i)]->global_index)
-            {
-                same_row_col = false;
-                break;
-            }
-        }
-    }
-
+    const bool same_row_col = local_row_basis == local_col_basis;
     const FactoredBasisSet row_set = FactoredBasisSet::build(local_row_basis);
     const FactoredBasisSet col_set = same_row_col ? FactoredBasisSet{} : FactoredBasisSet::build(local_col_basis);
-    const int lmax_all = same_row_col ? row_set.lmax : std::max(row_set.lmax, col_set.lmax);
-    const YlmNormTable ylm_table(lmax_all);
-    const double base_norm = std::sqrt(std::pow(ModuleBase::TWO_PI, 3) / omega)
-                             * (real_symmetric_halfspace ? std::sqrt(2.0) : 1.0);
-
-    const std::size_t eff_panel = std::max<std::size_t>(
-        1, std::min<std::size_t>(panel_cols, real_symmetric_halfspace ? 2048 : 2048));
+    const YlmNormTable ylm_table(std::max(row_set.lmax, col_set.lmax));
+    constexpr int k_mult = gram_columns_per_point<T>();
+    const double base_norm = std::sqrt(k_mult * std::pow(ModuleBase::TWO_PI, 3) / omega);
     const std::size_t nrow_u = static_cast<std::size_t>(nrow);
     const std::size_t ncol_u = static_cast<std::size_t>(ncol);
-    const std::size_t c_elems = nrow_u * ncol_u;
+    const std::vector<GramColumns> blocks = upper_gram_columns(matrix.desc);
 
-    MPI_Comm comm = matrix.desc.comm();
-    int mpi_rank = 0;
-    MPI_Comm_rank(comm, &mpi_rank);
-
-#ifdef __ROCM
-    int gpu_dev = -1;
-    if (direct_coulomb_gpu_enabled(comm, gpu_dev))
-    {
-        hipStream_t stream = nullptr;
-        hipblasHandle_t handle = nullptr;
-        hipEvent_t slot_done[2] = {nullptr, nullptr};
-        void* d_c_raw = nullptr;
-        void* d_arow_raw[2] = {nullptr, nullptr};
-        void* d_acol_raw[2] = {nullptr, nullptr};
-        void* h_arow_raw[2] = {nullptr, nullptr};
-        void* h_acol_raw[2] = {nullptr, nullptr};
-        bool pinned_host = true;
-
-        auto cleanup = [&]() {
-            if (stream) { hipStreamSynchronize(stream); }
-            for (int s = 0; s < 2; ++s)
-            {
-                if (slot_done[s]) { hipEventDestroy(slot_done[s]); }
-                if (d_arow_raw[s]) { hipFree(d_arow_raw[s]); }
-                if (d_acol_raw[s]) { hipFree(d_acol_raw[s]); }
-                if (pinned_host)
-                {
-                    if (h_arow_raw[s]) { hipHostFree(h_arow_raw[s]); }
-                    if (h_acol_raw[s]) { hipHostFree(h_acol_raw[s]); }
-                }
-            }
-            if (d_c_raw) { hipFree(d_c_raw); }
-            if (handle) { hipblasDestroy(handle); }
-            if (stream) { hipStreamDestroy(stream); }
-        };
-
-        try
+    const auto fill_panel = [&](const std::size_t k_begin, const std::size_t k_count, T* rows, T* columns) {
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
         {
-            check_hip_call(hipStreamCreate(&stream), "hipStreamCreate");
-            check_hipblas_call(hipblasCreate(&handle), "hipblasCreate");
-            check_hipblas_call(hipblasSetStream(handle, stream), "hipblasSetStream");
-            for (int s = 0; s < 2; ++s)
+            std::vector<double> harmonics, cos_m, sin_m;
+            std::vector<double> rad_vals, phase_re, phase_im;
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (std::size_t p = 0; p < k_count; ++p)
             {
-                check_hip_call(hipEventCreateWithFlags(&slot_done[s], hipEventDisableTiming),
-                               "hipEventCreateWithFlags");
-            }
-
-            const std::size_t elem_bytes
-                = real_symmetric_halfspace ? sizeof(double) : sizeof(std::complex<double>);
-            const std::size_t k_mult = real_symmetric_halfspace ? 2 : 1;
-            const std::size_t c_bytes = c_elems * elem_bytes;
-            const std::size_t row_panel_bytes = nrow_u * eff_panel * k_mult * elem_bytes;
-            const std::size_t col_panel_bytes = same_row_col ? 0 : ncol_u * eff_panel * k_mult * elem_bytes;
-
-            check_hip_call(hipMalloc(&d_c_raw, c_bytes), "hipMalloc d_C");
-            check_hip_call(hipMemsetAsync(d_c_raw, 0, c_bytes, stream), "hipMemsetAsync d_C");
-            for (int s = 0; s < 2; ++s)
-            {
-                check_hip_call(hipMalloc(&d_arow_raw[s], row_panel_bytes), "hipMalloc d_A_row");
+                const ReciprocalPoint& pt = point_fn(k_begin + p);
+                const double scaled_norm = scale_fn(k_begin + p) * base_norm;
+                ylm_table.eval(pt.q_plus_g_cart, harmonics, cos_m, sin_m);
+                row_set.fill_columns(pt, scaled_norm, harmonics, rad_vals, phase_re, phase_im,
+                                     rows + k_mult * p * nrow_u);
                 if (!same_row_col)
                 {
-                    check_hip_call(hipMalloc(&d_acol_raw[s], col_panel_bytes), "hipMalloc d_A_col");
+                    col_set.fill_columns(pt, scaled_norm, harmonics, rad_vals, phase_re, phase_im,
+                                         columns + k_mult * p * ncol_u);
                 }
             }
-
-            std::vector<char> fallback_row[2];
-            std::vector<char> fallback_col[2];
-            for (int s = 0; s < 2; ++s)
-            {
-                if (hipHostMalloc(&h_arow_raw[s], row_panel_bytes, hipHostMallocDefault) != hipSuccess
-                    || (!same_row_col
-                        && hipHostMalloc(&h_acol_raw[s], col_panel_bytes, hipHostMallocDefault) != hipSuccess))
-                {
-                    pinned_host = false;
-                    break;
-                }
-            }
-            if (!pinned_host)
-            {
-                for (int s = 0; s < 2; ++s)
-                {
-                    if (h_arow_raw[s]) { hipHostFree(h_arow_raw[s]); h_arow_raw[s] = nullptr; }
-                    if (h_acol_raw[s]) { hipHostFree(h_acol_raw[s]); h_acol_raw[s] = nullptr; }
-                    fallback_row[s].resize(row_panel_bytes);
-                    h_arow_raw[s] = fallback_row[s].data();
-                    if (!same_row_col)
-                    {
-                        fallback_col[s].resize(col_panel_bytes);
-                        h_acol_raw[s] = fallback_col[s].data();
-                    }
-                }
-            }
-
-            const std::size_t host_panel_bytes = 2 * (row_panel_bytes + col_panel_bytes);
-            local_peak_bytes = std::max(
-                local_peak_bytes,
-                matrix.local_values.capacity() * sizeof(std::complex<double>) + host_panel_bytes);
-
-            bool slot_in_flight[2] = {false, false};
-            int slot = 0;
-            for (std::size_t k_begin = 0; k_begin < npoints; k_begin += eff_panel)
-            {
-                if (slot_in_flight[slot])
-                {
-                    check_hip_call(hipEventSynchronize(slot_done[slot]), "hipEventSynchronize");
-                    slot_in_flight[slot] = false;
-                }
-                const std::size_t k_count = std::min(eff_panel, npoints - k_begin);
-                const std::size_t cur_row_bytes = nrow_u * k_count * k_mult * elem_bytes;
-                const std::size_t cur_col_bytes = same_row_col ? 0 : ncol_u * k_count * k_mult * elem_bytes;
-
-                if (real_symmetric_halfspace)
-                {
-                    double* h_row = static_cast<double*>(h_arow_raw[slot]);
-                    double* h_col = same_row_col ? nullptr : static_cast<double*>(h_acol_raw[slot]);
-#ifdef _OPENMP
-#pragma omp parallel
-#endif
-                    {
-                        std::vector<double> harmonics, cos_m, sin_m;
-                        std::vector<double> rad_vals, phase_re, phase_im;
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-                        for (std::size_t p = 0; p < k_count; ++p)
-                        {
-                            const std::size_t ig = k_begin + p;
-                            const ReciprocalPoint& pt = point_fn(ig);
-                            const double scaled_norm = scale_fn(ig) * base_norm;
-                            ylm_table.eval(pt.q_plus_g_cart, harmonics, cos_m, sin_m);
-                            row_set.fill_column_real_pair(
-                                pt, scaled_norm, harmonics, rad_vals, phase_re, phase_im,
-                                h_row + (2 * p) * nrow_u,
-                                h_row + (2 * p + 1) * nrow_u);
-                            if (!same_row_col)
-                            {
-                                col_set.fill_column_real_pair(
-                                    pt, scaled_norm, harmonics, rad_vals, phase_re, phase_im,
-                                    h_col + (2 * p) * ncol_u,
-                                    h_col + (2 * p + 1) * ncol_u);
-                            }
-                        }
-                    }
-
-                    check_hip_call(hipMemcpyAsync(d_arow_raw[slot], h_arow_raw[slot],
-                                                  cur_row_bytes, hipMemcpyHostToDevice, stream),
-                                   "hipMemcpyAsync A_row");
-                    if (!same_row_col)
-                    {
-                        check_hip_call(hipMemcpyAsync(d_acol_raw[slot], h_acol_raw[slot],
-                                                      cur_col_bytes, hipMemcpyHostToDevice, stream),
-                                       "hipMemcpyAsync A_col");
-                    }
-                    const double one = 1.0;
-                    const double beta = (k_begin == 0) ? 0.0 : 1.0;
-                    const int k_real = static_cast<int>(2 * k_count);
-                    if (same_row_col)
-                    {
-                        check_hipblas_call(
-                            hipblasDsyrk(handle, HIPBLAS_FILL_MODE_UPPER, HIPBLAS_OP_N,
-                                         nrow, k_real, &one,
-                                         static_cast<const double*>(d_arow_raw[slot]), nrow,
-                                         &beta, static_cast<double*>(d_c_raw), nrow),
-                            "hipblasDsyrk");
-                    }
-                    else
-                    {
-                        check_hipblas_call(
-                            hipblasDgemm(handle, HIPBLAS_OP_N, HIPBLAS_OP_T,
-                                         nrow, ncol, k_real, &one,
-                                         static_cast<const double*>(d_arow_raw[slot]), nrow,
-                                         static_cast<const double*>(d_acol_raw[slot]), ncol,
-                                         &beta, static_cast<double*>(d_c_raw), nrow),
-                            "hipblasDgemm");
-                    }
-                }
-                else
-                {
-                    auto* h_row = static_cast<std::complex<double>*>(h_arow_raw[slot]);
-                    auto* h_col = same_row_col ? nullptr : static_cast<std::complex<double>*>(h_acol_raw[slot]);
-#ifdef _OPENMP
-#pragma omp parallel
-#endif
-                    {
-                        std::vector<double> harmonics, cos_m, sin_m;
-                        std::vector<double> rad_vals, phase_re, phase_im;
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-                        for (std::size_t p = 0; p < k_count; ++p)
-                        {
-                            const std::size_t ig = k_begin + p;
-                            const ReciprocalPoint& pt = point_fn(ig);
-                            const double scaled_norm = scale_fn(ig) * base_norm;
-                            ylm_table.eval(pt.q_plus_g_cart, harmonics, cos_m, sin_m);
-                            row_set.fill_column_complex(
-                                pt, scaled_norm, harmonics, rad_vals, phase_re, phase_im,
-                                h_row + p * nrow_u);
-                            if (!same_row_col)
-                            {
-                                col_set.fill_column_complex(
-                                    pt, scaled_norm, harmonics, rad_vals, phase_re, phase_im,
-                                    h_col + p * ncol_u);
-                            }
-                        }
-                    }
-
-                    check_hip_call(hipMemcpyAsync(d_arow_raw[slot], h_arow_raw[slot],
-                                                  cur_row_bytes, hipMemcpyHostToDevice, stream),
-                                   "hipMemcpyAsync A_row");
-                    if (!same_row_col)
-                    {
-                        check_hip_call(hipMemcpyAsync(d_acol_raw[slot], h_acol_raw[slot],
-                                                      cur_col_bytes, hipMemcpyHostToDevice, stream),
-                                       "hipMemcpyAsync A_col");
-                    }
-                    const int k_i = static_cast<int>(k_count);
-                    if (same_row_col)
-                    {
-                        const double one = 1.0;
-                        const double beta = (k_begin == 0) ? 0.0 : 1.0;
-                        check_hipblas_call(
-                            hipblasZherk(handle, HIPBLAS_FILL_MODE_UPPER, HIPBLAS_OP_N,
-                                         nrow, k_i, &one,
-                                         static_cast<const hipblasDoubleComplex*>(d_arow_raw[slot]), nrow,
-                                         &beta, static_cast<hipblasDoubleComplex*>(d_c_raw), nrow),
-                            "hipblasZherk");
-                    }
-                    else
-                    {
-                        const hipblasDoubleComplex one{1.0, 0.0};
-                        const hipblasDoubleComplex beta{(k_begin == 0) ? 0.0 : 1.0, 0.0};
-                        check_hipblas_call(
-                            hipblasZgemm(handle, HIPBLAS_OP_N, HIPBLAS_OP_C,
-                                         nrow, ncol, k_i, &one,
-                                         static_cast<const hipblasDoubleComplex*>(d_arow_raw[slot]), nrow,
-                                         static_cast<const hipblasDoubleComplex*>(d_acol_raw[slot]), ncol,
-                                         &beta, static_cast<hipblasDoubleComplex*>(d_c_raw), nrow),
-                            "hipblasZgemm");
-                    }
-                }
-                check_hip_call(hipEventRecord(slot_done[slot], stream), "hipEventRecord");
-                slot_in_flight[slot] = true;
-                slot ^= 1;
-            }
-
-            check_hip_call(hipStreamSynchronize(stream), "hipStreamSynchronize");
-            if (real_symmetric_halfspace)
-            {
-                std::vector<double> c_real(c_elems, 0.0);
-                check_hip_call(hipMemcpy(c_real.data(), d_c_raw, c_bytes, hipMemcpyDeviceToHost),
-                               "hipMemcpy D2H d_C");
-                if (same_row_col)
-                {
-                    for (int j = 0; j < ncol; ++j)
-                    {
-                        for (int i = j + 1; i < nrow; ++i)
-                        {
-                            c_real[static_cast<std::size_t>(j) * nrow_u + static_cast<std::size_t>(i)]
-                                = c_real[static_cast<std::size_t>(i) * nrow_u + static_cast<std::size_t>(j)];
-                        }
-                    }
-                }
-                for (std::size_t idx = 0; idx < c_elems; ++idx)
-                {
-                    matrix.local_values[idx] = std::complex<double>(c_real[idx], 0.0);
-                }
-            }
-            else
-            {
-                check_hip_call(hipMemcpy(matrix.local_values.data(), d_c_raw, c_bytes, hipMemcpyDeviceToHost),
-                               "hipMemcpy D2H d_C");
-                if (same_row_col)
-                {
-                    for (int j = 0; j < ncol; ++j)
-                    {
-                        for (int i = j + 1; i < nrow; ++i)
-                        {
-                            matrix.local_values[static_cast<std::size_t>(j) * nrow_u + static_cast<std::size_t>(i)]
-                                = std::conj(matrix.local_values[static_cast<std::size_t>(i) * nrow_u + static_cast<std::size_t>(j)]);
-                        }
-                    }
-                }
-            }
-            cleanup();
-            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            if (mpi_rank == 0)
-            {
-                std::cout << "Direct Coulomb Gram contraction (N=" << matrix.dimension
-                          << ", npoints=" << npoints
-                          << ", mode=" << (real_symmetric_halfspace ? "gamma_halfspace_real" : "complex")
-                          << ") completed on hipBLAS GPU in " << sec << " s" << std::endl;
-            }
-            return;
         }
-        catch (...)
+    };
+    const auto add_to_matrix = [&matrix](const std::vector<T>& part) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (std::size_t i = 0; i < part.size(); ++i)
         {
-            cleanup();
-            throw;
+            matrix.local_values[i] += part[i];
         }
-    }
-#endif
+    };
 
-    // Fast zero-MPI CPU fallback using factored panel evaluation + local BLAS
-    if (real_symmetric_halfspace)
+    std::string method = "CPU BLAS";
+#ifdef __ROCM
+    if (!device_ids.empty())
     {
-        std::vector<double> c_real(c_elems, 0.0);
-        std::vector<double> a_row(nrow_u * 2 * eff_panel, 0.0);
-        std::vector<double> a_col(same_row_col ? 0 : ncol_u * 2 * eff_panel, 0.0);
-        local_peak_bytes = std::max(
-            local_peak_bytes,
-            matrix.local_values.capacity() * sizeof(std::complex<double>)
-                + (c_real.capacity() + a_row.capacity() + a_col.capacity()) * sizeof(double));
-        for (std::size_t k_begin = 0; k_begin < npoints; k_begin += eff_panel)
+        int previous_device = 0;
+        check_hip_call(hipGetDevice(&previous_device), "hipGetDevice");
+        const std::size_t panel = std::max<std::size_t>(
+            1, std::min<std::size_t>(panel_cols, device_ids.size() == 1 ? 2048 : 1024));
+        std::vector<std::unique_ptr<GramDevice<T>>> devices;
+        std::size_t host_bytes = 0;
+        for (const int id: device_ids)
         {
-            const std::size_t k_count = std::min(eff_panel, npoints - k_begin);
-#ifdef _OPENMP
-#pragma omp parallel
-#endif
-            {
-                std::vector<double> harmonics, cos_m, sin_m;
-                std::vector<double> rad_vals, phase_re, phase_im;
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-                for (std::size_t p = 0; p < k_count; ++p)
-                {
-                    const std::size_t ig = k_begin + p;
-                    const ReciprocalPoint& pt = point_fn(ig);
-                    const double scaled_norm = scale_fn(ig) * base_norm;
-                    ylm_table.eval(pt.q_plus_g_cart, harmonics, cos_m, sin_m);
-                    row_set.fill_column_real_pair(
-                        pt, scaled_norm, harmonics, rad_vals, phase_re, phase_im,
-                        a_row.data() + (2 * p) * nrow_u,
-                        a_row.data() + (2 * p + 1) * nrow_u);
-                    if (!same_row_col)
-                    {
-                        col_set.fill_column_real_pair(
-                            pt, scaled_norm, harmonics, rad_vals, phase_re, phase_im,
-                            a_col.data() + (2 * p) * ncol_u,
-                            a_col.data() + (2 * p + 1) * ncol_u);
-                    }
-                }
-            }
-            const double one = 1.0;
-            const double beta = (k_begin == 0) ? 0.0 : 1.0;
-            const int k_real = static_cast<int>(2 * k_count);
-            if (same_row_col)
-            {
-                const char uplo = 'U';
-                const char trans = 'N';
-                dsyrk_(&uplo, &trans, &nrow, &k_real, &one, a_row.data(), &nrow, &beta, c_real.data(), &nrow);
-            }
-            else
-            {
-                const char transa = 'N';
-                const char transb = 'T';
-                dgemm_(&transa, &transb, &nrow, &ncol, &k_real, &one,
-                       a_row.data(), &nrow, a_col.data(), &ncol, &beta, c_real.data(), &nrow);
-            }
+            devices.emplace_back(new GramDevice<T>(id, nrow, ncol, same_row_col, k_mult * panel));
+            host_bytes += devices.back()->host_bytes();
         }
-        if (same_row_col)
+        local_peak_bytes = std::max(local_peak_bytes,
+                                    matrix.local_values.capacity() * sizeof(std::complex<double>) + host_bytes);
+        std::size_t turn = 0;
+        for (std::size_t k_begin = 0; k_begin < npoints; k_begin += panel)
         {
-            for (int j = 0; j < ncol; ++j)
-            {
-                for (int i = j + 1; i < nrow; ++i)
-                {
-                    c_real[static_cast<std::size_t>(j) * nrow_u + static_cast<std::size_t>(i)]
-                        = c_real[static_cast<std::size_t>(i) * nrow_u + static_cast<std::size_t>(j)];
-                }
-            }
+            GramDevice<T>& device = *devices[turn++ % devices.size()];
+            const std::size_t k_count = std::min(panel, npoints - k_begin);
+            T* rows = device.host_rows();
+            fill_panel(k_begin, k_count, rows, device.host_columns());
+            device.contract(static_cast<int>(k_mult * k_count), blocks);
         }
-        for (std::size_t idx = 0; idx < c_elems; ++idx)
+        std::vector<T> part(nrow_u * ncol_u);
+        for (std::unique_ptr<GramDevice<T>>& device: devices)
         {
-            matrix.local_values[idx] = std::complex<double>(c_real[idx], 0.0);
+            device->read(part);
+            add_to_matrix(part);
+            device.reset();
         }
+        check_hip_call(hipSetDevice(previous_device), "hipSetDevice");
+        method = "hipBLAS GPU";
     }
     else
+#endif
     {
-        std::vector<std::complex<double>> a_row(nrow_u * eff_panel, {0.0, 0.0});
-        std::vector<std::complex<double>> a_col(same_row_col ? 0 : ncol_u * eff_panel, {0.0, 0.0});
-        local_peak_bytes = std::max(
-            local_peak_bytes,
-            (matrix.local_values.capacity() + a_row.capacity() + a_col.capacity())
-                * sizeof(std::complex<double>));
-        for (std::size_t k_begin = 0; k_begin < npoints; k_begin += eff_panel)
+        const std::size_t panel = std::max<std::size_t>(1, std::min<std::size_t>(panel_cols, 2048));
+        std::vector<T> part(nrow_u * ncol_u);
+        std::vector<T> rows(nrow_u * k_mult * panel);
+        std::vector<T> columns(same_row_col ? 0 : ncol_u * k_mult * panel);
+        local_peak_bytes = std::max(local_peak_bytes,
+                                    matrix.local_values.capacity() * sizeof(std::complex<double>)
+                                        + (part.capacity() + rows.capacity() + columns.capacity()) * sizeof(T));
+        for (std::size_t k_begin = 0; k_begin < npoints; k_begin += panel)
         {
-            const std::size_t k_count = std::min(eff_panel, npoints - k_begin);
-#ifdef _OPENMP
-#pragma omp parallel
-#endif
+            const std::size_t k_count = std::min(panel, npoints - k_begin);
+            fill_panel(k_begin, k_count, rows.data(), columns.data());
+            const T* right = same_row_col ? rows.data() : columns.data();
+            for (const GramColumns& block: blocks)
             {
-                std::vector<double> harmonics, cos_m, sin_m;
-                std::vector<double> rad_vals, phase_re, phase_im;
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-                for (std::size_t p = 0; p < k_count; ++p)
-                {
-                    const std::size_t ig = k_begin + p;
-                    const ReciprocalPoint& pt = point_fn(ig);
-                    const double scaled_norm = scale_fn(ig) * base_norm;
-                    ylm_table.eval(pt.q_plus_g_cart, harmonics, cos_m, sin_m);
-                    row_set.fill_column_complex(
-                        pt, scaled_norm, harmonics, rad_vals, phase_re, phase_im,
-                        a_row.data() + p * nrow_u);
-                    if (!same_row_col)
-                    {
-                        col_set.fill_column_complex(
-                            pt, scaled_norm, harmonics, rad_vals, phase_re, phase_im,
-                            a_col.data() + p * ncol_u);
-                    }
-                }
-            }
-            const int k_i = static_cast<int>(k_count);
-            if (same_row_col)
-            {
-                const char uplo = 'U';
-                const char trans = 'N';
-                const double one = 1.0;
-                const double beta = (k_begin == 0) ? 0.0 : 1.0;
-                zherk_(&uplo, &trans, &nrow, &k_i, &one, a_row.data(), &nrow,
-                       &beta, matrix.local_values.data(), &nrow);
-            }
-            else
-            {
-                const char transa = 'N';
-                const char transb = 'C';
-                const std::complex<double> one(1.0, 0.0);
-                const std::complex<double> beta((k_begin == 0) ? 0.0 : 1.0, 0.0);
-                zgemm_(&transa, &transb, &nrow, &ncol, &k_i, &one,
-                       a_row.data(), &nrow, a_col.data(), &ncol,
-                       &beta, matrix.local_values.data(), &nrow);
+                gram_gemm(block.rows, block.count, static_cast<int>(k_mult * k_count), rows.data(), nrow,
+                          right + block.first, ncol, part.data() + static_cast<std::size_t>(block.first) * nrow_u,
+                          nrow);
             }
         }
-        if (same_row_col)
-        {
-            for (int j = 0; j < ncol; ++j)
-            {
-                for (int i = j + 1; i < nrow; ++i)
-                {
-                    matrix.local_values[static_cast<std::size_t>(j) * nrow_u + static_cast<std::size_t>(i)]
-                        = std::conj(matrix.local_values[static_cast<std::size_t>(i) * nrow_u + static_cast<std::size_t>(j)]);
-                }
-            }
-        }
+        add_to_matrix(part);
     }
+
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (mpi_rank == 0)
     {
         std::cout << "Direct Coulomb Gram contraction (N=" << matrix.dimension
                   << ", npoints=" << npoints
-                  << ", mode=" << (real_symmetric_halfspace ? "gamma_halfspace_real" : "complex")
-                  << ") completed on CPU BLAS in " << sec << " s" << std::endl;
+                  << ", mode=" << (k_mult == 2 ? "gamma_halfspace_real" : "complex")
+                  << ") completed on " << method << " in " << sec << " s" << std::endl;
     }
 }
 
@@ -2552,7 +2429,7 @@ void build_coulomb_matrix_distributed(DistributedResult& result,
     bool has_upper_updates = false;
     if (!regular_points.empty() && alpha > 0.0)
     {
-        accumulate_gram_panels_distributed(
+        accumulate_gram_panels<std::complex<double>>(
             result.matrix,
             basis,
             regular_points.size(),
@@ -2605,8 +2482,7 @@ void build_coulomb_matrix_distributed(DistributedResult& result,
 
     if (has_upper_updates)
     {
-        symmetrize_and_measure_hermitian_distributed(
-            result.matrix, comm, result.hermitian_residual, local_peak_bytes);
+        mirror_upper_triangle(result.matrix, comm, result.hermitian_residual, local_peak_bytes);
     }
 
     result.peak_local_mb = reduce_peak_local_mb(local_peak_bytes, comm);
@@ -2626,6 +2502,7 @@ void build_gram_matrix_distributed(DistributedResult& result,
                                    const std::size_t panel_cols,
                                    const bool real_symmetric_halfspace)
 {
+    ModuleBase::timer::start("Direct2dCoulomb", "gram_matrix");
     const auto start = std::chrono::steady_clock::now();
     if (basis.empty() || points.empty())
     {
@@ -2660,7 +2537,9 @@ void build_gram_matrix_distributed(DistributedResult& result,
     std::size_t local_peak_bytes
         = result.matrix.local_values.capacity() * sizeof(std::complex<double>);
 
-    accumulate_gram_panels_distributed(
+    const auto accumulate = real_symmetric_halfspace ? &accumulate_gram_panels<double>
+                                                     : &accumulate_gram_panels<std::complex<double>>;
+    accumulate(
         result.matrix,
         basis,
         points.size(),
@@ -2675,16 +2554,15 @@ void build_gram_matrix_distributed(DistributedResult& result,
         },
         omega,
         panel_cols,
-        local_peak_bytes,
-        real_symmetric_halfspace);
+        local_peak_bytes);
 
-    symmetrize_and_measure_hermitian_distributed(
-        result.matrix, comm, result.hermitian_residual, local_peak_bytes);
+    mirror_upper_triangle(result.matrix, comm, result.hermitian_residual, local_peak_bytes);
 
     result.peak_local_mb = reduce_peak_local_mb(local_peak_bytes, comm);
     const double local_elapsed
         = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     MPI_Allreduce(&local_elapsed, &result.elapsed_seconds, 1, MPI_DOUBLE, MPI_MAX, comm);
+    ModuleBase::timer::end("Direct2dCoulomb", "gram_matrix");
 }
 
 void add_gamma_zero_line_exact_distributed(DistributedResult& result,
@@ -2697,6 +2575,7 @@ void add_gamma_zero_line_exact_distributed(DistributedResult& result,
                                            const double chi,
                                            const int kz_order)
 {
+    ModuleBase::timer::start("Direct2dCoulomb", "gamma_zero_line");
     const auto start = std::chrono::steady_clock::now();
     const std::size_t dimension = basis.size();
     if (dimension == 0 || result.matrix.dimension != dimension
@@ -2748,80 +2627,77 @@ void add_gamma_zero_line_exact_distributed(DistributedResult& result,
         evaluate_subset_fourier(local_row_basis, gamma_zero, omega, row_lmax, rho0_row);
         evaluate_subset_fourier(local_col_basis, gamma_zero, omega, col_lmax, rho0_col);
 
-        const double singular_prefactor = alpha * ModuleBase::TWO_PI * lz_bohr * chi;
-        for (int lcol = 0; lcol < ncol; ++lcol)
-        {
-            const int gcol = result.matrix.desc.local2global_col(lcol);
-            const auto r0_c = rho0_col[static_cast<std::size_t>(lcol)];
-            if (r0_c == std::complex<double>(0.0, 0.0))
+        // The singular part along rho(0) rho(0)^H and the sum over kz of
+        //   w * (rho(kz) rho(kz)^H + rho(-kz) rho(-kz)^H - 2 rho(0) rho(0)^H)
+        //     = 2 w * (d d^H + (e t^H + t e^H) / 2)
+        // with d = (rho(kz) - rho(-kz)) / 2, e = (rho(kz) + rho(-kz)) / 2 - rho(0) and t = e + 2 rho(0).
+        // The weight w ~ 1 / kz^2 only multiplies the small vectors d and e. All terms form one product.
+        const int terms = 3 * static_cast<int>(kz_nodes.size()) + 1;
+        std::vector<std::complex<double>> left(static_cast<std::size_t>(nrow) * terms);
+        std::vector<std::complex<double>> right(static_cast<std::size_t>(ncol) * terms);
+        local_peak_bytes = std::max(local_peak_bytes,
+                                    (result.matrix.local_values.capacity() + left.capacity() + right.capacity())
+                                        * sizeof(std::complex<double>));
+        // Columns d, e and t of one side for a node.
+        const auto split = [&](const std::vector<const BasisFunction*>& local_basis,
+                               const int lmax, const double kz, const std::vector<std::complex<double>>& rho0,
+                               std::vector<std::complex<double>>& plus, std::vector<std::complex<double>>& minus) {
+            const ReciprocalPoint point_plus{{0, 0, 0}, ModuleBase::Vector3<double>(0.0, 0.0, kz / tpiba), kz};
+            const ReciprocalPoint point_minus{{0, 0, 0}, ModuleBase::Vector3<double>(0.0, 0.0, -kz / tpiba), kz};
+            evaluate_subset_fourier(local_basis, point_plus, omega, lmax, plus);
+            evaluate_subset_fourier(local_basis, point_minus, omega, lmax, minus);
+            for (std::size_t i = 0; i < plus.size(); ++i)
             {
-                continue;
+                const std::complex<double> odd = 0.5 * (plus[i] - minus[i]);
+                const std::complex<double> even = 0.5 * ((plus[i] - rho0[i]) + (minus[i] - rho0[i]));
+                plus[i] = odd;
+                minus[i] = even;
             }
-            for (int lrow = 0; lrow < nrow; ++lrow)
+        };
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+        {
+            std::vector<std::complex<double>> odd_row, even_row, odd_col, even_col;
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (int node = 0; node < terms / 3; ++node)
             {
-                const int grow = result.matrix.desc.local2global_row(lrow);
-                if (grow <= gcol)
+                const double kz = kz_nodes[node].coordinate_bohr;
+                const double weight = alpha * 2.0 * lz_bohr * kz_nodes[node].weight_bohr / (kz * kz);
+                split(local_row_basis, row_lmax, kz, rho0_row, odd_row, even_row);
+                split(local_col_basis, col_lmax, kz, rho0_col, odd_col, even_col);
+                std::complex<double>* rows = left.data() + static_cast<std::size_t>(3 * node) * nrow;
+                std::complex<double>* cols = right.data() + static_cast<std::size_t>(3 * node) * ncol;
+                for (int i = 0; i < nrow; ++i)
                 {
-                    const std::size_t idx
-                        = static_cast<std::size_t>(lcol) * static_cast<std::size_t>(nrow)
-                          + static_cast<std::size_t>(lrow);
-                    result.matrix.local_values[idx]
-                        += singular_prefactor * std::conj(rho0_row[static_cast<std::size_t>(lrow)]) * r0_c;
+                    rows[i] = std::conj(odd_row[i]);
+                    rows[i + nrow] = std::conj(even_row[i]);
+                    rows[i + 2 * static_cast<std::size_t>(nrow)] = std::conj(even_row[i] + 2.0 * rho0_row[i]);
+                }
+                for (int i = 0; i < ncol; ++i)
+                {
+                    cols[i] = 2.0 * weight * odd_col[i];
+                    cols[i + ncol] = weight * (even_col[i] + 2.0 * rho0_col[i]);
+                    cols[i + 2 * static_cast<std::size_t>(ncol)] = weight * even_col[i];
                 }
             }
         }
-
-        std::vector<std::complex<double>> rho_pos_row;
-        std::vector<std::complex<double>> rho_pos_col;
-        std::vector<std::complex<double>> rho_neg_row;
-        std::vector<std::complex<double>> rho_neg_col;
-        for (const auto& node: kz_nodes)
+        const double singular = alpha * ModuleBase::TWO_PI * lz_bohr * chi;
+        for (int i = 0; i < nrow; ++i)
         {
-            const double kz = node.coordinate_bohr;
-            const double w_kz = alpha * 2.0 * lz_bohr * node.weight_bohr / (kz * kz);
-            const ReciprocalPoint pt_pos{
-                {0, 0, 0}, ModuleBase::Vector3<double>(0.0, 0.0, kz / tpiba), kz};
-            const ReciprocalPoint pt_neg{
-                {0, 0, 0}, ModuleBase::Vector3<double>(0.0, 0.0, -kz / tpiba), kz};
-            evaluate_subset_fourier(local_row_basis, pt_pos, omega, row_lmax, rho_pos_row);
-            evaluate_subset_fourier(local_col_basis, pt_pos, omega, col_lmax, rho_pos_col);
-            evaluate_subset_fourier(local_row_basis, pt_neg, omega, row_lmax, rho_neg_row);
-            evaluate_subset_fourier(local_col_basis, pt_neg, omega, col_lmax, rho_neg_col);
-
-            for (int lcol = 0; lcol < ncol; ++lcol)
-            {
-                const int gcol = result.matrix.desc.local2global_col(lcol);
-                const auto rp_c = rho_pos_col[static_cast<std::size_t>(lcol)];
-                const auto rn_c = rho_neg_col[static_cast<std::size_t>(lcol)];
-                const auto r0_c = rho0_col[static_cast<std::size_t>(lcol)];
-                for (int lrow = 0; lrow < nrow; ++lrow)
-                {
-                    const int grow = result.matrix.desc.local2global_row(lrow);
-                    if (grow > gcol)
-                    {
-                        break;
-                    }
-                    const std::size_t u_row = static_cast<std::size_t>(lrow);
-                    const std::complex<double> rp_r = std::conj(rho_pos_row[u_row]);
-                    const std::complex<double> rn_r = std::conj(rho_neg_row[u_row]);
-                    const std::complex<double> r0_r = std::conj(rho0_row[u_row]);
-                    if (rp_r == std::complex<double>(0.0, 0.0)
-                        && rn_r == std::complex<double>(0.0, 0.0)
-                        && r0_r == std::complex<double>(0.0, 0.0))
-                    {
-                        continue;
-                    }
-                    const std::size_t idx
-                        = static_cast<std::size_t>(lcol) * static_cast<std::size_t>(nrow) + u_row;
-                    result.matrix.local_values[idx]
-                        += w_kz * (rp_r * rp_c + rn_r * rn_c - 2.0 * r0_r * r0_c);
-                }
-            }
+            left[static_cast<std::size_t>(terms - 1) * nrow + i] = std::conj(rho0_row[i]);
         }
+        for (int i = 0; i < ncol; ++i)
+        {
+            right[static_cast<std::size_t>(terms - 1) * ncol + i] = singular * rho0_col[i];
+        }
+        const std::complex<double> one(1.0, 0.0);
+        zgemm_("N", "T", &nrow, &ncol, &terms, &one, left.data(), &nrow, right.data(), &ncol, &one,
+               result.matrix.local_values.data(), &nrow);
     }
 
-    symmetrize_and_measure_hermitian_distributed(
-        result.matrix, comm, result.hermitian_residual, local_peak_bytes);
     result.regular_g_count += 2 * kz_nodes.size();
     result.peak_local_mb = std::max(result.peak_local_mb, reduce_peak_local_mb(local_peak_bytes, comm));
     const double local_elapsed
@@ -2829,6 +2705,7 @@ void add_gamma_zero_line_exact_distributed(DistributedResult& result,
     double max_elapsed = 0.0;
     MPI_Allreduce(&local_elapsed, &max_elapsed, 1, MPI_DOUBLE, MPI_MAX, comm);
     result.elapsed_seconds += max_elapsed;
+    ModuleBase::timer::end("Direct2dCoulomb", "gamma_zero_line");
 }
 
 void write_reader_v1_distributed(const DistributedMatrix& matrix,
@@ -2836,6 +2713,7 @@ void write_reader_v1_distributed(const DistributedMatrix& matrix,
                                  const int iq_one_based,
                                  const std::string& prefix)
 {
+    ModuleBase::timer::start("Direct2dCoulomb", "write_reader_v1");
     constexpr std::int32_t marker = -20129433;
     constexpr std::int32_t complex_flag = 1;
     static_assert(sizeof(std::complex<double>) == 2 * sizeof(double),
@@ -3160,6 +3038,7 @@ void write_reader_v1_distributed(const DistributedMatrix& matrix,
         batch_block_begin = batch_block_end;
         batch_atom_begin = batch_atom_end;
     }
+    ModuleBase::timer::end("Direct2dCoulomb", "write_reader_v1");
 }
 
 void write_distributed_metadata(const DistributedResult& result,

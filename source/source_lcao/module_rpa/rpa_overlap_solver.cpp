@@ -910,6 +910,26 @@ void solve_with_elpa(const BlacsGrid2D& grid,
 #endif // __ELPA
 
 #if defined(__DDLA)
+// LibDDLA handle on the process grid of the solver.
+struct DdlaSession
+{
+    ddla::DdlaHandle_t handle = nullptr;
+
+    DdlaSession(const BlacsGrid2D& grid, const bool use_gpu)
+    {
+        const ddla::DdlaBackend backend = use_gpu ? ddla::DdlaBackend::GPU : ddla::DdlaBackend::CPU;
+        if (!ddla::ddlaBackendAvailable(backend))
+        {
+            throw std::runtime_error("Requested LibDDLA backend is not available in this build");
+        }
+        ddla::DDLA_CHECK(ddla::ddlaInit(handle, backend));
+        ddla::DDLA_CHECK(ddla::ddlaSet(handle, grid.comm, grid.nprow, grid.npcol, 'R'));
+    }
+    DdlaSession(const DdlaSession&) = delete;
+    DdlaSession& operator=(const DdlaSession&) = delete;
+    ~DdlaSession() { ddla::ddlaDestroy(handle); }
+};
+
 template <typename Scalar>
 void solve_with_ddla(const BlacsGrid2D& grid,
                      bool use_gpu,
@@ -917,24 +937,8 @@ void solve_with_ddla(const BlacsGrid2D& grid,
                      std::vector<Scalar>& a_loc,
                      std::vector<Scalar>& c_loc)
 {
-    const ddla::DdlaBackend backend = use_gpu ? ddla::DdlaBackend::GPU : ddla::DdlaBackend::CPU;
-    if (!ddla::ddlaBackendAvailable(backend))
-    {
-        throw std::runtime_error("Requested LibDDLA backend is not available in this build");
-    }
-
-    ddla::DdlaHandle_t handle = nullptr;
-    struct DdlaGuard
-    {
-        ddla::DdlaHandle_t& h;
-        ~DdlaGuard()
-        {
-            if (h) ddla::ddlaDestroy(h);
-        }
-    } guard{handle};
-
-    ddla::DDLA_CHECK(ddla::ddlaInit(handle, backend));
-    ddla::DDLA_CHECK(ddla::ddlaSet(handle, grid.comm, grid.nprow, grid.npcol, 'R'));
+    const DdlaSession session(grid, use_gpu);
+    ddla::DdlaHandle_t handle = session.handle;
 
     const std::size_t storage = static_cast<std::size_t>(grid.lld) * std::max(1, grid.ncols_loc);
     const std::size_t pitch = static_cast<std::size_t>(grid.lld) * sizeof(Scalar);
@@ -1248,6 +1252,39 @@ void BlacsGrid2D::invert_real(OverlapSolverBackend backend, int device, double c
                               std::vector<double>& local, std::vector<double>& inverse) const
 {
     invert_distributed(*this, backend, device, cutoff, local, inverse);
+}
+
+void BlacsGrid2D::multiply_real(OverlapSolverBackend backend, int m, const int* cross_desc,
+                                std::vector<double>& square, std::vector<double>& cross,
+                                std::vector<double>& result) const
+{
+#if defined(__DDLA)
+    if (backend == OverlapSolverBackend::DdlaGpu)
+    {
+        const DdlaSession session(*this, true);
+        ddla::vector<double> square_dev(session.handle, square.size());
+        ddla::vector<double> cross_dev(session.handle, cross.size());
+        ddla::vector<double> result_dev(session.handle, result.size());
+        ddla::DDLA_CHECK(ddla::ddlaMemcpy(session.handle, square_dev.data(), square.data(),
+                                          square.size() * sizeof(double)));
+        ddla::DDLA_CHECK(ddla::ddlaMemcpy(session.handle, cross_dev.data(), cross.data(),
+                                          cross.size() * sizeof(double)));
+        ddla::pgemm(session.handle, 'N', 'N', n, m, n, 1.0, square_dev.data(), desc, cross_dev.data(), cross_desc,
+                    0.0, result_dev.data(), cross_desc);
+        ddla::DDLA_CHECK(ddla::ddlaMemcpy(session.handle, result.data(), result_dev.data(),
+                                          result.size() * sizeof(double)));
+        ddla::DDLA_CHECK(ddla::ddlaSynchronize(session.handle));
+        return;
+    }
+#endif
+    const char trans = 'N';
+    const int one = 1;
+    const double alpha = 1.0;
+    const double beta = 0.0;
+    int* square_desc = const_cast<int*>(desc);
+    int* other_desc = const_cast<int*>(cross_desc);
+    pdgemm_(&trans, &trans, &n, &m, &n, &alpha, square.data(), &one, &one, square_desc,
+            cross.data(), &one, &one, other_desc, &beta, result.data(), &one, &one, other_desc);
 }
 #endif
 

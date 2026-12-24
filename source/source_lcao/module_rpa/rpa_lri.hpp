@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <omp.h>
 #include "source_lcao/module_ri/module_exx_symmetry/symm_rotation.h"
 #include "source_cell/module_symmetry/symm_rot_spin.h"
 
@@ -3189,18 +3190,19 @@ void RPA_LRI<T, Tdata>::out_Cs_v1(const UnitCell& ucell,
             record.nw1 = i_num;
             record.nw2 = j_num;
             record.naux = static_cast<int>(tmp_Cs.shape[0]);
-            for (int i = 0; i != record.nw1; ++i)
-            {
-                for (int j = 0; j != record.nw2; ++j)
-                {
-                    for (int mu = 0; mu != record.naux; ++mu)
-                    {
-                        record.max_abs = std::max(record.max_abs, std::abs(RpaLriDetail::real_as_double(tmp_Cs(mu, i, j))));
-                    }
-                }
-            }
             records.push_back(record);
         }
+    }
+#pragma omp parallel for schedule(dynamic)
+    for (std::size_t block = 0; block < records.size(); ++block)
+    {
+        const RI::Tensor<Tdata>& tensor = *records[block].tensor;
+        double max_abs = 0.0;
+        for (std::size_t p = 0; p < tensor.get_shape_all(); ++p)
+        {
+            max_abs = std::max(max_abs, std::abs(RpaLriDetail::real_as_double(tensor.ptr()[p])));
+        }
+        records[block].max_abs = max_abs;
     }
 
     const std::int64_t nblocks = static_cast<std::int64_t>(records.size());
@@ -3258,18 +3260,31 @@ void RPA_LRI<T, Tdata>::out_Cs_v1(const UnitCell& ucell,
         RpaLriDetail::write_scalar(ofs, record.max_abs, out_name);
         RpaLriDetail::write_scalar(ofs, record.offset, out_name);
     }
-    for (const auto& record: records)
+    // Reorder one block per thread at a time and write them in order.
+    std::vector<std::vector<double>> values(omp_get_max_threads());
+    for (std::size_t begin = 0; begin < records.size(); begin += values.size())
     {
-        for (int i = 0; i != record.nw1; ++i)
+        const std::size_t count = std::min(values.size(), records.size() - begin);
+#pragma omp parallel for
+        for (std::size_t block = 0; block < count; ++block)
         {
-            for (int j = 0; j != record.nw2; ++j)
+            const CsRecord& record = records[begin + block];
+            values[block].resize(static_cast<std::size_t>(record.nw1) * record.nw2 * record.naux);
+            double* value = values[block].data();
+            for (int i = 0; i != record.nw1; ++i)
             {
-                for (int mu = 0; mu != record.naux; ++mu)
+                for (int j = 0; j != record.nw2; ++j)
                 {
-                    const double value = RpaLriDetail::real_as_double((*record.tensor)(mu, i, j));
-                    RpaLriDetail::write_scalar(ofs, value, out_name);
+                    for (int mu = 0; mu != record.naux; ++mu)
+                    {
+                        *value++ = RpaLriDetail::real_as_double((*record.tensor)(mu, i, j));
+                    }
                 }
             }
+        }
+        for (std::size_t block = 0; block < count; ++block)
+        {
+            RpaLriDetail::checked_write(ofs, values[block].data(), values[block].size() * sizeof(double), out_name);
         }
     }
     ofs.close();

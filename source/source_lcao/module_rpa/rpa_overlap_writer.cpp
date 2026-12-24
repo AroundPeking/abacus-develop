@@ -2,6 +2,7 @@
 #include "module_librpa_io/librpa_binary.h"
 
 #include "rpa_overlap_solver.h"
+#include "source_base/timer.h"
 #ifdef __MPI
 #include "source_base/module_external/scalapack_connector.h"
 #endif
@@ -278,37 +279,121 @@ struct GammaTiles
         return rows[i] - rows[ri.first] + static_cast<std::size_t>(cols[j] - cols[cj.first]) * ld;
     }
 
-    // Describe each disjoint rectangle as one source/destination block
-    // on its owner. No rank stages the other ranks' atom blocks.
+    // Positions of the shared indices in the atom rectangle and in the cyclic part of one owner.
+    struct Shared
+    {
+        std::vector<int> atom;
+        std::vector<int> cyclic;
+
+        Shared(int begin, int first, int end, int nb, int coord, int parts)
+        {
+            for (int g = first; g < end; ++g)
+            {
+                if (g / nb % parts == coord)
+                {
+                    atom.push_back(g - begin);
+                    cyclic.push_back(g / nb / parts * nb + g % nb);
+                }
+            }
+        }
+    };
+
+    // All ranks exchange the same columns of their atom rectangles at once.
     void redistribute(std::vector<double>& atoms, std::vector<double>& cyclic, bool to_cyclic) const
     {
         const int nat = rows.size() - 1;
-        const int one = 1;
+        const int panel = 1024;
+        std::vector<Shared> held_rows; // of the own rectangle, for each process row
+        std::vector<Shared> cyclic_rows; // of the own cyclic part, from the rectangle of each process row
         for (int r = 0; r < grid.nprow; ++r)
         {
             const AtomRange ir(nat, r, grid.nprow);
-            const int nr = rows[ir.end] - rows[ir.first];
-            const int ia = rows[ir.first] + 1;
+            held_rows.emplace_back(rows[ri.first], rows[ri.first], rows[ri.end], grid.nb, r, grid.nprow);
+            cyclic_rows.emplace_back(rows[ir.first], rows[ir.first], rows[ir.end], grid.nb, grid.myprow, grid.nprow);
+        }
+        int widest = 0;
+        for (int c = 0; c < grid.npcol; ++c)
+        {
+            const AtomRange jc(nat, c, grid.npcol);
+            widest = std::max(widest, cols[jc.end] - cols[jc.first]);
+        }
+        const auto copy = [](const std::vector<int>& is, const std::vector<int>& js, double* matrix, int lead,
+                             double* packed, bool pack) {
+#pragma omp parallel for schedule(static)
+            for (std::size_t j = 0; j < js.size(); ++j)
+            {
+                double* column = matrix + static_cast<std::size_t>(js[j]) * lead;
+                double* line = packed + j * is.size();
+                for (std::size_t i = 0; i < is.size(); ++i)
+                {
+                    if (pack)
+                    {
+                        line[i] = column[is[i]];
+                    }
+                    else
+                    {
+                        column[is[i]] = line[i];
+                    }
+                }
+            }
+        };
+        std::vector<double> held_data;
+        std::vector<double> cyclic_data;
+        for (int shift = 0; shift < widest; shift += panel)
+        {
+            std::vector<Shared> held_cols;
+            std::vector<Shared> cyclic_cols;
             for (int c = 0; c < grid.npcol; ++c)
             {
                 const AtomRange jc(nat, c, grid.npcol);
-                const int nc = cols[jc.end] - cols[jc.first];
-                if (!nr || !nc) continue;
-                const int ja = cols[jc.first] + 1;
-                int owner[9];
-                int info = 0;
-                descinit_(owner, &nr, &nc, &nr, &nc, &r, &c, &grid.ictxt, &nr, &info);
-                if (info != 0) throw std::runtime_error("Invalid atom rectangle descriptor");
-                if (to_cyclic)
+                const auto shared = [&](const AtomRange& range, int coord) {
+                    const int begin = cols[range.first];
+                    const int end = cols[range.end];
+                    return Shared(begin, std::min(end, begin + shift), std::min(end, begin + shift + panel), grid.nb,
+                                  coord, grid.npcol);
+                };
+                held_cols.push_back(shared(cj, c));
+                cyclic_cols.push_back(shared(jc, grid.mypcol));
+            }
+            std::vector<int> held_counts, held_starts(1, 0), cyclic_counts, cyclic_starts(1, 0);
+            for (int rank = 0; rank < grid.nproc; ++rank)
+            {
+                const int r = rank / grid.npcol;
+                const int c = rank % grid.npcol;
+                held_counts.push_back(held_rows[r].atom.size() * held_cols[c].atom.size());
+                cyclic_counts.push_back(cyclic_rows[r].atom.size() * cyclic_cols[c].atom.size());
+                held_starts.push_back(held_starts.back() + held_counts.back());
+                cyclic_starts.push_back(cyclic_starts.back() + cyclic_counts.back());
+            }
+            held_data.resize(held_starts.back());
+            cyclic_data.resize(cyclic_starts.back());
+            const auto copy_held = [&](bool pack) {
+                for (int rank = 0; rank < grid.nproc; ++rank)
                 {
-                    pdgemr2d_(&nr, &nc, atoms.data(), &one, &one, owner,
-                               cyclic.data(), &ia, &ja, desc, &grid.ictxt);
+                    copy(held_rows[rank / grid.npcol].atom, held_cols[rank % grid.npcol].atom, atoms.data(), ld,
+                         held_data.data() + held_starts[rank], pack);
                 }
-                else
+            };
+            const auto copy_cyclic = [&](bool pack) {
+                for (int rank = 0; rank < grid.nproc; ++rank)
                 {
-                    pdgemr2d_(&nr, &nc, cyclic.data(), &ia, &ja, desc,
-                               atoms.data(), &one, &one, owner, &grid.ictxt);
+                    copy(cyclic_rows[rank / grid.npcol].cyclic, cyclic_cols[rank % grid.npcol].cyclic, cyclic.data(),
+                         grid.lld, cyclic_data.data() + cyclic_starts[rank], pack);
                 }
+            };
+            if (to_cyclic)
+            {
+                copy_held(true);
+                MPI_Alltoallv(held_data.data(), held_counts.data(), held_starts.data(), MPI_DOUBLE,
+                              cyclic_data.data(), cyclic_counts.data(), cyclic_starts.data(), MPI_DOUBLE, grid.comm);
+                copy_cyclic(false);
+            }
+            else
+            {
+                copy_cyclic(true);
+                MPI_Alltoallv(cyclic_data.data(), cyclic_counts.data(), cyclic_starts.data(), MPI_DOUBLE,
+                              held_data.data(), held_counts.data(), held_starts.data(), MPI_DOUBLE, grid.comm);
+                copy_held(false);
             }
         }
     }
@@ -388,7 +473,7 @@ struct GammaTiles
 bool write_distributed_gamma(const OverlapOutput& output, const std::string& prefix, double cutoff,
                              MPI_Comm comm, int nproc, const GammaPair& fill)
 {
-    if (nproc < 2 || output.point_count() != 1 || output.points.at(0).norm2() != 0.) return false;
+    if (output.point_count() != 1 || output.points.at(0).norm2() != 0.) return false;
 #ifdef __RPA_ELPA_GPU
     const char* gpu = std::getenv("ABACUS_RPA_GAMMA_GPU");
     if (gpu && std::string(gpu) == "1") return false;
@@ -410,11 +495,13 @@ bool write_distributed_gamma(const OverlapOutput& output, const std::string& pre
     const GammaTiles sf(grid, small, full, nat);
     const int one = 1;
     const double alpha = 1.;
-    const double beta = 0.;
     std::vector<double> inverse;
     {
         std::vector<double> metric;
+        ModuleBase::timer::start("OverlapGamma", "assemble");
         ss.assemble(fill, false, metric);
+        ModuleBase::timer::end("OverlapGamma", "assemble");
+        ModuleBase::timer::start("OverlapGamma", "symmetry_check");
         std::vector<double> delta;
         run_local_overlap_step(nproc, [&]() { delta = metric; });
         const double minus_one = -1.;
@@ -423,11 +510,14 @@ bool write_distributed_gamma(const OverlapOutput& output, const std::string& pre
         double work = 0.;
         const double defect = pdlange_(&norm, &n, &n, delta.data(), &one, &one, ss.desc, &work);
         std::vector<double>().swap(delta);
+        ModuleBase::timer::end("OverlapGamma", "symmetry_check");
         if (!grid.rank && defect > 1e-10)
         {
             std::cout << "Warning: non-Hermitian auxiliary overlap at Gamma, maximum defect " << defect << std::endl;
         }
+        ModuleBase::timer::start("OverlapGamma", "invert");
         grid.invert_real(backend, device, cutoff, metric, inverse);
+        ModuleBase::timer::end("OverlapGamma", "invert");
     }
     if (!grid.rank)
     {
@@ -437,15 +527,18 @@ bool write_distributed_gamma(const OverlapOutput& output, const std::string& pre
     }
 
     std::vector<double> cross;
+    ModuleBase::timer::start("OverlapGamma", "assemble");
     sf.assemble(fill, true, cross);
+    ModuleBase::timer::end("OverlapGamma", "assemble");
     std::vector<double> result;
     run_local_overlap_step(nproc, [&]() { result.resize(sf.local_size); });
-    const char trans = 'N';
-    pdgemm_(&trans, &trans, &n, &m, &n, &alpha, inverse.data(), &one, &one, ss.desc,
-            cross.data(), &one, &one, sf.desc, &beta, result.data(), &one, &one, sf.desc);
+    ModuleBase::timer::start("OverlapGamma", "multiply");
+    grid.multiply_real(backend, m, sf.desc, inverse, cross, result);
+    ModuleBase::timer::end("OverlapGamma", "multiply");
     std::vector<double>().swap(inverse);
     std::vector<double>().swap(cross);
     std::vector<double> atoms;
+    ModuleBase::timer::start("OverlapGamma", "write");
     run_local_overlap_step(nproc, [&]()
     {
         const std::size_t size = static_cast<std::size_t>(sf.ld) * sf.width;
@@ -459,6 +552,7 @@ bool write_distributed_gamma(const OverlapOutput& output, const std::string& pre
         const double weight = output.weights.at(0) / 2.0 * output.nspin;
         sf.write(path, weight, atoms);
     });
+    ModuleBase::timer::end("OverlapGamma", "write");
     return true;
 }
 #endif

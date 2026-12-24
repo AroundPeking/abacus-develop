@@ -44,6 +44,9 @@ struct BlacsGrid2D
     ~BlacsGrid2D();
     void invert_real(OverlapSolverBackend backend, int device, double cutoff,
                      std::vector<double>& local, std::vector<double>& inverse) const;
+    /// result = square * cross, where cross and result have m columns and the descriptor cross_desc.
+    void multiply_real(OverlapSolverBackend backend, int m, const int* cross_desc,
+                       std::vector<double>& square, std::vector<double>& cross, std::vector<double>& result) const;
     BlacsGrid2D(const BlacsGrid2D&) = delete;
     BlacsGrid2D& operator=(const BlacsGrid2D&) = delete;
 
