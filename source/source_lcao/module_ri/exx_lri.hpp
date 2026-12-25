@@ -1054,6 +1054,8 @@ inline std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>> prepare_abfs(
             info.kmesh_times,
             pca_threshold);
     }
+    // The radial tables of the construction are freed, but the heap would keep their pages.
+    trim_malloc_cache();
     if (!files_abfs.empty())
     {
         abfs = Exx_Abfs::IO::construct_abfs(abfs, orb, files_abfs, info.kmesh_times);
