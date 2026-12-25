@@ -11,6 +11,9 @@
 #if defined(__ELPA) && defined(__MPI)
 #include <elpa/elpa.h>
 #include <elpa/elpa_configured_options.h>
+#if (defined(__ROCM) && ELPA_WITH_AMD_GPU_VERSION) || (defined(__CUDA) && ELPA_WITH_NVIDIA_GPU_VERSION)
+#define ABACUS_RPA_ELPA_GPU
+#endif
 #endif
 
 #if defined(__DDLA) && defined(__MPI)
@@ -386,7 +389,8 @@ BlacsGrid2D::BlacsGrid2D(int n_in, MPI_Comm comm_in) : comm(comm_in), n(n_in)
     Cblacs_gridinit(&ictxt, &layout, nprow, npcol);
     Cblacs_gridinfo(ictxt, &nprow, &npcol, &myprow, &mypcol);
 
-    nb = std::min(64, std::max(1, n));
+    // ELPA needs data in every process row and column
+    nb = std::min(64, std::max(1, n / std::max(nprow, npcol)));
     const int izero = 0;
     nrows_loc = numroc_(&n, &nb, &myprow, &izero, &nprow);
     ncols_loc = numroc_(&n, &nb, &mypcol, &izero, &npcol);
@@ -1125,7 +1129,7 @@ OverlapSolverBackend resolve_backend(OverlapSolverBackend requested, MPI_Comm co
             return OverlapSolverBackend::DdlaGpu;
         }
 #endif
-#if defined(__ELPA) && (defined(__ROCM) || defined(__CUDA))
+#if defined(ABACUS_RPA_ELPA_GPU)
         if (gpu_ok)
         {
             return OverlapSolverBackend::ElpaGpu;
@@ -1164,7 +1168,7 @@ OverlapSolverBackend resolve_backend(OverlapSolverBackend requested, MPI_Comm co
     }
     if (requested == OverlapSolverBackend::ElpaGpu)
     {
-#if defined(__ELPA) && (defined(__ROCM) || defined(__CUDA))
+#if defined(ABACUS_RPA_ELPA_GPU)
         if (gpu_ok)
         {
             return OverlapSolverBackend::ElpaGpu;

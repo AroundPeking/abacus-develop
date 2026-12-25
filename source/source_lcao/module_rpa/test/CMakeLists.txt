@@ -46,7 +46,8 @@ elseif(UNIX)
 endif()
 
 # CTest can run different rank counts concurrently. Keep output shards separate.
-foreach(ranks IN ITEMS 2 3 4)
+# Seven process columns are more than the 64-wide blocks of the 259-row matrix.
+foreach(ranks IN ITEMS 2 3 4 7)
   set(name MODULE_RPA_overlap_mpi_${ranks})
   if(ranks EQUAL 3)
     set(name MODULE_RPA_overlap_mpi)
