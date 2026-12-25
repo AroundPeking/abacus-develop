@@ -26,6 +26,9 @@ export ABACUS_ELPA_CPU=1   # native ELPA on the CPU
   the CPU in a build with AMD GPU ELPA. Grid integration and GDLA exchange
   can still use the GPU. Compare this setting with GPU diagonalization for
   the actual matrix size and MPI pool layout.
+  It is also the way around a VMFault in the rocSOLVER kernel
+  `potf2_upper_kernel` of DTK 25.04.3, which reads one element past the end
+  of the matrix when GPU ELPA factorizes the overlap.
 * With OpenMP, `ABACUS_ELPA_THREADS` optionally limits the native ELPA
   solve and BLAS calls that honor the OpenMP team size. For example, try
   `ABACUS_ELPA_THREADS=4` when local blocks are small. The calling thread
@@ -175,8 +178,10 @@ With LibGDLA and `nspin 2`, a pure translation of the cell may map the
 spin-up density onto the spin-down density. ABACUS checks this before every
 exchange update. If the densities agree within 1e-10, it contracts one spin and
 shifts the exchange matrix to the other. Otherwise, and for k meshes that do
-not contain Gamma, it contracts both spins. During a self-consistent run the
-densities usually drift apart after the first update.
+not contain Gamma, it contracts both spins. Give the atomic positions as exact
+fractions in direct coordinates: with positions rounded to 1e-6 the densities
+differ from the start. During a self-consistent run they usually drift apart
+after the first few updates.
 `ABACUS_EXX_AFM_SPINFLIP=0` turns this off.
 
 ## Inner SCF thresholds of the separate EXX loop
