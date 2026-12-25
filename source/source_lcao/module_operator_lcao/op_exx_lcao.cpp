@@ -113,7 +113,10 @@ bool separate_exx_hr(const Add_Hexx_Type type, const bool restart)
            && !GlobalC::restart.info_load.load_H && inp.calculation == "scf" && inp.esolver_type == "ksdft"
            && (inp.nspin == 1 || inp.nspin == 4) && !inp.cal_force && !inp.cal_stress && inp.out_hsr[0] == 0
            && !inp.out_hsr_npz_compat && !inp.out_hr_npz && inp.init_chg != "hr" && !inp.deepks_scf
-           && inp.deepks_out_labels == 0 && inp.td_stype == 0;
+           && inp.deepks_out_labels == 0 && inp.td_stype == 0
+           // these take D(R) over the range of H(R), see LCAO_domain::init_dmr
+           && inp.out_dmr[0] == 0 && !inp.out_dm_npz && inp.init_chg != "dm" && inp.init_chg != "dm_no_renormalize"
+           && inp.onsite_radius <= 0;
 }
 
 /// allocate according to BvK cells, used in scf
