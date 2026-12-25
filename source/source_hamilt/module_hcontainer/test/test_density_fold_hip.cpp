@@ -46,7 +46,7 @@ int main()
                 Complex reference{};
                 for (int b = k * nb; b < (k + 1) * nb; ++b)
                 {
-                    reference += weights[b] * vectors[b * n + rows[i]] * std::conj(vectors[b * n + cols[j]]);
+                    reference += weights[b] * std::conj(vectors[b * n + rows[i]]) * vectors[b * n + cols[j]];
                 }
                 check(dm[k][j * 4 + i], reference);
             }
@@ -69,13 +69,13 @@ int main()
         {
             for (int k = 0; k < 2; ++k)
             {
-                const double angle = -2 * std::acos(-1.) * kvec[3 * k] * R[3 * r];
+                const double angle = 2 * std::acos(-1.) * kvec[3 * k] * R[3 * r];
                 ref[p] += std::polar(1., angle) * dm[k][(p % 2) * 4 + 2 + p / 2];
             }
             check(plain[r * 4 + p], ref[p]);
         }
         const Complex pauli[4] = {ref[0] + ref[3], ref[1] + ref[2],
-                                  Complex(0., 1.) * (ref[1] - ref[2]), ref[0] - ref[3]};
+                                  Complex(0., -1.) * (ref[1] - ref[2]), ref[0] - ref[3]};
         for (int p = 0; p < 4; ++p)
         {
             check(spin[r * 4 + p], pauli[p]);
