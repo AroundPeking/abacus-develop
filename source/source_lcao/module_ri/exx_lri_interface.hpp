@@ -369,7 +369,8 @@ double Exx_LRI_Interface<T, Tdata>::inner_scf_thr(const int iter, const double d
 {
     this->inner_loose_ = false;
     if (!this->info_global.cal_exx || !this->info_global.separate_loop
-        || this->inner_ratio_ <= 0.0 || this->inner_tight_)
+        || this->inner_ratio_ <= 0.0 || this->inner_tight_
+        || this->hybrid_step_ < 10) // the limit ends the outer loop, so its last Hexx needs converged densities
         { return scf_thr; }
     if (iter == 1)
     {
