@@ -14,6 +14,10 @@ else()
         WORKING_DIRECTORY ${ABACUS_TEST_DIR}/08_EXX
     )
 
+    # The references stop the outer EXX loop after exx_hybrid_step 2, so they need every
+    # inner SCF at scf_thr; the default shortens the early ones.
+    set_tests_properties(08_EXX PROPERTIES ENVIRONMENT "ABACUS_EXX_INNER_THR=0")
+
     # Independent ABACUS producer checks for the LibRPA interface.  The existing
     # EXX/BSE cases and their references remain untouched; these compact cases
     # validate files consumed by the merged LibRPA workflows.

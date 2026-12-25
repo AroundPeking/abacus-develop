@@ -187,6 +187,10 @@ requested precision.
 * `ABACUS_EXX_INNER_THR=r` sets the factor. `ABACUS_EXX_INNER_THR=0` runs
   every inner SCF to `scf_thr`, as before.
 
+A run that ends the outer loop early through a small `exx_hybrid_step` depends on
+how far each inner SCF converged. Its energy changes with `r`; set `r = 0` to
+reproduce earlier results.
+
 For Mo2C with HSE on 4 DCUs, `r = 0.1` kept six exchange updates and changed
 the final energy by at most 2e-8 eV:
 
