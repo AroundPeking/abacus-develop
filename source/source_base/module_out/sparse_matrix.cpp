@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <complex>
 
+#include "source_base/module_out/parallel_text.h"
 #include "source_base/tool_quit.h"
 
 namespace ModuleIO
@@ -30,48 +31,43 @@ void SparseMatrix<T>::insert(int row, int col, T value)
 template <typename T>
 void SparseMatrix<T>::printToCSR(std::ostream& ofs, int precision)
 {
-    // Initialize the CSR arrays
-    std::vector<int> csr_row_ptr;
-    csr_row_ptr.assign(_rows + 1, 0);
+    std::vector<SparseElement<T>> sorted;
+    sorted.reserve(elements.size());
+    for (const std::pair<const std::pair<int, int>, T>& element: elements)
+    {
+        sorted.push_back({element.first.first, element.first.second, element.second});
+    }
+    print_csr(ofs, _rows, sorted, precision);
+}
 
-    ofs << std::scientific << std::setprecision(precision);
-
-    // print the CSR values
+template <typename T>
+void print_csr(std::ostream& ofs, const int rows, const std::vector<SparseElement<T>>& elements, const int precision)
+{
     ofs << " # CSR values";
-    size_t count1 = 0;
-    for (const auto &element : elements)
-    {
-	if(count1%6==0) ofs << '\n';
-	count1++;
-        ofs << " " << element.second;
-    }
-    ofs << '\n';
-    // print the CSR column indices
-    ofs << " # CSR column indices";
-    size_t count2 = 0;
-    for (const auto &element : elements)
-    {
-	if(count2%16==0) ofs << '\n';
-	count2++;
-        ofs << " " << element.first.second;
-        int row = element.first.first;
-        csr_row_ptr[row + 1]++;
-    }
-    ofs << '\n';
+    write_text(ofs, elements.size(), [&elements, precision](const std::size_t i, std::string& text) {
+        text += i % 6 == 0 ? "\n " : " ";
+        append_number(text, elements[i].value, precision);
+    });
+    ofs << "\n # CSR column indices";
+    write_text(ofs, elements.size(), [&elements](const std::size_t i, std::string& text) {
+        text += i % 16 == 0 ? "\n " : " ";
+        text += std::to_string(elements[i].col);
+    });
 
-    // Compute the row pointers
-    for (int i = 1; i <= _rows; i++)
+    std::vector<int> csr_row_ptr(rows + 1, 0);
+    for (const SparseElement<T>& element: elements)
+    {
+        ++csr_row_ptr[element.row + 1];
+    }
+    for (int i = 1; i <= rows; i++)
     {
         csr_row_ptr[i] += csr_row_ptr[i - 1];
     }
-
-    // print the CSR row pointers
-    ofs << " # CSR row pointers";
-    for (int i = 0; i < csr_row_ptr.size(); i++)
-    {
-        if(i%16==0) ofs << '\n';
-        ofs << " " << csr_row_ptr[i];
-    }
+    ofs << "\n # CSR row pointers";
+    write_text(ofs, csr_row_ptr.size(), [&csr_row_ptr](const std::size_t i, std::string& text) {
+        text += i % 16 == 0 ? "\n " : " ";
+        text += std::to_string(csr_row_ptr[i]);
+    });
     // Keep the completed CSR payload visible to callers without flushing each line.
     ofs << '\n' << std::endl;
 }
@@ -121,6 +117,12 @@ T SparseMatrix<T>::operator()(int row, int col) const
         return static_cast<T>(0);
     }
 }
+
+template void print_csr<double>(std::ostream&, int, const std::vector<SparseElement<double>>&, int);
+template void print_csr<std::complex<double>>(std::ostream&,
+                                              int,
+                                              const std::vector<SparseElement<std::complex<double>>>&,
+                                              int);
 
 // Explicit instantiation of template classes
 template class SparseMatrix<double>;

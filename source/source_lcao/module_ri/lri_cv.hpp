@@ -9,6 +9,7 @@
 #include "lri_cv.h"
 #include "lri_cv_tools.h"
 #include "exx_abfs_ctor_orbs.h"
+#include "gamma_coulomb.h"
 #include "ri_util.h"
 #include "../../source_basis/module_ao/elem_basis_idx_orb.h"
 #include "../../source_base/tool_title.h"
@@ -16,6 +17,8 @@
 #include "source_hamilt/module_xc/exx_info.h" // use GlobalC::exx_info
 #include <RI/global/Global_Func-1.h>
 #include <omp.h>
+#include <set>
+#include <vector>
 
 template<typename Tdata>
 LRI_CV<Tdata>::LRI_CV()
@@ -35,6 +38,15 @@ LRI_CV<Tdata>::~LRI_CV()
 	pthread_rwlock_destroy(&rwlock_dCw);
 }
 
+
+template <typename Tdata>
+void LRI_CV<Tdata>::set_abfs_index(
+    const std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>>& abfs_in,
+    const ModuleBase::Element_Basis_Index::IndexPermutation& abfs_old_to_new)
+{
+    const auto range = ModuleBase::Element_Basis_Index::construct_range(abfs_in);
+    this->index_abfs = ModuleBase::Element_Basis_Index::construct_index(range, abfs_old_to_new);
+}
 
 template<typename Tdata>
 void LRI_CV<Tdata>::set_orbitals(
@@ -62,9 +74,7 @@ void LRI_CV<Tdata>::set_orbitals(
 		range_lcaos = ModuleBase::Element_Basis_Index::construct_range( lcaos );
 	this->index_lcaos = ModuleBase::Element_Basis_Index::construct_index( range_lcaos );
 
-	const ModuleBase::Element_Basis_Index::Range
-		range_abfs = ModuleBase::Element_Basis_Index::construct_range( abfs );
-	this->index_abfs = ModuleBase::Element_Basis_Index::construct_index( range_abfs, abfs_old_to_new );
+    this->set_abfs_index(this->abfs, abfs_old_to_new);
 
 	this->m_abfs_abfs.MGT = this->m_abfslcaos_lcaos.MGT = MGT;
     this->m_abfs_abfs.init(
@@ -107,12 +117,21 @@ auto LRI_CV<Tdata>::cal_datas(
 	ModuleBase::TITLE("LRI_CV","cal_datas");
 	ModuleBase::timer::tick("LRI_CV", "cal_datas");
 
+	// One task per neighbor. With "sum_images" one task adds up all images of
+	// an atom pair in the order of their cells and stores the sum for cell 0.
+	const bool sum_images = flags.count("sum_images") && flags.at("sum_images");
+	std::map<TAC, std::set<TC>> cells;
+	for (const TAC& neighbor: list_A1)
+	{
+		cells[sum_images ? TAC{neighbor.first, TC{}} : neighbor].insert(neighbor.second);
+	}
+	const std::vector<std::pair<TAC, std::set<TC>>> neighbors(cells.begin(), cells.end());
+
 			std::map<TA,std::map<TAC,Tresult>> Datas;
             auto cal_one = [&](const size_t i0, const size_t i1)
             {
                 const TA iat0 = list_A0[i0];
-                const TA iat1 = list_A1[i1].first;
-                const TC& cell1 = list_A1[i1].second;
+                const TA iat1 = neighbors[i1].first.first;
                 const int it0 = ucell.iat2it[iat0];
                 const int ia0 = ucell.iat2ia[iat0];
                 const int it1 = ucell.iat2it[iat1];
@@ -120,19 +139,28 @@ auto LRI_CV<Tdata>::cal_datas(
                 const ModuleBase::Vector3<double> tau0 = ucell.atoms[it0].tau[ia0];
                 const ModuleBase::Vector3<double> tau1 = ucell.atoms[it1].tau[ia1];
                 const double Rcut = std::min(func_cal_Rcut(it0, it1), func_cal_Rcut(it1, it0));
-                const Abfs::Vector3_Order<double> R_delta
-                    = -tau0 + tau1 + (RI_Util::array3_to_Vector3(cell1) * ucell.latvec);
-                if (R_delta.norm() * ucell.lat0 < Rcut)
+                Tresult Data;
+                bool in_range = false;
+                for (const TC& cell1: neighbors[i1].second)
                 {
-                    const Tresult Data = func_DPcal_data(it0, it1, R_delta, flags);
+                    const Abfs::Vector3_Order<double> R_delta
+                        = -tau0 + tau1 + (RI_Util::array3_to_Vector3(cell1) * ucell.latvec);
+                    if (R_delta.norm() * ucell.lat0 < Rcut)
+                    {
+                        ExxLriDetail::add_gamma_image(Data, func_DPcal_data(it0, it1, R_delta, flags));
+                        in_range = true;
+                    }
+                }
+                if (in_range)
+                {
 #pragma omp critical(LRI_CV_cal_datas)
-                    Datas[list_A0[i0]][list_A1[i1]] = Data;
+                    Datas[iat0][neighbors[i1].first] = Data;
                 }
             };
 #pragma omp parallel for collapse(2) schedule(dynamic)
             for (size_t i0 = 0; i0 < list_A0.size(); ++i0)
             {
-                for (size_t i1 = 0; i1 < list_A1.size(); ++i1)
+                for (size_t i1 = 0; i1 < neighbors.size(); ++i1)
                 {
                     cal_one(i0, i1);
                 }

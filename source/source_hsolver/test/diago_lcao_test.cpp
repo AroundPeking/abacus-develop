@@ -6,7 +6,11 @@
 #include "string.h"
 
 #include "gtest/gtest.h"
+#include <tuple>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #ifdef __ELPA
 #include "source_hsolver/diago_elpa.h"
 #include "source_hsolver/diago_elpa_native.h"
@@ -167,14 +171,14 @@ class DiagoPrepare
         ModuleBase::MatrixBlock<T> s_mat;
         hmtest.matrix(h_mat, s_mat);
         hsolver::DiagoElpaNative<T> solver(nlocal, nbands, false);
-        solver.diag(h_mat, s_mat, psi, e_solver.data());
-        EXPECT_EQ(hmtest.h_local, h_local);
-        EXPECT_EQ(hmtest.s_local, s_local);
-        // A second solve must not reuse an in-place decomposition of the
-        // private overlap copy or alter the caller's matrix storage.
-        solver.diag(h_mat, s_mat, psi, e_solver.data());
-        EXPECT_EQ(hmtest.h_local, h_local);
-        EXPECT_EQ(hmtest.s_local, s_local);
+        // Neither solve may reuse the private overlap decomposition or
+        // alter the caller's matrix storage.
+        for (int repeat = 0; repeat < 2; ++repeat)
+        {
+            solver.diag(h_mat, s_mat, psi, e_solver.data());
+            EXPECT_EQ(hmtest.h_local, h_local);
+            EXPECT_EQ(hmtest.s_local, s_local);
+        }
     }
 #endif
 
@@ -413,16 +417,38 @@ INSTANTIATE_TEST_SUITE_P(
         DiagoPrepare<std::complex<double>>(0, 0, 32, 0, "scalapack_gvx", "H-KPoints-Si64.dat", "S-KPoints-Si64.dat")));
 
 #ifdef __ELPA
-class DiagoElpaNativeUpperTest : public ::testing::TestWithParam<int>
+// Matrices of the Gamma point, for which the solver uses real arithmetic.
+void drop_imaginary_parts(DiagoPrepare<std::complex<double>>& dp)
+{
+    for (std::vector<std::complex<double>>* matrix: {&dp.h, &dp.s})
+    {
+        for (std::complex<double>& value: *matrix)
+        {
+            value = value.real();
+        }
+    }
+}
+
+class DiagoElpaNativeUpperTest : public ::testing::TestWithParam<std::tuple<int, bool>>
 {
 };
 
 TEST_P(DiagoElpaNativeUpperTest, PreservesInputsAndIgnoresLowerTriangle)
 {
-    DiagoPrepare<std::complex<double>> dp(0, 0, GetParam(), 0, "genelpa",
-                                          "H-KPoints-Si2.dat", "S-KPoints-Si2.dat");
+    DiagoPrepare<std::complex<double>> dp(
+        0, 0, std::get<0>(GetParam()), 0, "genelpa", "H-KPoints-Si2.dat", "S-KPoints-Si2.dat");
     ASSERT_TRUE(dp.produce_HS());
+    if (std::get<1>(GetParam()))
+    {
+        drop_imaginary_parts(dp);
+    }
+#ifdef _OPENMP
+    const int caller_threads = omp_get_max_threads();
+#endif
     dp.diago_native_with_poisoned_lower();
+#ifdef _OPENMP
+    EXPECT_EQ(omp_get_max_threads(), caller_threads);
+#endif
     if (dp.myrank == 0)
     {
         dp.diago_lapack();
@@ -431,7 +457,8 @@ TEST_P(DiagoElpaNativeUpperTest, PreservesInputsAndIgnoresLowerTriangle)
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(BlockSizes, DiagoElpaNativeUpperTest, ::testing::Values(1, 2, 3));
+INSTANTIATE_TEST_SUITE_P(BlockSizes, DiagoElpaNativeUpperTest,
+                         ::testing::Combine(::testing::Values(1, 2, 3), ::testing::Bool()));
 
 TEST(DiagoElpaComplexTest, UsesAuthoritativeUpperTriangle)
 {

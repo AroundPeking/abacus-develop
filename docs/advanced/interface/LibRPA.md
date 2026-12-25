@@ -32,6 +32,28 @@ configuration, possibly combined with time reversal. For an on/off comparison,
 use a common converged density and keep the structure, basis, k mesh and
 numerical thresholds fixed.
 
+## Export-only runs and direct Coulomb matrices
+
+For LCAO runs with `rpa 1` and `out_librpa_reader_version 1`, add
+`rpa_export_only 1` if LibRPA will compute exchange. This skips the extra
+post-SCF exchange energy and density reconstruction. The SCF functional,
+cut Coulomb blocks, RI coefficients and full Coulomb matrices are unchanged.
+Keep the default `rpa_export_only 0` for `rpa_lcao_exx`, `Etot_without_rpa`
+or the `ABACUS_DUMP_EXX_AO` diagnostic.
+
+The direct 2D and 3D methods write `v1_coulomb_full_iq_*_rank*.dat` and
+the method metadata to `rpa_outdir` (default `OUT.librpa/`). Update scripts
+that previously collected these files from the working directory.
+Per-q diagnostic JSON files remain in the working directory. Direct export
+skips the real-space and Gaussian tables used only by the Ewald split.
+
+In an OpenMP build with MKL, allocate `OMP_NUM_THREADS` cores per MPI rank.
+When MKL normally uses one thread, a large standalone Hermitian rank-k
+update can temporarily use the rank's OpenMP thread budget. The change is
+local to the calling thread and is restored after the update. Calls inside
+active OpenMP regions keep the existing MKL setting. Use `OMP_NUM_THREADS=1`
+and `MKL_NUM_THREADS=1` for a single-thread reference.
+
 ## Common symmetry operation block in `stru_out`
 
 The existing physical lattice/position units and spatial `row` convention
@@ -68,8 +90,20 @@ with at least four atoms distribute atom pairs across threads. Independent
 inversions run concurrently when their estimated workspaces fit the parallel
 budget. If OpenMP supplies fewer threads than requested, those threads
 handle all tasks, including when the runtime serializes the region.
-A single q point has only one inversion. Each MPI rank still holds the
-complete reciprocal-space matrices.
+A single q point has only one inversion. For a v1 export at exactly Gamma
+with multiple MPI ranks and a distributed solver, leave
+`out_librpa_abf_overlap` off and `ABACUS_RPA_GAMMA_GPU` unset. Each rank
+sums the translations of its atom pairs directly into real tiles.
+The pseudoinverse and projection stay on a 2D process grid. Each rank
+writes its own atom pairs in the existing complex v1 format. Check for
+`LibRPA distributed Gamma overlap` and the grid dimensions in the log.
+Compare output by block coordinates, since the rank owning a block may
+change. Other paths can still replicate the reciprocal-space matrices.
+
+For a single Gamma point on a 1×1×1 grid with `rpa_export_only 1` and
+`out_ri_cv` disabled, the v1 exporter also folds translated cut Coulomb
+blocks and RI coefficients in batches on their owning ranks. It avoids
+building the large-basis Coulomb table when `out_unshrinked_v` is off.
 
 For many q points, use single-threaded BLAS to avoid oversubscription.
 Use `MKL_NUM_THREADS=1` with MKL or `OPENBLAS_NUM_THREADS=1` with a
@@ -117,3 +151,39 @@ as well as later rows. A successful LibRPA reader/EXX run establishes that the
 files can be consumed; full/reduced-grid RPA or GW equivalence requires a
 separate numerical comparison. This producer check does not change LibRPA's
 archived-input regression workflow.
+
+## Optional AMD GPU projection at Gamma
+
+For large Gamma-only supercells the v1 exporter can compute the auxiliary
+projection on one AMD GPU while the SCF calculation runs on the CPU.
+Build with `-DENABLE_RPA_ELPA_GPU=ON` (default OFF), MPI, LCAO, LibRI,
+an AMD-enabled ELPA, HIP and hipBLAS. This option does not require a
+ROCm build of the rest of ABACUS. Set `ABACUS_RPA_GAMMA_GPU=1` when
+launching the job to request offload. Leave it unset to use the CPU.
+
+Offload requires one MPI rank, one active q point exactly at Gamma and
+real matrices. The CPU path handles other inputs and reduced overlaps
+with an absolute symmetry mismatch above `1e-10`. After offload starts,
+a device or solver failure stops the export. The reduced overlap and
+its eigenvectors must fit on one device together with solver workspace.
+The projection uses panels of at most 512 full-basis columns.
+
+The cutoff remains strictly greater than the largest eigenvalue times
+`shrink_lu_inv_thr`. Solver roundoff can affect eigenvalues close to that
+boundary. The file format, q weight and optional raw diagnostic are
+unchanged. Check the running log for `LibRPA Gamma overlap projected with
+ELPA and hipBLAS` to confirm the backend used.
+
+### Distributed Auxiliary Overlap Inversion (`ABACUS_RPA_OVERLAP_BACKEND`)
+
+The solver uses a real symmetric or complex Hermitian eigensystem
+for each distinct q point. The distributed Gamma path above also keeps
+the input matrices and the projected result distributed.
+
+Set `ABACUS_RPA_OVERLAP_BACKEND` to control backend selection:
+
+- `auto` (default): uses local LAPACK below dimension 256. For larger matrices it selects `ddla_gpu` (when built with `ENABLE_DDLA=ON` and GPUs are available), then `elpa_gpu`, `elpa_cpu`, `ddla_cpu` or `scalapack` according to availability.
+- `ddla_gpu` / `ddla_cpu`: distributed `ddla::pheevd` + `ddla::pgemm`.
+- `elpa_gpu` / `elpa_cpu`: distributed ELPA eigensolver + ScaLAPACK `pdgemm`/`pzgemm`.
+- `scalapack`: distributed ScaLAPACK `pdsyevd`/`pzheevd` + `pdgemm`/`pzgemm`.
+- `lapack`: local per-rank LAPACK fallback.

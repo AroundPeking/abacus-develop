@@ -19,12 +19,37 @@
 class Center2_Orb::Orb11
 {
   public:
+    /// The displacement RB - RA between two atoms with its angular factors.
+    /// The factors do not depend on the radial functions, so one object
+    /// serves all orbital pairs of the two atoms.
+    class Displacement
+    {
+      public:
+        void set(const ModuleBase::Vector3<double>& RA, const ModuleBase::Vector3<double>& RB); // unit: Bohr
+
+      private:
+        friend class Orb11;
+        /// phase * sum_m Gaunt(LA mA, LB mB, l m) * Y_lm, ordered as [l][mA][mB]
+        /// with l = |LA-LB|, |LA-LB|+2, ..., LA+LB.
+        const double* coupling(const int LA, const int LB, const ORB_gaunt_table& gaunt);
+
+        ModuleBase::Vector3<double> delta_R_;
+        double distance_ = 0.0;
+        int lmax_ = -1;
+        std::vector<double> ylm_;
+        std::vector<double> coupling_;
+        std::vector<std::vector<long>> offsets_; // [LA][LB], -1 if not evaluated
+    };
+
     Orb11(const Numerical_Orbital_Lm& nA_in,
           const Numerical_Orbital_Lm& nB_in,
           const ModuleBase::Sph_Bessel_Recursive::D2* psb,
           const ORB_gaunt_table& MGT_in);
 
     void init_radial_table();
+#ifdef __ROCM
+    static void init_radial_batch(const std::vector<Orb11*>& pairs);
+#endif
     void init_radial_table(const std::set<size_t>& radials); // unit: Bohr/MOT.dr
 
     double cal_overlap(const ModuleBase::Vector3<double>& RA,
@@ -37,6 +62,9 @@ class Center2_Orb::Orb11
         const ModuleBase::Vector3<double>& RB, // unit: Bohr
         const int& mA,
         const int& mB) const;
+
+    /// All magnetic components of cal_overlap(), written to values[mA * (2 * LB + 1) + mB].
+    void cal_overlap(Displacement& displacement, double* values) const;
 
   private:
     const Numerical_Orbital_Lm& nA;

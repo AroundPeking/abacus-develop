@@ -482,6 +482,7 @@ struct Input_para
     std::vector<int> out_mat_t = {0, 8};     ///< output T(R) matrix with precision
     bool out_element_info = false;           ///< output information of all elements
     std::vector<int> out_mat_r = {0, 8};     ///< output r(R) matrix with precision
+    double out_mat_sparse_threshold = -1.0;  ///< real-space CSR truncation threshold (< 0: auto)
     int out_wfc_lcao = 0;                    ///< output the wave functions in local basis.
     bool out_dipole = false;                 ///< output the dipole or not
     bool out_efield = false;                 ///< output the efield or not
@@ -491,6 +492,7 @@ struct Input_para
     std::vector<int> cal_symm_repr = {0, 3}; ///< output the symmetry representation matrix
     bool restart_save = false;               ///< restart //Peize Lin add 2020-04-04
     bool rpa = false;                        ///< rpa calculation
+    bool rpa_export_only = false;            ///< skip the post-SCF EXX diagnostic in LibRPA v1 export
     bool rpa_out_vel = false;                ///< whether to output velocity matrix for librpa
     std::string rpa_outdir = "OUT.librpa";   ///< output directory for librpa
     std::vector<int> out_pchg = {};          ///< specify the bands to be calculated for partial charge
@@ -657,6 +659,8 @@ struct Input_para
     double exx_opt_orb_ecut = 0.0;               ///< the cut-off of plane wave expansion for opt ABFs
     double exx_opt_orb_tolerence = 0.0;          ///< the threshold when solving for the zeros of spherical Bessel
                                                  ///< functions for opt ABFs
+    std::string exx_backend = "libri";
+    bool exx_k2r_fft = false;
     bool exx_symmetry_realspace
         = true; ///< whether to reduce the real-space sector in when using symmetry=1 in EXX calculation
     double rpa_ccp_rmesh_times = 10.0; ///< how many times larger the radial mesh required for

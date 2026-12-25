@@ -74,6 +74,10 @@ class cal_r_overlap_R
     void initialize_orb_table(const UnitCell& ucell, const LCAO_Orbitals& orb);
     void construct_orbs_and_orb_r(const UnitCell& ucell, const LCAO_Orbitals& orb);
     void construct_orbs_and_nonlocal_and_orb_r(const UnitCell& ucell, const LCAO_Orbitals& orb);
+    /// The local position matrix elements above the threshold between cell 0 and the cell at R_car, as [x, y, z][row][column].
+    void cal_psi_r_psi_sparse(const UnitCell& ucell,
+                              const ModuleBase::Vector3<double>& R_car,
+                              std::map<size_t, std::map<size_t, double>> (&sparse)[3]) const;
 
     std::vector<int> iw2ia;
     std::vector<int> iw2iL;

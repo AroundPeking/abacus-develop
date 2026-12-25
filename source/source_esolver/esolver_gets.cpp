@@ -191,14 +191,21 @@ void ESolver_GetS::runner(BaseCell& basecell, const int istep)
         }
     }
 
+    const double csr_sparse_threshold = ModuleIO::resolve_csr_sparse_threshold(
+        this->inp_->out_mat_sparse_threshold,
+        this->inp_->rpa,
+        this->inp_->out_hsr[1],
+        this->inp_->out_mat_r[1]);
+
     const std::string fn = PARAM.globalv.global_out_dir + "sr_nao.csr";
 
     auto* hamilt_ptr = static_cast<hamilt::Hamilt<std::complex<double>>*>(this->p_hamilt);
-    ModuleIO::output_SR(pv, gd, hamilt_ptr, fn);
+    ModuleIO::output_SR(pv, gd, hamilt_ptr, fn, false, csr_sparse_threshold);
 
     if (this->inp_->out_mat_r[0])
     {
         cal_r_overlap_R r_matrix;
+        r_matrix.sparse_threshold = csr_sparse_threshold;
         r_matrix.init(ucell, pv, orb_);
         r_matrix.out_rR(ucell, gd, istep, this->inp_->out_mat_r[1]);
     }
@@ -216,7 +223,7 @@ void ESolver_GetS::runner(BaseCell& basecell, const int istep)
                              orb_,
                              kv,
                              false,
-                             1e-10,
+                             csr_sparse_threshold,
                              this->inp_->out_mat_ds[1]);
     }
 

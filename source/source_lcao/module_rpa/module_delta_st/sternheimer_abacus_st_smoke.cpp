@@ -41,7 +41,6 @@
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_weak_q_dispatch.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_weak_q_reference.h"
 #include <fftw3.h>
-#include <mkl.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -1941,7 +1940,7 @@ std::vector<SternheimerDeltaGridFunction> build_lcao_grid_functions_from_coeffic
         const int ny_nz = grid.ny * grid.nz;
 #pragma omp parallel
         {
-            mkl_set_num_threads_local(1);
+            sternheimer_weak_q_detail::InnerThreadsGuard inner_threads(1);
             std::vector<int> active_local;
             std::vector<ModuleGint::Vec3d> active_coords;
             std::vector<double> active_vals;
@@ -1994,9 +1993,9 @@ std::vector<SternheimerDeltaGridFunction> build_lcao_grid_functions_from_coeffic
                         sampler.set_phi(active_coords, K, active_vals.data());
                         buf_re.resize(static_cast<std::size_t>(M) * nstates);
                         buf_im.resize(static_cast<std::size_t>(M) * nstates);
-                        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K,
+                        BlasConnector::gemm('N', 'N', M, N, K,
                                     1.0, active_vals.data(), K, fi.C_re.data(), N, 0.0, buf_re.data(), N);
-                        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K,
+                        BlasConnector::gemm('N', 'N', M, N, K,
                                     1.0, active_vals.data(), K, fi.C_im.data(), N, 0.0, buf_im.data(), N);
                         for (std::size_t s = 0; s != nstates; ++s)
                         {
@@ -2012,7 +2011,6 @@ std::vector<SternheimerDeltaGridFunction> build_lcao_grid_functions_from_coeffic
                     }
                 }
             }
-            mkl_set_num_threads_local(0);
         }
         return functions;
     }
@@ -5584,11 +5582,11 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                 }
                 std::vector<std::complex<double>> G_mat(nc * nc, std::complex<double>(0.0, 0.0));
                 const std::complex<double> z_one(1.0, 0.0), z_zero(0.0, 0.0);
-                cblas_zgemm(CblasRowMajor, CblasNoTrans, CblasConjTrans,
+                BlasConnector::gemm('N', 'C',
                             num_channels, num_channels, static_cast<int>(ng_grid),
-                            &z_one, V_mat.data(), static_cast<int>(ng_grid),
+                            z_one, V_mat.data(), static_cast<int>(ng_grid),
                             V_mat.data(), static_cast<int>(ng_grid),
-                            &z_zero, G_mat.data(), num_channels);
+                            z_zero, G_mat.data(), num_channels);
                 V_mat.clear();
                 V_mat.shrink_to_fit();
                 double G_frob2 = 0.0;
@@ -5693,16 +5691,16 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
 
                         // Runtime self-check: || U * G_in * U^H - G ||_F / ||G||_F < 1e-4
                         const auto& G_in = trs ? G_conj : G_mat;
-                        cblas_zgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                        BlasConnector::gemm('N', 'N',
                                     num_channels, num_channels, num_channels,
-                                    &z_one, U_buf.data(), num_channels,
+                                    z_one, U_buf.data(), num_channels,
                                     G_in.data(), num_channels,
-                                    &z_zero, T_buf.data(), num_channels);
-                        cblas_zgemm(CblasRowMajor, CblasNoTrans, CblasConjTrans,
+                                    z_zero, T_buf.data(), num_channels);
+                        BlasConnector::gemm('N', 'C',
                                     num_channels, num_channels, num_channels,
-                                    &z_one, T_buf.data(), num_channels,
+                                    z_one, T_buf.data(), num_channels,
                                     U_buf.data(), num_channels,
-                                    &z_zero, G_rot.data(), num_channels);
+                                    z_zero, G_rot.data(), num_channels);
                         double d2 = 0.0;
                         for (std::size_t idx = 0; idx < nc * nc; ++idx) d2 += std::norm(G_rot[idx] - G_mat[idx]);
                         const double rel_err = (G_norm > 0.0) ? (std::sqrt(d2) / G_norm) : 0.0;
@@ -5858,16 +5856,16 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                 for (const auto& op : fe_lg_ops)
                 {
                     const auto& X_in = op.trs ? X_conj : X_raw;
-                    cblas_zgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                    BlasConnector::gemm('N', 'N',
                                 num_channels, num_channels, num_channels,
-                                &z_one, op.U.data(), num_channels,
+                                z_one, op.U.data(), num_channels,
                                 X_in.data(), num_channels,
-                                &z_zero, X_tmp.data(), num_channels);
-                    cblas_zgemm(CblasRowMajor, CblasNoTrans, CblasConjTrans,
+                                z_zero, X_tmp.data(), num_channels);
+                    BlasConnector::gemm('N', 'C',
                                 num_channels, num_channels, num_channels,
-                                &z_inv_g, X_tmp.data(), num_channels,
+                                z_inv_g, X_tmp.data(), num_channels,
                                 op.U.data(), num_channels,
-                                &z_one, X_sym.data(), num_channels);
+                                z_one, X_sym.data(), num_channels);
                 }
                 for (std::size_t idx = 0; idx < nc_sym * nc_sym; ++idx)
                 {

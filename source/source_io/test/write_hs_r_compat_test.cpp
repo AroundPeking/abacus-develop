@@ -20,6 +20,7 @@
 #include <complex>
 #include <cstdio>
 #include <fstream>
+#include <iomanip>
 #include <map>
 #include <set>
 #include <sstream>
@@ -1087,6 +1088,165 @@ TEST(WriteHsRCompatibility, RRSparseBinaryFinalizerKeepsHeaderAndPayloadOrder)
 
     std::remove(payload_filename.c_str());
     std::remove(output_filename.c_str());
+}
+
+TEST(WriteHsRCompatibility, ResolveCsrSparseThresholdAutoAndOverridePolicy)
+{
+    EXPECT_DOUBLE_EQ(ModuleIO::resolve_csr_sparse_threshold(-1.0, false, 8, 8), 1e-10);
+    EXPECT_DOUBLE_EQ(ModuleIO::resolve_csr_sparse_threshold(-1.0, true, 8, 8), 1e-12);
+    EXPECT_DOUBLE_EQ(ModuleIO::resolve_csr_sparse_threshold(-1.0, false, 12, 8), 1e-12);
+    EXPECT_DOUBLE_EQ(ModuleIO::resolve_csr_sparse_threshold(-1.0, false, 16, 8), 1e-12);
+    EXPECT_DOUBLE_EQ(ModuleIO::resolve_csr_sparse_threshold(-1.0, false, 8, 12), 1e-12);
+    EXPECT_DOUBLE_EQ(ModuleIO::resolve_csr_sparse_threshold(1e-14, false, 8, 8), 1e-14);
+    EXPECT_DOUBLE_EQ(ModuleIO::resolve_csr_sparse_threshold(0.0, true, 16, 16), 0.0);
+    EXPECT_DOUBLE_EQ(ModuleIO::resolve_csr_sparse_threshold(1e-10, true, 16, 16), 1e-10);
+}
+
+TEST(WriteHsRCompatibility, HContainerExplicitThresholdRetainsSubLegacyEntries)
+{
+#ifdef __MPI
+    int mpi_rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
+    if (mpi_rank != 0)
+    {
+        return;
+    }
+#endif
+    const std::string csr_legacy = "write_hs_r_threshold_legacy.csr";
+    const std::string csr_tight = "write_hs_r_threshold_tight.csr";
+    const std::string bin_legacy = "write_hs_r_threshold_legacy.dat";
+    const std::string bin_tight = "write_hs_r_threshold_tight.dat";
+    std::remove(csr_legacy.c_str());
+    std::remove(csr_tight.c_str());
+    std::remove(bin_legacy.c_str());
+    std::remove(bin_tight.c_str());
+
+    UnitCell ucell;
+    init_unitcell(ucell);
+    Parallel_Orbitals pv;
+    init_serial_orbitals(pv);
+    hamilt::HContainer<double> matrix(&pv);
+    double values[4] = {1.0, 5e-12, 0.0, 2.0};
+    fill_matrix(matrix, pv, values);
+
+    ModuleIO::write_hcontainer_csr(csr_legacy, &ucell, 16, &matrix, 0, 0, 1, "H", "");
+    ModuleIO::write_hcontainer_csr(csr_tight, &ucell, 16, &matrix, 0, 0, 1, "H", "", 1e-12);
+
+    const std::string legacy_output = read_file(csr_legacy);
+    const std::string tight_output = read_file(csr_tight);
+    std::ostringstream expected_entry;
+    expected_entry << std::scientific << std::setprecision(16) << values[1];
+    EXPECT_THAT(legacy_output, testing::HasSubstr(" 0 0 0 2\n"));
+    EXPECT_THAT(legacy_output, testing::Not(testing::HasSubstr(expected_entry.str())));
+    EXPECT_THAT(tight_output, testing::HasSubstr(" 0 0 0 3\n"));
+    EXPECT_THAT(tight_output, testing::HasSubstr(expected_entry.str()));
+
+    ModuleIO::write_hcontainer_csr_binary(bin_legacy, &matrix, 0, false);
+    ModuleIO::write_hcontainer_csr_binary(bin_tight, &matrix, 0, false, 1e-12);
+
+    std::ifstream ifs_legacy(bin_legacy.c_str(), std::ios::binary);
+    ASSERT_TRUE(ifs_legacy.is_open());
+    const NativeDoubleRecord rec_legacy = read_native_double_record(ifs_legacy);
+    ASSERT_EQ(rec_legacy.blocks.size(), 1);
+    EXPECT_THAT(rec_legacy.blocks[0].values, testing::ElementsAre(1.0, 2.0));
+    EXPECT_THAT(rec_legacy.blocks[0].columns, testing::ElementsAre(0, 1));
+
+    std::ifstream ifs_tight(bin_tight.c_str(), std::ios::binary);
+    ASSERT_TRUE(ifs_tight.is_open());
+    const NativeDoubleRecord rec_tight = read_native_double_record(ifs_tight);
+    ASSERT_EQ(rec_tight.blocks.size(), 1);
+    EXPECT_THAT(rec_tight.blocks[0].values, testing::ElementsAre(1.0, 5e-12, 2.0));
+    EXPECT_THAT(rec_tight.blocks[0].columns, testing::ElementsAre(0, 1, 1));
+
+    std::remove(csr_legacy.c_str());
+    std::remove(csr_tight.c_str());
+    std::remove(bin_legacy.c_str());
+    std::remove(bin_tight.c_str());
+}
+
+TEST(WriteHsRCompatibility, HContainerBinaryHsrExplicitThresholdRetainsSubLegacyEntries)
+{
+#ifndef __MPI
+    GTEST_SKIP() << "MPI support is required.";
+#else
+    int mpi_size = 0;
+    int mpi_rank = 0;
+    MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
+    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
+    if (mpi_size != 2)
+    {
+        GTEST_SKIP() << "This test requires exactly two MPI ranks.";
+    }
+
+    const std::string hr_filename = "hrs1_nao.dat";
+    const std::string sr_filename = "sr_nao.dat";
+    if (mpi_rank == 0)
+    {
+        std::remove(hr_filename.c_str());
+        std::remove(sr_filename.c_str());
+    }
+    MPI_Barrier(MPI_COMM_WORLD);
+
+    UnitCell ucell;
+    ucell.ntype = 1;
+    ucell.nat = 1;
+    ucell.atoms = new Atom[1];
+    ucell.set_atom_flag = true;
+    ucell.atoms[0].na = 1;
+    ucell.atoms[0].nw = 2;
+    ucell.iat2it = new int[1];
+    ucell.iat2it[0] = 0;
+    ucell.set_iat2iwt(1);
+    const int* iat2iwt = ucell.get_iat2iwt();
+    Parallel_Orbitals serial_pv;
+    serial_pv.set_serial(2, 2);
+    serial_pv.set_atomic_trace(iat2iwt, 1, 2);
+    Parallel_Orbitals parallel_pv;
+    ASSERT_EQ(parallel_pv.init(2, 2, 1, MPI_COMM_WORLD), 0);
+    parallel_pv.set_atomic_trace(iat2iwt, 1, 2);
+
+    hamilt::HContainer<double> hr_serial(ucell, &serial_pv);
+    hamilt::HContainer<double> sr_serial(ucell, &serial_pv);
+    double hr_values[4] = {1.0, 5e-12, 0.0, 2.0};
+    double sr_values[4] = {1.0, 0.0, 2e-12, 1.0};
+    if (mpi_rank == 0)
+    {
+        std::copy(hr_values, hr_values + 4, hr_serial.get_atom_pair(0).get_pointer(0));
+        std::copy(sr_values, sr_values + 4, sr_serial.get_atom_pair(0).get_pointer(0));
+    }
+
+    hamilt::HContainer<double> hr_parallel(ucell, &parallel_pv);
+    hamilt::HContainer<double> sr_parallel(ucell, &parallel_pv);
+    hamilt::transferSerial2Parallels(hr_serial, &hr_parallel, 0);
+    hamilt::transferSerial2Parallels(sr_serial, &sr_parallel, 0);
+
+    init_sparse_output_globals();
+    std::vector<hamilt::HContainer<double>*> hr_vec(1, &hr_parallel);
+    ModuleIO::write_hsr(
+        hr_vec, &sr_parallel, &ucell, 2, 16, parallel_pv, true, true, iat2iwt, 1, 0, 1e-12);
+    MPI_Barrier(MPI_COMM_WORLD);
+
+    if (mpi_rank == 0)
+    {
+        std::ifstream hr_stream(hr_filename.c_str(), std::ios::binary);
+        ASSERT_TRUE(hr_stream.is_open());
+        const NativeDoubleRecord hr_record = read_native_double_record(hr_stream);
+        ASSERT_EQ(hr_record.blocks.size(), 1);
+        EXPECT_THAT(hr_record.blocks[0].values, testing::ElementsAre(1.0, 5e-12, 2.0));
+
+        std::ifstream sr_stream(sr_filename.c_str(), std::ios::binary);
+        ASSERT_TRUE(sr_stream.is_open());
+        const NativeDoubleRecord sr_record = read_native_double_record(sr_stream);
+        ASSERT_EQ(sr_record.blocks.size(), 1);
+        EXPECT_THAT(sr_record.blocks[0].values, testing::ElementsAre(1.0, 2e-12, 1.0));
+
+        std::remove(hr_filename.c_str());
+        std::remove(sr_filename.c_str());
+    }
+    delete[] ucell.atoms;
+    ucell.atoms = nullptr;
+    ucell.set_atom_flag = false;
+#endif
 }
 
 TEST(WriteHsRCompatibility, HeaderStyleSamplesRemainDistinct)

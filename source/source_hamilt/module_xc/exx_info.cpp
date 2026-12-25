@@ -223,6 +223,12 @@ bool init_exx_info(Exx_Info& exx_info, const Input_para& inp)
             { exx_info.info_lip.lambda = std::stod(inp.exx_fock_lambda[0]); }
 
         exx_info.info_ri.real_number = std::stoi(inp.exx_real_number);
+        // RPA output on top of a semilocal functional only needs the real C and V.
+        if (exx_info.info_global.cal_exx && inp.basis_type == "lcao" && inp.nspin == 4
+            && exx_info.info_ri.real_number)
+        {
+            throw std::invalid_argument("nspin=4 (SOC or noncollinear) EXX requires exx_real_number=0");
+        }
         exx_info.info_ri.pca_threshold = inp.exx_pca_threshold;
         exx_info.info_ri.abfs_mode = inp.exx_abfs_mode;
         exx_info.info_ri.otf_eps_cut = inp.exx_otf_eps_cut;
@@ -254,6 +260,8 @@ bool init_exx_info(Exx_Info& exx_info, const Input_para& inp)
         exx_info.info_ri.ewald_tail_guard_cells = inp.exx_ewald_tail_guard_cells;
         exx_info.info_ri.ewald_tail_max_expansions = inp.exx_ewald_tail_max_expansions;
         exx_info.info_ri.ewald_dimension = inp.exx_ewald_dimension;
+        exx_info.info_ri.exx_backend = inp.exx_backend;
+        exx_info.info_ri.exx_k2r_fft = inp.exx_k2r_fft;
         exx_info.info_ri.exx_symmetry_realspace = inp.exx_symmetry_realspace;
         exx_info.info_ri.Cs_inv_thr = inp.exx_cs_inv_thr;
         exx_info.info_ri.shrink_abfs_pca_thr = inp.shrink_abfs_pca_thr;

@@ -12,6 +12,9 @@
 #include "source_basis/module_ao/orb_atomic_lm.h"
 #include "source_base/matrix.h"
 #include <RI/physics/Exx.h>
+#ifdef __GDLA
+#include "gdla_exchange.h"
+#endif
 
 #include <vector>
 #include <array>
@@ -103,6 +106,13 @@ public:
 		const K_Vectors &kv_in,
 		const LCAO_Orbitals& orb,
 		const std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>>& abfs_in);
+    enum class CoulombSetup { RealSpace, DirectReciprocal };
+    void init_with_abfs(const MPI_Comm& mpi_comm_in,
+                        const UnitCell& ucell,
+                        const K_Vectors& kv_in,
+                        const LCAO_Orbitals& orb,
+                        const std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>>& abfs_in,
+                        CoulombSetup setup);
     void init_spencer(const MPI_Comm& mpi_comm_in,
                       const UnitCell& ucell,
                       const K_Vectors& kv_in,
@@ -176,6 +186,11 @@ private:
 	std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>> abfs;
 	std::map<Conv_Coulomb_Pot_K::Coulomb_Method, Exx_Obj<Tdata>> exx_objs;
 	RI::Exx<TA,Tcell,Ndim,Tdata> exx_lri;
+#ifdef __GDLA
+    std::shared_ptr<GdlaExchange<Tdata>> gdla_;
+    void gdla_contract(const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& density,
+                       const std::string& suffix);
+#endif
 	std::map<Conv_Coulomb_Pot_K::Coulomb_Method,
         std::pair<bool,
             std::map<Conv_Coulomb_Pot_K::Coulomb_Type,
@@ -186,6 +201,15 @@ private:
 
 	void post_process_Hexx( std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> &Hexxs_io ) const;
 	double post_process_Eexx(const double& Eexx_in) const;
+
+	struct AfmSpinFlipState
+	{
+		bool valid = false;
+		std::vector<int> perm;
+		std::vector<std::array<int, 3>> shift_d;
+		std::array<double, 3> phase_shift{{0.0, 0.0, 0.0}};
+	};
+	AfmSpinFlipState afm_spin_flip_;
 
 	friend class RPA_LRI<double, Tdata>;
 	friend class RPA_LRI<std::complex<double>, Tdata>;

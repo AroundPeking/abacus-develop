@@ -10,6 +10,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#if defined(__MKL) && defined(_OPENMP)
+#include <mkl_service.h>
+#include <omp.h>
+#endif
 
 namespace
 {
@@ -127,6 +131,41 @@ int main()
         require(non_gamma.hermitian_residual < 1.0e-12,
                 "non-Gamma 3D matrix is not Hermitian");
         require_positive_quadratic_forms(non_gamma.matrix);
+
+#if defined(__MKL) && defined(_OPENMP)
+        // Repeat the analytic two-function example to exercise a large HERK
+        // with single-threaded inner BLAS and a multi-thread OpenMP budget.
+        const int previous_omp = omp_get_max_threads();
+        const int previous_mkl = mkl_set_num_threads_local(1);
+        omp_set_num_threads(2);
+        auto basis = two_function_basis;
+        for (std::size_t i = 2; i < 256; ++i)
+        {
+            auto function = two_function_basis[i % 2];
+            function.global_index = i;
+            basis.push_back(function);
+        }
+        std::vector<Direct2dCoulomb::ReciprocalPoint> points;
+        const int copies = 2048;
+        for (int i = 0; i < copies; ++i)
+        {
+            points.insert(points.end(), non_gamma_points.begin(), non_gamma_points.end());
+        }
+        const auto large = Direct2dCoulomb::build_coulomb_matrix(basis, points, omega, 1.0, 0.0, false);
+        require(mkl_get_max_threads() == 1, "direct Coulomb changed the caller's MKL thread budget");
+        mkl_set_num_threads_local(previous_mkl);
+        omp_set_num_threads(previous_omp);
+        for (std::size_t i = 0; i < basis.size(); ++i)
+        {
+            for (std::size_t j = 0; j < basis.size(); ++j)
+            {
+                const auto value = large.matrix(i, j) / static_cast<double>(copies);
+                const auto reference = non_gamma.matrix(i % 2, j % 2);
+                require(std::abs(value - reference) < 1e-10 * (1.0 + std::abs(reference)),
+                        "threaded Coulomb matrix disagrees with the small reference");
+            }
+        }
+#endif
 
         Direct2dCoulomb::MethodMetadata3D metadata;
         metadata.method = "direct_reciprocal";

@@ -12,7 +12,53 @@ In ABACUS, we provide the option to use GPU devices to accelerate performance. T
 
 - **Parallel strategy**: K point parallel.
 
-Unlike PW basis, only the grid integration module (module_gint) and the diagonalization of the Hamiltonian matrix (source_hsolver) have been implemented with GPU acceleration under LCAO basis.
+CUDA LCAO supports grid integration and diagonalization. Optional backends
+also support batched multi-k solves, Fourier folding, density construction
+and periodic HSE exchange.
+
+## Batched multi-k LCAO with LibDDLA
+
+For a complex multi-k SCF calculation, use a CUDA build of LibDDLA with the
+batched POTRF, Hermitian completion, TRSM and EVD APIs. Check for these
+functions in the installed headers and library, since some earlier 0.0.7
+builds predate them. Configure ABACUS with the following options in addition
+to the usual MPI, OpenMP and LCAO dependencies.
+
+```sh
+-DUSE_CUDA=ON -DENABLE_ELPA=ON -DENABLE_DDLA=ON -DENABLE_DDLA_K_BATCH=ON
+```
+
+Use one MPI process per GPU. Set `device gpu`, `ks_solver elpa` and
+`kpar` equal to the number of MPI processes (at least two). This selects
+the temporary k-point pools. The separate `ks_solver ddla` option uses
+the distributed single-matrix solver with one pool.
+
+```sh
+export ABACUS_K_BATCH=ddla
+export ABACUS_K_WIDTH=32
+export ABACUS_GPU_FOLD=1
+```
+
+Each process solves up to 32 independent complex generalized problems
+in one batch. Widths 1 to 32 are supported. Use spin mode 1 or 4, order at
+most 1024 and enough k points for at least one pool to have two problems and
+all pools to have work. Other layouts use
+the standard solver. Check for `K batch solver=ddla` on each process.
+When the overlap is unchanged the solver reuses its Cholesky factor.
+It returns only the requested bands. Set `ABACUS_K_CHECK=1` in a separate
+validation run to check the generalized residual and S orthogonality.
+
+`ABACUS_GPU_FOLD=1` enables panel folding of H and S and the GPU density
+matrix paths. On ROCm it takes precedence over `ABACUS_HIP_FOLD`. The
+first k point is checked against the ordinary Hamiltonian construction.
+To isolate solver performance, compare with folding disabled. To run
+the ordinary ELPA baseline, disable folding and set `ABACUS_K_BATCH=off`.
+
+For energy-only HSE SCF, independently enable `ENABLE_LIBRI` and
+`ENABLE_GDLA`, use a matching CUDA LibGDLA, and set `exx_backend gdla_gpu`.
+Use NCCL for device communication on systems without a verified GPU-aware
+MPI path. Check for `HSE exchange backend gdla_gpu compact_gpu=1` and
+verify the final exchange loop converges.
 
 ## Required hardware/software
 

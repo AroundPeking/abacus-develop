@@ -198,19 +198,35 @@ namespace ModuleSymmetry
             }
         }
 
+        // Each irreducible block fills its own star of full blocks, so the blocks are rotated in
+        // parallel and inserted afterwards in the original order. Per block the arithmetic is
+        // unchanged. The rotation matrix cache is filled before the parallel region.
+        std::vector<TapR> items;
         for (auto& k1 : ir_keys)
         {
-            const int& irap1 = k1.first;
             for (auto& a2R : k1.second)
             {
-                const int& irap2 = a2R.first;
-                const TC& irR = a2R.second;
-                const TapR irapR = { { irap1, irap2 }, irR };
+                const TapR irapR = { { k1.first, a2R.first }, a2R.second };
                 if (this->irs_.sector_stars_.find(irapR) == this->irs_.sector_stars_.end())
                 {
-                    std::cout << "Warning: not found: irreducible atom pair =(" << irap1 << "," << irap2 << "), irR=(" << irR[0] << "," << irR[1] << "," << irR[2] << ")\n";
+                    std::cout << "Warning: not found: irreducible atom pair =(" << k1.first << "," << a2R.first << "), irR=(" << a2R.second[0] << "," << a2R.second[1] << "," << a2R.second[2] << ")\n";
                     continue;
                 }
+                items.push_back(irapR);
+            }
+        }
+        if (!this->rotmat_Slm_.empty() && !this->rotmat_Slm_[0].empty()) { this->get_rotmat_Slm_tensor(0, 0); }
+        using Restored = std::pair<TapR, std::array<RI::Tensor<Tdata>, 4>>;
+        std::vector<std::vector<Restored>> restored(items.size());
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+        for (long item = 0; item < static_cast<long>(items.size()); ++item)
+        {
+                const TapR& irapR = items[item];
+                const int irap1 = irapR.first.first;
+                const int irap2 = irapR.first.second;
+                const TC& irR = irapR.second;
                 const Atom& a1 = atoms[st.iat2it[irap1]];
                 const Atom& a2 = atoms[st.iat2it[irap2]];
                 // gather the 4 irreducible spin-channel blocks (zero-filled when absent)
@@ -230,9 +246,6 @@ namespace ModuleSymmetry
                 {
                     const int& isym = isym_apR.first;
                     const TapR& apR = isym_apR.second;
-                    const int& ap1 = apR.first.first;
-                    const int& ap2 = apR.first.second;
-                    const TC& R = apR.second;
                     // step 1: orbital rotation of each spin channel independently
                     std::array<RI::Tensor<Tdata>, 4> G;
                     for (int is = 0;is < 4;++is) { G[is] = this->rotate_atompair_serial(Hir[is], isym, a1, a2, mode); }
@@ -280,8 +293,15 @@ namespace ModuleSymmetry
                             Hout_ch[is] = t;
                         }
                     }
-                    for (int is = 0;is < 4;++is) { HR_full[is][ap1][{ap2, R}] = Hout_ch[is]; }
+                    restored[item].emplace_back(apR, std::move(Hout_ch));
                 }
+        }
+        for (auto& star : restored)
+        {
+            for (auto& block : star)
+            {
+                const TapR& apR = block.first;
+                for (int is = 0;is < 4;++is) { HR_full[is][apR.first.first][{apR.first.second, apR.second}] = std::move(block.second[is]); }
             }
         }
         ModuleBase::timer::end("Symmetry_rotation", "restore_HR_nspin4");

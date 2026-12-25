@@ -2,7 +2,10 @@
 
 #include "source_io/module_restart/restart_exx_csr.h"
 
+#include <fstream>
 #include <map>
+#include <string>
+#include <vector>
 
 namespace
 {
@@ -47,4 +50,17 @@ TEST(RestartExxCsr, CalculateRITensorSparseDropsBelowThresholdEntries)
     EXPECT_EQ(block.at(1).count(0), 0);
     EXPECT_EQ(block.at(1).count(1), 1);
     EXPECT_EQ(block.at(1).at(1), -2.0);
+}
+
+/// A real reader must name exx_real_number when the file holds complex values.
+TEST(RestartExxCsr, RealReaderRejectsComplexFile)
+{
+    const std::string name = testing::TempDir() + "HexxR_complex";
+    std::ofstream(name + "_0.csr") << "Ionic_Step 1\n (1.0,0.0) (2.0,0.0)\n";
+    std::vector<std::map<int, std::map<ModuleIO::TAC, RI::Tensor<double>>>> Hexxs;
+    UnitCell ucell;
+    testing::internal::CaptureStdout();
+    EXPECT_EXIT(ModuleIO::read_Hexxs_csr(name, ucell, 1, 2, Hexxs), ::testing::ExitedWithCode(1), "");
+    const std::string output = testing::internal::GetCapturedStdout();
+    EXPECT_NE(output.find("set exx_real_number 0"), std::string::npos) << output;
 }

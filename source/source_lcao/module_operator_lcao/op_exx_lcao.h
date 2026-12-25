@@ -14,6 +14,8 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -75,6 +77,7 @@ class OperatorEXX<OperatorLCAO<TK, TR>> : public OperatorLCAO<TK, TR>
     // the main LCAO path uses contributeHR().
     virtual void contributeHk(int ik) override;
     virtual void contributeHR() override;
+    virtual const HContainer<TR>* separate_hR(int* version) const override;
 
     template <typename Tdata>
     void cal_dH(const int ispin,
@@ -113,6 +116,13 @@ class OperatorEXX<OperatorLCAO<TK, TR>> : public OperatorLCAO<TK, TR>
     // if k points has no shift, use cell_nearest to reduce the memory cost
     RI::Cell_Nearest<int, int, 3, double, 3> cell_nearest;
     bool use_cell_nearest = true;
+
+    /// Exact exchange on the Born-von Karman cells, kept out of the shared H(R) when only H(k)
+    /// needs it (separate_exx_hr): refilled when Hexxs change, folded into H(k) by contributeHk.
+    std::unique_ptr<HContainer<TR>> hR_exx;
+    int hR_exx_version = -1; // Hexxs version held in hR_exx; -1 while exact exchange is not added
+    std::map<int, std::vector<TK>> hk_exx; // H(k) of hR_exx by k point, at most the size of hR_exx
+    void add_separate_hk(const int ik);
 
     /// @brief Hexxk for all k-points, only for the 1st scf loop ofrestart load
     std::vector<std::vector<double>> Hexxd_k_load;

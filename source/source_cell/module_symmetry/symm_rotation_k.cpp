@@ -1,6 +1,10 @@
 #include "symm_rotation_k.h"
 #include "source_base/constants.h"
+#include <algorithm>
+#include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include "source_base/parallel_reduce.h"
 #include "source_base/parallel_global.h"
 #include "source_base/module_external/scalapack_connector.h"
@@ -61,6 +65,7 @@ namespace ModuleSymmetry
         // 2. calculate the rotation matrix in AO-representation for each ibz_kpoint and symmetry operation: M(k, isym)
         int nks_ibz = kv.kstars.size(); // kv.nks = 2 * kv.nks_ibz when nspin=2
         this->Ms_.assign(nks_ibz, {});
+        this->Ms_sparse_.clear();
         this->little_groups_.assign(nks_ibz, {});
 
         // (k-point pools, KPAR>1) kv.kvec_d only holds the k-points owned by this pool, so
@@ -123,6 +128,14 @@ namespace ModuleSymmetry
         const std::vector<std::vector<std::complex<double>>>& dm_k_ibz, const Parallel_2D& pv)const
     {
         ModuleBase::TITLE("Symmetry_rotation_k", "restore_dm");
+        // The sparse path holds two full nbasis x nbasis matrices on every process; keep the
+        // distributed dense products for large bases or when asked for.
+        const char* mode = std::getenv("ABACUS_RESTORE_DM");
+        const double full_bytes = 16.0 * pv.get_global_row_size() * pv.get_global_row_size();
+        if (!(mode && std::strcmp(mode, "dense") == 0) && full_bytes <= 256.0 * 1024 * 1024)
+        {
+            return this->restore_dm_sparse(kv, dm_k_ibz, pv);
+        }
         ModuleBase::timer::start("Symmetry_rotation_k", "restore_dm");
         std::vector<std::vector<std::complex<double>>> dm_k_full;
         int nspin0 = this->nspin_ == 2 ? 2 : 1;
@@ -213,6 +226,196 @@ namespace ModuleSymmetry
         ModuleBase::timer::end("Symmetry_rotation_k", "restore_dm");
         return dm_k_full;
     }
+    const Symmetry_rotation_k::SparseColumns& Symmetry_rotation_k::sparse_M(const int ik_ibz, const int isym,
+        const Parallel_2D& pv) const
+    {
+        if (this->Ms_sparse_.size() != this->Ms_.size()) { this->Ms_sparse_.assign(this->Ms_.size(), {}); }
+        const auto found = this->Ms_sparse_[ik_ibz].find(isym);
+        if (found != this->Ms_sparse_[ik_ibz].end()) { return found->second; }
+
+        const std::vector<std::complex<double>>& M = this->Ms_.at(ik_ibz).at(isym);
+        const int nbasis = pv.get_global_row_size();
+        const int nrow = pv.get_row_size();
+        // (row, col, re, im) of the local non-zeros
+        std::vector<double> mine;
+        for (int lc = 0; lc < pv.get_col_size(); ++lc)
+        {
+            for (int lr = 0; lr < nrow; ++lr)
+            {
+                const std::complex<double> v = M[static_cast<size_t>(lc) * nrow + lr];
+                if (v != std::complex<double>(0.0, 0.0))
+                {
+                    mine.insert(mine.end(), { static_cast<double>(pv.local2global_row(lr)),
+                        static_cast<double>(pv.local2global_col(lc)), v.real(), v.imag() });
+                }
+            }
+        }
+        std::vector<double> all;
+#ifdef __MPI
+        int nproc = 1;
+        MPI_Comm_size(pv.comm(), &nproc);
+        const int count = static_cast<int>(mine.size());
+        std::vector<int> counts(nproc), displs(nproc, 0);
+        MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, pv.comm());
+        for (int p = 1; p < nproc; ++p) { displs[p] = displs[p - 1] + counts[p - 1]; }
+        all.resize(static_cast<size_t>(displs[nproc - 1]) + counts[nproc - 1]);
+        MPI_Allgatherv(mine.data(), count, MPI_DOUBLE, all.data(), counts.data(), displs.data(), MPI_DOUBLE, pv.comm());
+#else
+        all = std::move(mine);
+#endif
+        SparseColumns& out = this->Ms_sparse_[ik_ibz][isym];
+        const size_t nnz = all.size() / 4;
+        out.start.assign(nbasis + 1, 0);
+        for (size_t e = 0; e < nnz; ++e) { ++out.start[static_cast<int>(all[4 * e + 1]) + 1]; }
+        for (int j = 0; j < nbasis; ++j) { out.start[j + 1] += out.start[j]; }
+        out.row.resize(nnz);
+        out.value.resize(nnz);
+        std::vector<int> next(out.start.begin(), out.start.end() - 1);
+        for (size_t e = 0; e < nnz; ++e)
+        {
+            const int k = next[static_cast<int>(all[4 * e + 1])]++;
+            out.row[k] = static_cast<int>(all[4 * e]);
+            out.value[k] = std::complex<double>(all[4 * e + 2], all[4 * e + 3]);
+        }
+        return out;
+    }
+
+    std::vector<std::vector<std::complex<double>>> Symmetry_rotation_k::restore_dm_sparse(const K_Vectors& kv,
+        const std::vector<std::vector<std::complex<double>>>& dm_k_ibz, const Parallel_2D& pv) const
+    {
+        ModuleBase::timer::start("Symmetry_rotation_k", "restore_dm");
+        using C = std::complex<double>;
+        const int n = pv.get_global_row_size();
+        const int nrow = pv.get_row_size();
+        const int ncol = pv.get_col_size();
+
+        // the whole matrix on every process, column-major
+        auto gather = [&](const std::vector<C>& local, std::vector<C>& full) {
+            full.assign(static_cast<size_t>(n) * n, C(0.0, 0.0));
+            for (int lc = 0; lc < ncol; ++lc)
+            {
+                const size_t j = pv.local2global_col(lc);
+                for (int lr = 0; lr < nrow; ++lr)
+                {
+                    full[j * n + pv.local2global_row(lr)] = local[static_cast<size_t>(lc) * nrow + lr];
+                }
+            }
+#ifdef __MPI
+            MPI_Allreduce(MPI_IN_PLACE, full.data(), 2 * n * n, MPI_DOUBLE, MPI_SUM, pv.comm());
+#endif
+        };
+        // Local part of alpha * M^T X M^*, with X = D or conj(D). With spin_flip the result is
+        // Sigma_y conj(.) Sigma_y on the interleaved spin index (time reversal for nspin=4):
+        // element (i, j) then reads element (i^1, j^1), scaled by sigma_y's entries -i / +i.
+        auto rotate = [&](const std::vector<C>& X, const SparseColumns& M, const double alpha,
+                          const bool conj_x, const bool spin_flip) {
+            std::vector<C> out(pv.get_local_size());
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+            {
+                std::vector<C> t(n);
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                for (int lc = 0; lc < ncol; ++lc)
+                {
+                    const int j = pv.local2global_col(lc);
+                    const int c = spin_flip ? (j ^ 1) : j;
+                    // t = X M^*(:, c)
+                    std::fill(t.begin(), t.end(), C(0.0, 0.0));
+                    for (int e = M.start[c]; e < M.start[c + 1]; ++e)
+                    {
+                        const C w = std::conj(M.value[e]);
+                        const C* x = X.data() + static_cast<size_t>(M.row[e]) * n;
+                        if (conj_x) { for (int p = 0; p < n; ++p) { t[p] += w * std::conj(x[p]); } }
+                        else { for (int p = 0; p < n; ++p) { t[p] += w * x[p]; } }
+                    }
+                    for (int lr = 0; lr < nrow; ++lr)
+                    {
+                        const int i = pv.local2global_row(lr);
+                        const int r = spin_flip ? (i ^ 1) : i;
+                        C v(0.0, 0.0);
+                        for (int e = M.start[r]; e < M.start[r + 1]; ++e) { v += M.value[e] * t[M.row[e]]; }
+                        v *= alpha;
+                        if (spin_flip)
+                        {
+                            // sigma_y(i, i^1) = -i for even i, +i for odd; sigma_y(j^1, j) the reverse
+                            const C left = (i & 1) ? C(0.0, 1.0) : C(0.0, -1.0);
+                            const C right = (j & 1) ? C(0.0, -1.0) : C(0.0, 1.0);
+                            v = left * std::conj(v) * right;
+                        }
+                        out[static_cast<size_t>(lc) * nrow + lr] = v;
+                    }
+                }
+            }
+            return out;
+        };
+
+        std::vector<std::vector<C>> dm_k_full;
+        const int nspin0 = this->nspin_ == 2 ? 2 : 1;
+        // same k bookkeeping as the dense path in restore_dm
+        const int nk = kv.get_nks() / nspin0;
+        const int nks_ibz_global = static_cast<int>(this->little_groups_.size());
+        std::vector<C> full, projected_full;
+        for (int is = 0; is < nspin0; ++is)
+        {
+            for (int ik_local = 0; ik_local < nk; ++ik_local)
+            {
+                const int ik_ibz = kv.ik2iktot[ik_local + is * nk] % nks_ibz_global;
+                const std::vector<int>& little_group = this->little_groups_.at(ik_ibz);
+                assert(!little_group.empty());
+                gather(dm_k_ibz[ik_local + is * nk], full);
+                const std::vector<C>* source = &full;
+                if (little_group.size() > 1)
+                {
+                    // P_k D = |G_k|^{-1} sum_g M_g^T D M_g^*
+                    std::vector<C> projected(pv.get_local_size(), C(0.0, 0.0));
+                    for (const int op : little_group)
+                    {
+                        const std::vector<C> rotated = rotate(full, this->sparse_M(ik_ibz, op, pv),
+                            1.0 / static_cast<double>(little_group.size()), false, false);
+                        for (size_t i = 0; i < projected.size(); ++i) { projected[i] += rotated[i]; }
+                    }
+                    gather(projected, projected_full);
+                    source = &projected_full;
+                }
+                const double factor = 1.0 / static_cast<double>(kv.kstars[ik_ibz].size());
+                for (const std::pair<const int, ModuleBase::Vector3<double>>& isym_kvd : kv.kstars[ik_ibz])
+                {
+                    if (isym_kvd.first == 0)
+                    {
+                        std::vector<C> dm_scaled(pv.get_local_size());
+                        for (int lc = 0; lc < ncol; ++lc)
+                        {
+                            const size_t j = pv.local2global_col(lc);
+                            for (int lr = 0; lr < nrow; ++lr)
+                            {
+                                dm_scaled[static_cast<size_t>(lc) * nrow + lr]
+                                    = factor * (*source)[j * n + pv.local2global_row(lr)];
+                            }
+                        }
+                        dm_k_full.push_back(std::move(dm_scaled));
+                    }
+                    else if (isym_kvd.first < nsym_)
+                    {
+                        dm_k_full.push_back(rotate(*source, this->sparse_M(ik_ibz, isym_kvd.first, pv), factor, false, false));
+                    }
+                    else
+                    {
+                        // antiunitary Theta * g, see restore_dm for the index convention
+                        const int isym_M = this->magnetic_nspin4_ ? isym_kvd.first : (isym_kvd.first - nsym_);
+                        const SparseColumns& M = this->sparse_M(ik_ibz, isym_M, pv);
+                        dm_k_full.push_back(this->nspin_ == 4 ? rotate(*source, M, factor, false, true)
+                                                              : rotate(*source, M, factor, true, false));
+                    }
+                }
+            }
+        }
+        ModuleBase::timer::end("Symmetry_rotation_k", "restore_dm");
+        return dm_k_full;
+    }
+
     std::vector<std::vector<double>> Symmetry_rotation_k::restore_dm(const K_Vectors& kv,
         const std::vector<std::vector<double>>& dm_k_ibz, const Parallel_2D& pv)const
     {

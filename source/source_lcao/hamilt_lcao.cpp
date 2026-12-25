@@ -19,6 +19,14 @@
 
 #include "module_operator_lcao/operator_lcao.h"
 #include "module_operator_lcao/overlap.h"
+#if defined(__ROCM) || defined(__CUDA)
+#include "source_hamilt/module_hcontainer/hcontainer_fold.h"
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <exception>
 
 
 namespace hamilt
@@ -122,12 +130,18 @@ HamiltLCAO<TK, TR>::HamiltLCAO(const UnitCell& ucell,
         // Keep exact exchange in H(R) for every workflow. For RT-TDDFT the
         // factory selects complex H(R) when EXX is active, so the operator
         // chain folds the complete Hamiltonian with one common TD phase.
+        const std::vector<int> ijr_info = this->hR->get_ijr_info();
+        const size_t nnr = this->hR->get_nnr();
         Operator<TK>* exx = new OperatorEXX<OperatorLCAO<TK, TR>>(this->hsk.get(),
                                                                   this->hR.get(), ucell, *this->kv,
                                                                   exx_nao.exd.get(), exx_nao.exc.get(),
                                                                   exx_info, Add_Hexx_Type::R, istep,
                                                                   load_exx_flag);
         this->getOperator()->add(exx);
+        if (nnr > 0 && this->hR->get_nnr() != nnr)
+        {
+            this->ijr_before_exx_ = ijr_info;
+        }
     }
 #endif
 
@@ -236,6 +250,196 @@ void HamiltLCAO<TK, TR>::refresh(bool yes)
             this->hR->allocate(this->hRS2.data(), 0);
         }
     }
+}
+
+namespace
+{
+#if defined(__ROCM) || defined(__CUDA)
+inline bool holds_complex(const double*)
+{
+    return false;
+}
+inline bool holds_complex(const std::complex<double>*)
+{
+    return true;
+}
+
+// X(k) = sum_R exp(2 pi i k.R) X(R) for every k of kvec on the GPU, local column-major blocks.
+template <typename TR>
+bool fold_to_k(const HContainer<TR>& c, const std::vector<double>& kvec, const int nrow, const int ncol,
+               std::complex<double>* out)
+{
+    std::vector<FoldHip::Pair> pairs;
+    std::vector<int> R;
+    if (!fold_layout(c, pairs, R))
+    {
+        return false;
+    }
+    FoldHip::fold(pairs, R, c.get_wrapper(), holds_complex(c.get_wrapper()), c.get_nnr(), kvec, nrow, ncol, out);
+    return true;
+}
+
+// Gamma-only H(k) is real; that path keeps updateHk.
+template <typename TR>
+bool fold_to_k(const HContainer<TR>&, const std::vector<double>&, const int, const int, double*)
+{
+    return false;
+}
+
+template <typename T>
+double max_difference(const T* a, const T* b, const size_t n, double* scale)
+{
+    double diff = 0.0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        diff = std::max(diff, static_cast<double>(std::abs(a[i] - b[i])));
+        *scale = std::max(*scale, static_cast<double>(std::abs(b[i])));
+    }
+    return diff;
+}
+#endif
+} // namespace
+
+template <typename TK, typename TR>
+bool HamiltLCAO<TK, TR>::updateHks(const std::vector<int>& iks, std::vector<TK>& hk, std::vector<TK>& sk,
+                                   bool* sk_same)
+{
+#if defined(__ROCM) || defined(__CUDA)
+    if (iks.empty() || !gpu_fold_enabled() || (this->nspin != 1 && this->nspin != 4) || !this->hR || !this->sR || !this->hsk)
+    {
+        return false;
+    }
+    ModuleBase::timer::start("HamiltLCAO", "updateHks");
+    // H(R) and the reference H(k), S(k) of the first k point, as every operator builds them
+    this->updateHk(iks[0]);
+    const Parallel_Orbitals* pv = this->hsk->get_pv();
+    const int nrow = pv->get_row_size();
+    const int ncol = pv->get_col_size();
+    const size_t nloc = static_cast<size_t>(nrow) * ncol;
+    std::vector<double> kvec;
+    kvec.reserve(3 * iks.size());
+    for (const int ik: iks)
+    {
+        const ModuleBase::Vector3<double>& k = this->kv->kvec_d[ik];
+        kvec.push_back(k.x);
+        kvec.push_back(k.y);
+        kvec.push_back(k.z);
+    }
+    hk.resize(nloc * iks.size());
+    if (sk_same != nullptr)
+    {
+        *sk_same = false;
+    }
+    // S(R) does not change while this Hamiltonian lives: a caller that still holds the S(k) of iks
+    // returned before gets none, once the S(k) of the first k point matches what was returned.
+    bool reuse_sk = false;
+    const auto returned = this->sk_returned_.find(iks);
+    if (sk_same != nullptr && returned != this->sk_returned_.end() && returned->second.size() == nloc)
+    {
+        double scale = 0.0;
+        const double diff = max_difference(returned->second.data(), this->hsk->get_sk(), nloc, &scale);
+        reuse_sk = diff <= 1e-10 * std::max(1.0, scale);
+    }
+    if (reuse_sk)
+    {
+        std::vector<TK>().swap(sk);
+    }
+    else
+    {
+        sk.resize(nloc * iks.size());
+    }
+    bool ok = false;
+    try
+    {
+        ModuleBase::timer::start("HamiltLCAO", "fold_hk");
+        ok = fold_to_k(*this->hR, kvec, nrow, ncol, hk.data());
+        // Terms kept apart from H(R) (exact exchange on the BvK cells) change only between
+        // outer steps: fold them once per change and k-point list, keep at most their own size.
+        for (OperatorLCAO<TK, TR>* op = this->getOperatorLCAO(); ok && op != nullptr;
+             op = dynamic_cast<OperatorLCAO<TK, TR>*>(op->next_op))
+        {
+            int version = -1;
+            const HContainer<TR>* term = op->separate_hR(&version);
+            if (term == nullptr || version < 0)
+            {
+                continue;
+            }
+            if (version != this->separate_version_)
+            {
+                this->separate_hk_.clear();
+                this->separate_version_ = version;
+            }
+            std::vector<TK> folded;
+            const std::vector<TK>* add = nullptr;
+            const auto found = this->separate_hk_.find(iks);
+            if (found != this->separate_hk_.end())
+            {
+                add = &found->second;
+            }
+            else
+            {
+                folded.resize(hk.size());
+                ok = fold_to_k(*term, kvec, nrow, ncol, folded.data());
+                size_t held = folded.size();
+                for (const auto& entry: this->separate_hk_)
+                {
+                    held += entry.second.size();
+                }
+                if (ok && held * sizeof(TK) <= term->get_memory_size())
+                {
+                    add = &(this->separate_hk_[iks] = std::move(folded));
+                }
+                else
+                {
+                    add = &folded;
+                }
+            }
+            for (size_t i = 0; ok && i < hk.size(); ++i)
+            {
+                hk[i] += (*add)[i];
+            }
+        }
+        ModuleBase::timer::end("HamiltLCAO", "fold_hk");
+        if (ok && !reuse_sk)
+        {
+            ModuleBase::timer::start("HamiltLCAO", "fold_sk");
+            ok = fold_to_k(*this->sR, kvec, nrow, ncol, sk.data());
+            ModuleBase::timer::end("HamiltLCAO", "fold_sk");
+        }
+    }
+    catch (const std::exception& error)
+    {
+        std::fprintf(stderr, "%s\n", error.what());
+        ok = false;
+    }
+    if (ok)
+    {
+        // Operators that add to H(k) itself, or another H(k) layout, show up here.
+        double scale = 0.0;
+        double diff = max_difference(hk.data(), this->hsk->get_hk(), nloc, &scale);
+        if (!reuse_sk)
+        {
+            diff = std::max(diff, max_difference(sk.data(), this->hsk->get_sk(), nloc, &scale));
+        }
+        ok = diff <= 1e-10 * std::max(1.0, scale);
+        if (!ok)
+        {
+            std::fprintf(stderr, "GPU fold: H(k) differs from updateHk by %.3e, using updateHk\n", diff);
+        }
+        else if (reuse_sk)
+        {
+            *sk_same = true;
+        }
+        else if ((this->sk_returned_.size() + 1) * nloc * sizeof(TK) <= this->sR->get_memory_size())
+        {
+            this->sk_returned_[iks].assign(sk.begin(), sk.begin() + nloc);
+        }
+    }
+    ModuleBase::timer::end("HamiltLCAO", "updateHks");
+    return ok;
+#else
+    return false;
+#endif
 }
 
 // get Operator base class pointer

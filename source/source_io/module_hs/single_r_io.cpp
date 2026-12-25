@@ -1,24 +1,85 @@
 #include "single_r_io.h"
-#include "source_base/parallel_reduce.h"
-#include "source_base/global_function.h"
 #include "source_base/global_variable.h"
+#include "source_base/module_out/parallel_text.h"
+#include "source_base/module_out/sparse_matrix.h"
+#include "source_base/tool_quit.h"
 
+#include <algorithm>
 #include <complex>
-#include <cstdio>
-#include <iomanip>
 #include <iostream>
-#include <sstream>
+#include <numeric>
 #include <vector>
+#ifdef __MPI
+#include <mpi.h>
+#endif
 
-inline void write_data(std::ofstream& ofs, const double& data, const int precision)
+namespace
 {
-    ofs << " " << std::fixed << std::scientific << std::setprecision(precision) << data;
-}
-inline void write_data(std::ofstream& ofs, const std::complex<double>& data, const int precision)
+// The elements above the threshold, ordered by row and column. With
+// options.reduce each rank passes its local elements and rank 0 receives all.
+template <typename T>
+std::vector<ModuleIO::SparseElement<T>> collect_elements(const ModuleIO::SparseRBlock<T>& XR,
+                                                         const Parallel_Orbitals& pv,
+                                                         const ModuleIO::SparseWriteOptions& options)
 {
-    ofs << " (" << std::fixed << std::scientific << std::setprecision(precision)
-        << data.real() << "," << data.imag() << ")";
+    const std::size_t nlocal = pv.get_global_row_size();
+    std::vector<ModuleIO::SparseElement<T>> elements;
+    for (const typename ModuleIO::SparseRBlock<T>::value_type& row: XR)
+    {
+        if (row.first >= nlocal || (options.reduce && pv.global2local_row(row.first) < 0))
+        {
+            continue;
+        }
+        for (const std::pair<const std::size_t, T>& element: row.second)
+        {
+            if (element.first >= nlocal)
+            {
+                std::cerr << "Sparse column index out of range." << std::endl;
+                ModuleBase::WARNING_QUIT("ModuleIO::output_single_R", "Sparse column index out of range.");
+            }
+            if (std::abs(element.second) > options.threshold)
+            {
+                elements.push_back({static_cast<int>(row.first), static_cast<int>(element.first), element.second});
+            }
+        }
+    }
+#ifdef __MPI
+    if (options.reduce)
+    {
+        int rank = 0;
+        int size = 1;
+        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+        MPI_Comm_size(MPI_COMM_WORLD, &size);
+        const int count = static_cast<int>(elements.size());
+        std::vector<int> counts(size);
+        std::vector<int> starts(size + 1, 0);
+        MPI_Gather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, MPI_COMM_WORLD);
+        std::partial_sum(counts.begin(), counts.end(), starts.begin() + 1);
+        std::vector<ModuleIO::SparseElement<T>> gathered(rank == 0 ? starts[size] : 0);
+        MPI_Datatype element_type;
+        MPI_Type_contiguous(sizeof(ModuleIO::SparseElement<T>), MPI_BYTE, &element_type);
+        MPI_Type_commit(&element_type);
+        MPI_Gatherv(elements.data(),
+                    count,
+                    element_type,
+                    gathered.data(),
+                    counts.data(),
+                    starts.data(),
+                    element_type,
+                    0,
+                    MPI_COMM_WORLD);
+        MPI_Type_free(&element_type);
+        elements.swap(gathered);
+        std::sort(elements.begin(),
+                  elements.end(),
+                  [](const ModuleIO::SparseElement<T>& a, const ModuleIO::SparseElement<T>& b) {
+                      return a.row != b.row ? a.row < b.row : a.col < b.col;
+                  });
+    }
+#endif
+    return elements;
 }
+} // namespace
 
 template<typename T>
 void ModuleIO::output_single_R(std::ofstream& ofs,
@@ -33,128 +94,48 @@ void ModuleIO::output_single_R(std::ofstream& ofs,
                                  "Parallel_Orbitals global row size must be positive.");
     }
 
-    std::vector<long long> indptr;
-    indptr.reserve(nlocal + 1);
-    indptr.push_back(0);
-
-    std::stringstream tem1;
-    tem1 << options.temp_dir << std::to_string(GlobalV::DRANK)
-         << "temp_sparse_indices.dat";
-    std::ofstream ofs_tem1;
-    std::ifstream ifs_tem1;
-
-    if (!options.reduce || GlobalV::DRANK == 0)
+    const std::vector<SparseElement<T>> elements = collect_elements(XR, pv, options);
+    if (options.reduce && GlobalV::DRANK != 0)
     {
-        if (options.binary)
-        {
-            ofs_tem1.open(tem1.str().c_str(), std::ios::binary);
-        }
-        else
-        {
-            ofs_tem1.open(tem1.str().c_str());
-        }
-        if (!ofs_tem1.is_open())
-        {
-            ModuleBase::WARNING_QUIT("ModuleIO::output_single_R",
-                                     "Cannot open temporary sparse index file: " + tem1.str());
-        }
+        return;
     }
 
-    std::vector<T> line(nlocal);
-    for(int row = 0; row < nlocal; ++row)
+    std::vector<long long> indptr(nlocal + 1, 0);
+    for (const SparseElement<T>& element: elements)
     {
-        ModuleBase::GlobalFunc::ZEROS(line.data(), nlocal);
-
-        if (!options.reduce || pv.global2local_row(row) >= 0)
-        {
-            auto iter = XR.find(row);
-            if (iter != XR.end())
-            {
-                for (auto &value : iter->second)
-                {
-                    if (value.first >= static_cast<size_t>(nlocal))
-                    {
-                        std::cerr << "Sparse column index out of range." << std::endl;
-                        ModuleBase::WARNING_QUIT("ModuleIO::output_single_R",
-                                                 "Sparse column index out of range.");
-                    }
-                    line[value.first] = value.second;
-                }
-            }
-        }
-
-        if (options.reduce)
-        {
-            Parallel_Reduce::reduce_all(line.data(), nlocal);
-        }
-
-        if (!options.reduce || GlobalV::DRANK == 0)
-        {
-            long long nonzeros_count = 0;
-            for (int col = 0; col < nlocal; ++col)
-            {
-                if (std::abs(line[col]) > options.threshold)
-                {
-                    if (options.binary)
-                    {
-                        ofs.write(reinterpret_cast<char*>(&line[col]), sizeof(T));
-                        ofs_tem1.write(reinterpret_cast<char *>(&col), sizeof(int));
-                    }
-                    else
-                    {
-                        write_data(ofs, line[col], options.precision);
-                        ofs_tem1 << " " << col;
-                    }
-
-                    nonzeros_count++;
-
-                }
-
-            }
-            nonzeros_count += indptr.back();
-            indptr.push_back(nonzeros_count);
-        }
+        ++indptr[element.row + 1];
     }
+    std::partial_sum(indptr.begin(), indptr.end(), indptr.begin());
 
-    if (!options.reduce || GlobalV::DRANK == 0)
+    if (options.binary)
     {
-        if (options.binary)
+        for (const SparseElement<T>& element: elements)
         {
-            ofs_tem1.close();
-            ifs_tem1.open(tem1.str().c_str(), std::ios::binary);
-            if (!ifs_tem1.is_open())
-            {
-                ModuleBase::WARNING_QUIT("ModuleIO::output_single_R",
-                                         "Cannot read temporary sparse index file: " + tem1.str());
-            }
-            ofs << ifs_tem1.rdbuf();
-            ifs_tem1.close();
-            for (auto &i : indptr)
-            {
-                ofs.write(reinterpret_cast<char *>(&i), sizeof(long long));
-            }
+            ofs.write(reinterpret_cast<const char*>(&element.value), sizeof(T));
         }
-        else
+        for (const SparseElement<T>& element: elements)
         {
-            ofs << std::endl;
-            ofs_tem1 << std::endl;
-            ofs_tem1.close();
-            ifs_tem1.open(tem1.str().c_str());
-            if (!ifs_tem1.is_open())
-            {
-                ModuleBase::WARNING_QUIT("ModuleIO::output_single_R",
-                                         "Cannot read temporary sparse index file: " + tem1.str());
-            }
-            ofs << ifs_tem1.rdbuf();
-            ifs_tem1.close();
-            for (auto &i : indptr)
-            {
-                ofs << " " << i;
-            }
-            ofs << std::endl;
+            ofs.write(reinterpret_cast<const char*>(&element.col), sizeof(int));
         }
-
-        std::remove(tem1.str().c_str());
+        ofs.write(reinterpret_cast<const char*>(indptr.data()), indptr.size() * sizeof(long long));
+    }
+    else
+    {
+        write_text(ofs, elements.size(), [&elements, &options](const std::size_t i, std::string& text) {
+            text += ' ';
+            append_number(text, elements[i].value, options.precision);
+        });
+        ofs << '\n';
+        write_text(ofs, elements.size(), [&elements](const std::size_t i, std::string& text) {
+            text += ' ';
+            text += std::to_string(elements[i].col);
+        });
+        ofs << '\n';
+        write_text(ofs, indptr.size(), [&indptr](const std::size_t i, std::string& text) {
+            text += ' ';
+            text += std::to_string(indptr[i]);
+        });
+        ofs << std::endl;
     }
 }
 

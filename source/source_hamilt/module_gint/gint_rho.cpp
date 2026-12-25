@@ -3,6 +3,10 @@
 #include "gint_common.h"
 #include "phi_operator.h"
 
+#ifdef __ROCM
+#include "kernel/gint_hip.h"
+#endif
+
 namespace ModuleGint
 {
 
@@ -17,6 +21,22 @@ void Gint_rho::cal_gint()
         break;
     case GintPrecision::fp64:
     default:
+#ifdef __ROCM
+        // LR may call with one channel of a two-spin geometry.
+        if (gint_info_->get_nspin() == 2 || ((nspin_ == 1 || nspin_ == 4) && is_dm_symm_))
+        {
+            if (auto* grid = gint_info_->hip_grid())
+            {
+                auto dm = init_dm_gint_<double>();
+                dm_2d_to_gint(*gint_info_, dm_vec_, dm);
+                for (int is = 0; is < nspin_; ++is)
+                {
+                    HipGrid::density(*grid, dm[is].get_wrapper(), rho_[is], is_dm_symm_);
+                }
+                break;
+            }
+        }
+#endif
         cal_gint_impl_<double>();
         break;
     }

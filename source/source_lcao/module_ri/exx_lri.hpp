@@ -29,6 +29,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <complex>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -57,6 +59,592 @@ inline ExxLriRuntime make_exx_lri_runtime()
 
 namespace ExxLriDetail
 {
+// The exchange blocks go from their LibGDLA/LibRI owners to the 2D layout of H. The flat
+// exchange (one MPI_Alltoallv) replaces LibComm's serialized one; ABACUS_EXX_H2D_FLAT=0 restores it.
+template <typename Tdata>
+std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>> blocks_to_2D(
+    const MPI_Comm& comm,
+    std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>>&& blocks,
+    const std::set<int>& s0,
+    const std::set<int>& s1)
+{
+    static const bool flat = [] {
+        const char* env = std::getenv("ABACUS_EXX_H2D_FLAT");
+        return !(env && std::string(env) == "0");
+    }();
+    if (flat)
+    {
+        return RI_2D_Comm::comm_tensors_map2_first(comm, std::move(blocks), s0, s1);
+    }
+    return RI::Communicate_Tensors_Map_Judge::comm_map2_first(comm, blocks, s0, s1);
+}
+
+inline double conj_value(const double x) { return x; }
+inline std::complex<double> conj_value(const std::complex<double>& x) { return std::conj(x); }
+
+// SOC blocks 0..3 are uu, ud, du, dd. Time reversal maps D to sigma_y D^* sigma_y at the same R,
+// so a time-reversal-invariant density has D_dd = conj(D_uu) and D_du = -conj(D_ud).
+// Returns max |D_dd - conj D_uu| and |D_du + conj D_ud| on this rank, and max |D| in *scale.
+template <typename TA, typename TAC, typename Tdata>
+double soc_time_reversal_deviation(const std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>>& Ds,
+                                   double* scale)
+{
+    using Blocks = std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>;
+    double deviation = 0.0;
+    const auto compare = [&](const Blocks& a, const Blocks& b, const double sign) {
+        // Visit both maps so that a block present on one side only counts in full.
+        for (int side = 0; side < 2; ++side)
+        {
+            const Blocks& one = side == 0 ? a : b;
+            const Blocks& other = side == 0 ? b : a;
+            for (const auto& outer : one)
+            {
+                const auto found_outer = other.find(outer.first);
+                for (const auto& inner : outer.second)
+                {
+                    const RI::Tensor<Tdata>& x = inner.second;
+                    const std::size_t n = x.get_shape_all();
+                    if (n == 0)
+                    {
+                        continue;
+                    }
+                    const Tdata* px = x.ptr();
+                    const RI::Tensor<Tdata>* y = nullptr;
+                    if (found_outer != other.end())
+                    {
+                        const auto found = found_outer->second.find(inner.first);
+                        if (found != found_outer->second.end())
+                        {
+                            y = &found->second;
+                        }
+                    }
+                    if (y && y->get_shape_all() != n)
+                    {
+                        deviation = std::numeric_limits<double>::infinity();
+                        continue;
+                    }
+                    const Tdata* py = y ? y->ptr() : nullptr;
+                    for (std::size_t i = 0; i < n; ++i)
+                    {
+                        *scale = std::max(*scale, static_cast<double>(std::abs(px[i])));
+                        const double d = py ? static_cast<double>(std::abs(px[i] - sign * conj_value(py[i])))
+                                            : static_cast<double>(std::abs(px[i]));
+                        deviation = std::max(deviation, d);
+                    }
+                }
+            }
+        }
+    };
+    compare(Ds[3], Ds[0], 1.0);
+    compare(Ds[2], Ds[1], -1.0);
+    return deviation;
+}
+
+// sign * conj(h), element by element, on fresh storage.
+template <typename TA, typename TAC, typename Tdata>
+std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> conj_blocks(
+    const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& h, const double sign)
+{
+    // Allocate the output blocks in order, then fill them in parallel.
+    std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> out;
+    std::vector<std::pair<const RI::Tensor<Tdata>*, RI::Tensor<Tdata>*>> jobs;
+    for (const auto& outer : h)
+    {
+        auto& row = out[outer.first];
+        for (const auto& inner : outer.second)
+        {
+            auto it = row.emplace_hint(row.end(), inner.first, RI::Tensor<Tdata>(inner.second.shape));
+            jobs.emplace_back(&inner.second, &it->second);
+        }
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+    for (long j = 0; j < static_cast<long>(jobs.size()); ++j)
+    {
+        const std::size_t n = jobs[j].first->get_shape_all();
+        const Tdata* src = n ? jobs[j].first->ptr() : nullptr;
+        Tdata* p = n ? jobs[j].second->ptr() : nullptr;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            p[i] = sign * conj_value(src[i]);
+        }
+    }
+    return out;
+}
+
+struct AfmShift
+{
+    std::vector<int> perm;
+    std::vector<std::array<int, 3>> shift_d;
+};
+
+inline double wrap_frac_diff(double x)
+{
+    double y = x - std::round(x);
+    return y;
+}
+
+// Find non-trivial pure fractional translations mapping every atom onto an atom
+// of the same species: r_a + t = r_{perm[a]} + shift_d[a].
+inline std::vector<AfmShift> find_afm_translations(
+    const std::vector<std::array<double, 3>>& frac_coords,
+    const std::vector<int>& species,
+    const double pos_tol)
+{
+    std::vector<AfmShift> result;
+    const std::size_t nat = frac_coords.size();
+    if (nat < 2 || species.size() != nat)
+    {
+        return result;
+    }
+    std::vector<std::array<double, 3>> seen_t;
+    for (std::size_t j = 1; j < nat; ++j)
+    {
+        if (species[j] != species[0])
+        {
+            continue;
+        }
+        std::array<double, 3> t;
+        double t_norm = 0.0;
+        for (int k = 0; k < 3; ++k)
+        {
+            t[k] = wrap_frac_diff(frac_coords[j][k] - frac_coords[0][k]);
+            t_norm = std::max(t_norm, std::abs(t[k]));
+        }
+        if (t_norm <= pos_tol)
+        {
+            continue;
+        }
+        bool dup = false;
+        for (std::size_t s = 0; s < seen_t.size(); ++s)
+        {
+            double diff = 0.0;
+            for (int k = 0; k < 3; ++k)
+            {
+                diff = std::max(diff, std::abs(wrap_frac_diff(t[k] - seen_t[s][k])));
+            }
+            if (diff <= pos_tol)
+            {
+                dup = true;
+                break;
+            }
+        }
+        if (dup)
+        {
+            continue;
+        }
+        AfmShift cand;
+        cand.perm.assign(nat, -1);
+        cand.shift_d.resize(nat);
+        std::vector<bool> used(nat, false);
+        bool ok = true;
+        for (std::size_t a = 0; a < nat; ++a)
+        {
+            int matched = -1;
+            std::array<int, 3> d{{0, 0, 0}};
+            for (std::size_t b = 0; b < nat; ++b)
+            {
+                if (used[b] || species[b] != species[a])
+                {
+                    continue;
+                }
+                double err = 0.0;
+                std::array<int, 3> d_try{{0, 0, 0}};
+                for (int k = 0; k < 3; ++k)
+                {
+                    const double raw = frac_coords[a][k] + t[k] - frac_coords[b][k];
+                    const double rounded = std::round(raw);
+                    err = std::max(err, std::abs(raw - rounded));
+                    d_try[k] = static_cast<int>(rounded);
+                }
+                if (err <= pos_tol)
+                {
+                    matched = static_cast<int>(b);
+                    d = d_try;
+                    break;
+                }
+            }
+            if (matched < 0)
+            {
+                ok = false;
+                break;
+            }
+            used[static_cast<std::size_t>(matched)] = true;
+            cand.perm[a] = matched;
+            cand.shift_d[a] = d;
+        }
+        if (ok)
+        {
+            seen_t.push_back(t);
+            result.push_back(std::move(cand));
+        }
+    }
+    return result;
+}
+
+inline std::vector<AfmShift> find_afm_translations(const UnitCell& ucell, const double pos_tol)
+{
+    std::vector<std::array<double, 3>> frac_coords;
+    std::vector<int> species;
+    frac_coords.reserve(static_cast<std::size_t>(ucell.nat));
+    species.reserve(static_cast<std::size_t>(ucell.nat));
+    for (int iat = 0; iat < ucell.nat; ++iat)
+    {
+        const int it = ucell.iat2it[iat];
+        const int ia = ucell.iat2ia[iat];
+        if (ucell.atoms[it].taud.size() <= static_cast<std::size_t>(ia))
+        {
+            return {};
+        }
+        const ModuleBase::Vector3<double>& p = ucell.atoms[it].taud[ia];
+        frac_coords.push_back({{p.x, p.y, p.z}});
+        species.push_back(it);
+    }
+    return find_afm_translations(frac_coords, species, pos_tol);
+}
+
+inline bool find_afm_bloch_phase_shift(
+    const K_Vectors& kv,
+    const std::array<int, 3>& period,
+    std::array<double, 3>& phase_shift)
+{
+    phase_shift = {{0.0, 0.0, 0.0}};
+    if (kv.kvec_d.empty())
+    {
+        return false;
+    }
+    const ModuleBase::Vector3<double>& k0 = kv.kvec_d[0];
+    phase_shift = {{k0.x * static_cast<double>(period[0]),
+                    k0.y * static_cast<double>(period[1]),
+                    k0.z * static_cast<double>(period[2])}};
+    for (std::size_t ik = 0; ik < kv.kvec_d.size(); ++ik)
+    {
+        const double vals[3] = {
+            kv.kvec_d[ik].x * static_cast<double>(period[0]),
+            kv.kvec_d[ik].y * static_cast<double>(period[1]),
+            kv.kvec_d[ik].z * static_cast<double>(period[2])};
+        for (int k = 0; k < 3; ++k)
+        {
+            const double diff = vals[k] - phase_shift[k];
+            if (std::abs(diff - std::round(diff)) > 1e-6)
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline bool apply_wrap_phase(const double value, const std::complex<double>& phase, double& out)
+{
+    if (std::abs(phase.imag()) > 1e-10 || std::abs(std::abs(phase) - 1.0) > 1e-10)
+    {
+        return false;
+    }
+    out = value * phase.real();
+    return true;
+}
+
+inline bool apply_wrap_phase(
+    const std::complex<double>& value,
+    const std::complex<double>& phase,
+    std::complex<double>& out)
+{
+    if (std::abs(std::abs(phase) - 1.0) > 1e-10)
+    {
+        return false;
+    }
+    out = value * phase;
+    return true;
+}
+
+// Shift block keys under atom translation r_a + t = r_{perm[a]} + shift_d[a].
+// Bond vector (r_b + R - r_a) is invariant when R' = R + shift_d[b] - shift_d[a].
+// When folding R' onto [-P/2, P/2) wraps by delta_R = R' - R_folded, a shifted
+// k-mesh with k0 * P = phase_shift introduces the Bloch phase exp(+2*pi*i * phase_shift . delta_R / P).
+template <typename TA, typename TAC, typename Tdata>
+bool shift_blocks_translation(
+    const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& in,
+    const AfmShift& shift,
+    const std::array<int, 3>& period,
+    std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& out,
+    const std::array<double, 3>& phase_shift = {{0.0, 0.0, 0.0}})
+{
+    out.clear();
+    constexpr double two_pi = 6.283185307179586476925286766559;
+    const int nat = static_cast<int>(shift.perm.size());
+    for (const auto& outer : in)
+    {
+        const int a = static_cast<int>(outer.first);
+        if (a < 0 || a >= nat)
+        {
+            out.clear();
+            return false;
+        }
+        const int ap = shift.perm[static_cast<std::size_t>(a)];
+        for (const auto& inner : outer.second)
+        {
+            const int b = static_cast<int>(inner.first.first);
+            if (b < 0 || b >= nat)
+            {
+                out.clear();
+                return false;
+            }
+            const int bp = shift.perm[static_cast<std::size_t>(b)];
+            std::array<int, 3> r_new;
+            double angle = 0.0;
+            for (int k = 0; k < 3; ++k)
+            {
+                const int shifted = inner.first.second[k] + shift.shift_d[static_cast<std::size_t>(b)][k]
+                                    - shift.shift_d[static_cast<std::size_t>(a)][k];
+                r_new[k] = RI_Util::fold_cell_centered(shifted, period[k]);
+                const int delta = shifted - r_new[k];
+                if (delta % period[k] != 0)
+                {
+                    out.clear();
+                    return false;
+                }
+                const int wrap = delta / period[k];
+                if (wrap != 0)
+                {
+                    angle += two_pi * phase_shift[k] * static_cast<double>(wrap);
+                }
+            }
+            const std::complex<double> phase(std::cos(angle), std::sin(angle));
+            RI::Tensor<Tdata> tensor_out = inner.second;
+            if (std::abs(phase.real() - 1.0) > 1e-12 || std::abs(phase.imag()) > 1e-12)
+            {
+                const std::size_t n = inner.second.get_shape_all();
+                if (n > 0)
+                {
+                    RI::Tensor<Tdata> scaled(inner.second.shape);
+                    const Tdata* src = inner.second.ptr();
+                    Tdata* dst = scaled.ptr();
+                    for (std::size_t i = 0; i < n; ++i)
+                    {
+                        if (!apply_wrap_phase(src[i], phase, dst[i]))
+                        {
+                            out.clear();
+                            return false;
+                        }
+                    }
+                    tensor_out = std::move(scaled);
+                }
+            }
+            const auto res = out[static_cast<TA>(ap)].emplace(
+                std::make_pair(static_cast<TA>(bp), r_new), std::move(tensor_out));
+            if (!res.second)
+            {
+                out.clear();
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+template <typename TA, typename TAC, typename Tdata>
+bool shift_blocks_to_2D_unique(
+    const MPI_Comm& comm,
+    const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& in,
+    const AfmShift& shift,
+    const std::array<int, 3>& period,
+    const std::array<double, 3>& phase_shift,
+    const std::set<TA>& src_s0,
+    const std::set<TA>& src_s1,
+    const std::set<TA>& dst_s0,
+    const std::set<TA>& dst_s1,
+    std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& out)
+{
+    const int nat = static_cast<int>(shift.perm.size());
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(comm, &rank);
+    MPI_Comm_size(comm, &size);
+    std::vector<char> mine(static_cast<std::size_t>(2 * nat), 0);
+    for (const TA a : src_s0)
+    {
+        if (a >= 0 && a < nat) { mine[static_cast<std::size_t>(a)] = 1; }
+    }
+    for (const TA b : src_s1)
+    {
+        if (b >= 0 && b < nat) { mine[static_cast<std::size_t>(nat + b)] = 1; }
+    }
+    std::vector<char> need(mine.size() * static_cast<std::size_t>(size));
+    MPI_Allgather(mine.data(), static_cast<int>(mine.size()), MPI_CHAR,
+                  need.data(), static_cast<int>(mine.size()), MPI_CHAR, comm);
+    std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> unique_in;
+    for (const auto& outer : in)
+    {
+        const int a = static_cast<int>(outer.first);
+        if (a < 0 || a >= nat) { continue; }
+        for (const auto& inner : outer.second)
+        {
+            const int b = static_cast<int>(inner.first.first);
+            if (b < 0 || b >= nat) { continue; }
+            int owner = -1;
+            for (int q = 0; q < size; ++q)
+            {
+                const char* flags = need.data() + static_cast<std::size_t>(q) * mine.size();
+                if (flags[a] && flags[nat + b])
+                {
+                    owner = q;
+                    break;
+                }
+            }
+            if (owner == rank)
+            {
+                unique_in[outer.first].emplace(inner.first, inner.second);
+            }
+        }
+    }
+    std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> shifted;
+    int ok = shift_blocks_translation(unique_in, shift, period, shifted, phase_shift) ? 1 : 0;
+    MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, comm);
+    if (!ok)
+    {
+        return false;
+    }
+    out = blocks_to_2D(comm, std::move(shifted), dst_s0, dst_s1);
+    return true;
+}
+
+template <typename TA, typename TAC, typename Tdata>
+double compare_block_maps(
+    const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& a,
+    const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& b,
+    double* scale,
+    std::array<int, 5>* max_key = nullptr)
+{
+    using Blocks = std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>;
+    double deviation = 0.0;
+    for (int side = 0; side < 2; ++side)
+    {
+        const Blocks& one = side == 0 ? a : b;
+        const Blocks& other = side == 0 ? b : a;
+        for (const auto& outer : one)
+        {
+            const auto found_outer = other.find(outer.first);
+            for (const auto& inner : outer.second)
+            {
+                const RI::Tensor<Tdata>& x = inner.second;
+                const std::size_t n = x.get_shape_all();
+                if (n == 0)
+                {
+                    continue;
+                }
+                const Tdata* px = x.ptr();
+                const RI::Tensor<Tdata>* y = nullptr;
+                if (found_outer != other.end())
+                {
+                    const auto found = found_outer->second.find(inner.first);
+                    if (found != found_outer->second.end())
+                    {
+                        y = &found->second;
+                    }
+                }
+                if (y && y->get_shape_all() != n)
+                {
+                    deviation = std::numeric_limits<double>::infinity();
+                    if (max_key)
+                    {
+                        *max_key = {{static_cast<int>(outer.first),
+                                     static_cast<int>(inner.first.first),
+                                     inner.first.second[0],
+                                     inner.first.second[1],
+                                     inner.first.second[2]}};
+                    }
+                    continue;
+                }
+                const Tdata* py = y ? y->ptr() : nullptr;
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    *scale = std::max(*scale, static_cast<double>(std::abs(px[i])));
+                    const double d = py ? static_cast<double>(std::abs(px[i] - py[i]))
+                                        : static_cast<double>(std::abs(px[i]));
+                    if (d > deviation)
+                    {
+                        deviation = d;
+                        if (max_key)
+                        {
+                            *max_key = {{static_cast<int>(outer.first),
+                                         static_cast<int>(inner.first.first),
+                                         inner.first.second[0],
+                                         inner.first.second[1],
+                                         inner.first.second[2]}};
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return deviation;
+}
+
+// sum of conj(D) * H over all blocks of one spin channel, without moving any block.
+// D_t is this rank's share of the density in the transposed spin channel, as
+// split_m2D_ktoR returns it: the shares of all ranks add up to the density, and a block
+// is keyed by (column atom, row atom) of this rank's 2D elements. H holds the complete
+// blocks keyed by (row atom, column atom) of the same elements. Since D is Hermitian,
+// conj(D^{st}_{AB}(R)_{pq}) = D^{ts}_{BA}(-R)_{qp}, so each H block pairs with a D_t block
+// that this rank already has. Cells of D_t are folded into [-period/2, period/2).
+template <typename TA, typename TAC, typename Tdata>
+Tdata split_energy(const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& D_t,
+                   const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& H,
+                   const std::array<int, 3>& period,
+                   const MPI_Comm& comm)
+{
+    std::vector<std::pair<const RI::Tensor<Tdata>*, const RI::Tensor<Tdata>*>> jobs;
+    for (const auto& outer : H)
+    {
+        for (const auto& inner : outer.second)
+        {
+            const auto row = D_t.find(inner.first.first);
+            if (row == D_t.end()) { continue; }
+            TAC key = inner.first;
+            key.first = outer.first;
+            for (int i = 0; i < 3; ++i)
+                { key.second[i] = RI_Util::fold_cell_centered(-key.second[i], period[i]); }
+            const auto block = row->second.find(key);
+            if (block == row->second.end()) { continue; }
+            const auto& d = block->second;
+            const auto& h = inner.second;
+            if (d.shape.size() == 2 && h.shape.size() == 2 && d.shape[0] == h.shape[1] && d.shape[1] == h.shape[0])
+                { jobs.emplace_back(&d, &h); }
+        }
+    }
+    std::vector<Tdata> partial(jobs.size(), Tdata(0));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+    for (long j = 0; j < static_cast<long>(jobs.size()); ++j)
+    {
+        const RI::Tensor<Tdata>& d = *jobs[j].first;
+        const RI::Tensor<Tdata>& h = *jobs[j].second;
+        const std::size_t np = h.shape[0];
+        const std::size_t nq = h.shape[1];
+        const Tdata* dp = d.ptr();
+        const Tdata* hp = h.ptr();
+        Tdata sum = 0;
+        for (std::size_t p = 0; p < np; ++p)
+            for (std::size_t q = 0; q < nq; ++q)
+                { sum += dp[q * np + p] * hp[p * nq + q]; }
+        partial[j] = sum;
+    }
+    Tdata energy = 0;
+    for (const Tdata& value : partial) { energy += value; }
+    MPI_Allreduce(MPI_IN_PLACE, &energy, static_cast<int>(sizeof(Tdata) / sizeof(double)),
+                  MPI_DOUBLE, MPI_SUM, comm);
+    return energy;
+}
+
+// spin channel with the two spinor indices swapped (ud <-> du); the identity unless nspin = 4
+inline int transposed_spin_channel(const int is, const int nspin)
+{
+    return nspin == 4 ? (is % 2) * 2 + is / 2 : is;
+}
+
 using CoulombParam
     = std::map<Conv_Coulomb_Pot_K::Coulomb_Type, std::vector<std::map<std::string, std::string>>>;
 
@@ -466,6 +1054,8 @@ inline std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>> prepare_abfs(
             info.kmesh_times,
             pca_threshold);
     }
+    // The radial tables of the construction are freed, but the heap would keep their pages.
+    trim_malloc_cache();
     if (!files_abfs.empty())
     {
         abfs = Exx_Abfs::IO::construct_abfs(abfs, orb, files_abfs, info.kmesh_times);
@@ -1234,6 +1824,18 @@ void Exx_LRI<Tdata>::init(const MPI_Comm &mpi_comm_in,
 						  const LCAO_Orbitals& orb,
 						  const std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>>& abfs_in)
 {
+    this->init_with_abfs(mpi_comm_in, ucell, kv_in, orb, abfs_in, CoulombSetup::RealSpace);
+}
+
+template <typename Tdata>
+void Exx_LRI<Tdata>::init_with_abfs(
+    const MPI_Comm& mpi_comm_in,
+    const UnitCell& ucell,
+    const K_Vectors& kv_in,
+    const LCAO_Orbitals& orb,
+    const std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>>& abfs_in,
+    const CoulombSetup setup)
+{
 	ModuleBase::TITLE("Exx_LRI","init");
 	ModuleBase::timer::start("Exx_LRI", "init");
 
@@ -1288,6 +1890,20 @@ void Exx_LRI<Tdata>::init(const MPI_Comm &mpi_comm_in,
 	            std::cout << std::endl;
 	        }
 	    }
+
+    if (setup == CoulombSetup::DirectReciprocal)
+    {
+        // Keep the same filtered ABFs, permutation and singularity parameters
+        // as the Ewald route. Neither real-space C/V nor Gaussian tables are read.
+        const auto method = Conv_Coulomb_Pot_K::Coulomb_Method::Ewald;
+        const auto& parameters = this->coulomb_settings.at(method).second;
+        auto& object = this->exx_objs[method];
+        object.evq.init_reciprocal(ucell, mpi_comm_in, this->p_kv, this->abfs, parameters,
+                                   this->info.ewald_dimension, this->abfs_old_to_new_per_type);
+        object.cv.set_abfs_index(this->abfs, this->abfs_old_to_new_per_type);
+        ModuleBase::timer::end("Exx_LRI", "init");
+        return;
+    }
 
 		this->MGT = std::make_shared<ORB_gaunt_table>();
 		for(const auto &settings_list : this->coulomb_settings)
@@ -1476,6 +2092,34 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
 	const std::array<Tcell,Ndim> period = {this->p_kv->nmp[0], this->p_kv->nmp[1], this->p_kv->nmp[2]};
 
 	this->exx_lri.set_parallel(this->mpi_comm, atoms_pos, latvec, period);
+#ifdef __GDLA
+    if (this->info.exx_backend != "libri")
+    {
+        if (this->use_rotated_n0_long_range)
+        {
+            ModuleBase::WARNING_QUIT("Exx_LRI", "GDLA requires a single HSE channel");
+        }
+        typename GdlaExchange<Tdata>::Basis ao;
+        typename GdlaExchange<Tdata>::Basis aux;
+        for (int iat = 0; iat < ucell.nat; ++iat)
+        {
+            const int it = ucell.iat2it[iat];
+            ao[iat] = ucell.atoms[it].nw;
+            for (std::size_t l = 0; l < this->abfs[it].size(); ++l)
+            {
+                aux[iat] += (2 * l + 1) * this->abfs[it][l].size();
+            }
+        }
+        const bool gpu = this->info.exx_backend == "gdla_gpu";
+        this->gdla_ = std::make_shared<GdlaExchange<Tdata>>(
+            ao, aux, gpu, this->mpi_comm, atoms_pos, latvec, period);
+        if (this->runtime.rank == 0)
+        {
+            std::cout << "HSE exchange backend " << this->info.exx_backend
+                      << " compact_gpu=" << this->gdla_->compact() << std::endl;
+        }
+    }
+#endif
 
 	// std::max(3) for gamma_only, list_A2 should contain cell {-1,0,1}. In the future distribute will be neighbour.
 	std::array<Tcell,Ndim> period_Vs
@@ -1669,7 +2313,17 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
 			Vs_long);
 	}
 	const double V_threshold_short = this->info.V_threshold;
-	this->exx_lri.set_Vs(std::move(Vs), V_threshold_short, this->use_rotated_n0_long_range ? "short" : "");
+#ifdef __GDLA
+    if (this->gdla_)
+    {
+        this->gdla_->set_Vs(Vs, V_threshold_short);
+        Vs.clear();
+    }
+    else
+#endif
+    {
+        this->exx_lri.set_Vs(std::move(Vs), V_threshold_short, this->use_rotated_n0_long_range ? "short" : "");
+    }
 	if (this->use_rotated_n0_long_range)
 	{
 		this->exx_lri.set_Vs(std::move(Vs_long), this->info.V_threshold_long, "long");
@@ -1748,7 +2402,17 @@ void Exx_LRI<Tdata>::cal_exx_ions(const UnitCell& ucell,
 			"Cs_long");
 		this->exx_lri.flag_finish.Cs = true;
 	}
-	this->exx_lri.set_Cs(std::move(Cs), this->info.C_threshold, this->use_rotated_n0_long_range ? "short" : "");
+#ifdef __GDLA
+    if (this->gdla_)
+    {
+        this->gdla_->set_Cs(Cs, this->info.C_threshold);
+        Cs.clear();
+    }
+    else
+#endif
+    {
+        this->exx_lri.set_Cs(std::move(Cs), this->info.C_threshold, this->use_rotated_n0_long_range ? "short" : "");
+    }
     ExxLriDetail::maybe_set_weighted_short_config(this->exx_lri, this->info, this->runtime.rank);
 
 	if(this->runtime.cal_force || this->runtime.cal_stress)
@@ -2322,6 +2986,26 @@ void Exx_LRI<Tdata>::cal_ewald_coulomb(std::map<TA, std::map<TAC, RI::Tensor<Tda
 	ModuleBase::timer::end("Exx_LRI", "cal_ewald_coulomb");
 }
 
+#ifdef __GDLA
+template <typename Tdata>
+void Exx_LRI<Tdata>::gdla_contract(
+    const std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>& density,
+    const std::string& suffix)
+{
+    ModuleBase::timer::start("Exx_LRI", "gdla_contract");
+    // The caller takes the energy from the unscreened 2D-split density and the
+    // exchange blocks once they are back in the 2D layout (split_energy).
+    // Only forces and stresses need the density in LibRI's layout.
+    if (this->runtime.cal_force || this->runtime.cal_stress)
+    {
+        auto& post = this->exx_lri.post_2D;
+        post.saves["Ds_" + suffix] = post.set_tensors_map2(density);
+    }
+    this->exx_lri.Hs = this->gdla_->contract(density, this->info.dm_threshold);
+    ModuleBase::timer::end("Exx_LRI", "gdla_contract");
+}
+#endif
+
 template<typename Tdata>
 void Exx_LRI<Tdata>::cal_exx_elec(const std::vector<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>>& Ds,
 	const UnitCell& ucell,
@@ -2331,16 +3015,29 @@ void Exx_LRI<Tdata>::cal_exx_elec(const std::vector<std::map<TA, std::map<TAC, R
 	ModuleBase::TITLE("Exx_LRI","cal_exx_elec");
 	ModuleBase::timer::start("Exx_LRI", "cal_exx_elec");
 
+	this->afm_spin_flip_.valid = false;
+	this->afm_spin_flip_.perm.clear();
+	this->afm_spin_flip_.shift_d.clear();
+	this->afm_spin_flip_.phase_shift = {{0.0, 0.0, 0.0}};
+
 	const std::vector<std::tuple<std::set<TA>, std::set<TA>>> judge = RI_2D_Comm::get_2D_judge(ucell,pv);
 
-	if(p_symrot)
-		{
-            this->exx_lri.set_symmetry(true, p_symrot->get_irreducible_sector());
-        }
-	else
-	{
-            this->exx_lri.set_symmetry(false, {});
-        }
+#ifdef __GDLA
+    if (this->gdla_)
+    {
+        const auto* sectors = p_symrot ? &p_symrot->get_irreducible_sector() : nullptr;
+        this->gdla_->set_sectors(sectors);
+    }
+    else
+#endif
+    if (p_symrot)
+    {
+        this->exx_lri.set_symmetry(true, p_symrot->get_irreducible_sector());
+    }
+    else
+    {
+        this->exx_lri.set_symmetry(false, {});
+    }
 
 	double full_cal_hs_time = 0.0;
 	double short_cal_hs_time = 0.0;
@@ -2355,36 +3052,51 @@ void Exx_LRI<Tdata>::cal_exx_elec(const std::vector<std::map<TA, std::map<TAC, R
 		    const std::string& v_suffix,
 		    double& cal_hs_time_acc) -> std::pair<std::map<TA, std::map<TAC, RI::Tensor<Tdata>>>, double>
 	{
-		exx_channel.set_Ds(D_in, this->info.dm_threshold, ds_suffix);
-		const auto cal_hs_t0 = std::chrono::steady_clock::now();
-		exx_channel.cal_Hs({c_suffix, v_suffix, ds_suffix});
+        auto cal_hs_t0 = std::chrono::steady_clock::now();
+#ifdef __GDLA
+        if (this->gdla_)
+        {
+            this->gdla_contract(D_in, ds_suffix);
+        }
+        else
+#endif
+        {
+            exx_channel.set_Ds(D_in, this->info.dm_threshold, ds_suffix);
+            cal_hs_t0 = std::chrono::steady_clock::now();
+            exx_channel.cal_Hs({c_suffix, v_suffix, ds_suffix});
+        }
 		const auto cal_hs_t1 = std::chrono::steady_clock::now();
         cal_hs_time_acc += std::chrono::duration<double>(cal_hs_t1 - cal_hs_t0).count();
         ExxLriDetail::maybe_print_weighted_short_stats(
             exx_channel, this->info, ds_suffix, v_suffix, this->runtime.rank);
 
-        if (!p_symrot)
+        bool gdla = false;
+#ifdef __GDLA
+        gdla = static_cast<bool>(this->gdla_);
+#endif
+        auto Hs_a2D = p_symrot ? exx_channel.post_2D.set_tensors_map2(exx_channel.Hs) : std::move(exx_channel.Hs);
+        if (p_symrot)
         {
-            return std::make_pair(
-                RI::Communicate_Tensors_Map_Judge::comm_map2_first(
-                    this->mpi_comm,
-                    std::move(exx_channel.Hs),
-                    std::get<0>(judge[spin_index]),
-                    std::get<1>(judge[spin_index])),
-                std::real(exx_channel.energy));
+            Hs_a2D = p_symrot->restore_HR(ucell.symm, ucell.atoms, ucell.st, 'H', Hs_a2D);
+            if (!gdla)
+            {
+                exx_channel.energy = exx_channel.post_2D.cal_energy(exx_channel.post_2D.saves["Ds_" + ds_suffix],
+                                                                    exx_channel.post_2D.set_tensors_map2(Hs_a2D));
+            }
         }
-
-        auto Hs_a2D = exx_channel.post_2D.set_tensors_map2(exx_channel.Hs);
-        Hs_a2D = p_symrot->restore_HR(ucell.symm, ucell.atoms, ucell.st, 'H', Hs_a2D);
-        exx_channel.energy = exx_channel.post_2D.cal_energy(exx_channel.post_2D.saves["Ds_" + ds_suffix],
-                                                            exx_channel.post_2D.set_tensors_map2(Hs_a2D));
-        return std::make_pair(
-            RI::Communicate_Tensors_Map_Judge::comm_map2_first(
-                this->mpi_comm,
-                std::move(Hs_a2D),
-                std::get<0>(judge[spin_index]),
-                std::get<1>(judge[spin_index])),
-            std::real(exx_channel.energy));
+        ModuleBase::timer::start("Exx_LRI", "Hs_to_2D");
+        auto Hs_2D = ExxLriDetail::blocks_to_2D(this->mpi_comm,
+                                                std::move(Hs_a2D),
+                                                std::get<0>(judge[spin_index]),
+                                                std::get<1>(judge[spin_index]));
+        ModuleBase::timer::end("Exx_LRI", "Hs_to_2D");
+        if (gdla)
+        {
+            // nspin 1 or 2: the transposed spin channel is the channel itself
+            exx_channel.energy = ExxLriDetail::split_energy(
+                D_in, Hs_2D, RI_Util::get_Born_vonKarmen_period(*this->p_kv), this->mpi_comm);
+        }
+        return std::make_pair(std::move(Hs_2D), std::real(exx_channel.energy));
     };
 
 	// (nspin=4) the spinor H(R) rotation mixes the 4 spin channels, so they cannot be rotated
@@ -2399,6 +3111,80 @@ void Exx_LRI<Tdata>::cal_exx_elec(const std::vector<std::map<TA, std::map<TAC, R
 
 	this->Hexxs.resize(this->runtime.nspin);
 	this->Eexx = 0;
+#ifdef __GDLA
+	// For collinear AFM (nspin=2) where a pure fractional translation maps spin-up
+	// density onto spin-down density, contract spin 0 only and shift H(R) to spin 1.
+	const char* afm_switch = std::getenv("ABACUS_EXX_AFM_SPINFLIP");
+	if (this->gdla_ && this->runtime.nspin == 2 && Ds.size() == 2 &&
+	    !this->use_rotated_n0_long_range && !(afm_switch && std::string(afm_switch) == "0"))
+	{
+		const std::array<int, 3> period = RI_Util::get_Born_vonKarmen_period(*this->p_kv);
+		std::array<double, 3> phase_shift{{0.0, 0.0, 0.0}};
+		const bool phase_ok = ExxLriDetail::find_afm_bloch_phase_shift(*this->p_kv, period, phase_shift);
+		// Periodic Loop3 wraps cells with +1 (no Bloch boundary sign), so restrict
+		// automatic AFM spin-flip reduction to periodic meshes where k0 * P is integer.
+		const bool periodic_mesh = phase_ok
+		    && std::abs(phase_shift[0] - std::round(phase_shift[0])) <= 1e-6
+		    && std::abs(phase_shift[1] - std::round(phase_shift[1])) <= 1e-6
+		    && std::abs(phase_shift[2] - std::round(phase_shift[2])) <= 1e-6;
+		if (phase_ok && !periodic_mesh && this->runtime.rank == 0)
+		{
+			this->runtime.log << " EXX AFM spin-flip translation: skipped for shifted k-mesh phase("
+			                  << phase_shift[0] << "," << phase_shift[1] << "," << phase_shift[2]
+			                  << "), contracting both spins" << std::endl;
+		}
+		const std::vector<ExxLriDetail::AfmShift> candidates =
+		    periodic_mesh ? ExxLriDetail::find_afm_translations(ucell, 1e-6) : std::vector<ExxLriDetail::AfmShift>{};
+		// Ds[0] and Ds[1] hold partial zero-padded blocks per 2D rank; gather full
+		// blocks via blocks_to_2D before comparing T(D_up) against D_down.
+		std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> full_d1;
+		if (!candidates.empty())
+		{
+			std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> d1_copy = Ds[1];
+			full_d1 = ExxLriDetail::blocks_to_2D(
+			    this->mpi_comm, std::move(d1_copy), std::get<0>(judge[1]), std::get<1>(judge[1]));
+		}
+		for (std::size_t ic = 0; ic < candidates.size(); ++ic)
+		{
+			std::map<TA, std::map<TAC, RI::Tensor<Tdata>>> shifted_d0;
+			int shifted_ok = ExxLriDetail::shift_blocks_translation(
+			                     Ds[0], candidates[ic], period, shifted_d0, phase_shift)
+			                 ? 1
+			                 : 0;
+			MPI_Allreduce(MPI_IN_PLACE, &shifted_ok, 1, MPI_INT, MPI_MIN, this->mpi_comm);
+			if (!shifted_ok)
+			{
+				continue;
+			}
+			const auto aligned_d0 = ExxLriDetail::blocks_to_2D(
+			    this->mpi_comm, std::move(shifted_d0), std::get<0>(judge[1]), std::get<1>(judge[1]));
+			double scale = 0.0;
+			std::array<int, 5> max_key{{0, 0, 0, 0, 0}};
+			double deviation = ExxLriDetail::compare_block_maps(aligned_d0, full_d1, &scale, &max_key);
+			MPI_Allreduce(MPI_IN_PLACE, &deviation, 1, MPI_DOUBLE, MPI_MAX, this->mpi_comm);
+			MPI_Allreduce(MPI_IN_PLACE, &scale, 1, MPI_DOUBLE, MPI_MAX, this->mpi_comm);
+			const bool ok = deviation <= 1e-10 * std::max(scale, 1.0);
+			if (this->runtime.rank == 0)
+			{
+				this->runtime.log << " EXX AFM spin-flip translation: deviation " << deviation
+				                  << " max|D| " << scale
+				                  << " phase(" << phase_shift[0] << "," << phase_shift[1] << "," << phase_shift[2] << ")"
+				                  << " key(" << max_key[0] << "," << max_key[1]
+				                  << "," << max_key[2] << "," << max_key[3] << "," << max_key[4] << ")"
+				                  << (ok ? ", contracting spin 0 only" : ", contracting both spins")
+				                  << std::endl;
+			}
+			if (ok)
+			{
+				this->afm_spin_flip_.valid = true;
+				this->afm_spin_flip_.perm = candidates[ic].perm;
+				this->afm_spin_flip_.shift_d = candidates[ic].shift_d;
+				this->afm_spin_flip_.phase_shift = phase_shift;
+				break;
+			}
+		}
+	}
+#endif
 	for(int is=0; is<this->runtime.nspin; ++is)
 	{
 		const std::string suffix = ((this->runtime.cal_force || this->runtime.cal_stress) ? std::to_string(is) : "");
@@ -2423,6 +3209,32 @@ void Exx_LRI<Tdata>::cal_exx_elec(const std::vector<std::map<TA, std::map<TAC, R
         }
         else
         {
+            if (is == 0 && this->afm_spin_flip_.valid)
+            {
+                const std::array<int, 3> period = RI_Util::get_Born_vonKarmen_period(*this->p_kv);
+                ExxLriDetail::AfmShift shift;
+                shift.perm = this->afm_spin_flip_.perm;
+                shift.shift_d = this->afm_spin_flip_.shift_d;
+                if (!ExxLriDetail::shift_blocks_to_2D_unique(
+                        this->mpi_comm,
+                        short_channel.first,
+                        shift,
+                        period,
+                        this->afm_spin_flip_.phase_shift,
+                        std::get<0>(judge[0]),
+                        std::get<1>(judge[0]),
+                        std::get<0>(judge[1]),
+                        std::get<1>(judge[1]),
+                        this->Hexxs[1]))
+                {
+                    throw std::runtime_error("AFM spin-flip shift collision while restoring H_down(R)");
+                }
+                this->Hexxs[0] = std::move(short_channel.first);
+                this->Eexx = 2.0 * short_channel.second;
+                post_process_Hexx(this->Hexxs[0]);
+                post_process_Hexx(this->Hexxs[1]);
+                break;
+            }
             this->Hexxs[is] = std::move(short_channel.first);
             this->Eexx += short_channel.second;
         }
@@ -2463,6 +3275,25 @@ void Exx_LRI<Tdata>::cal_exx_elec_soc(
 	this->Hexxs.assign(4, {});
 	this->Eexx = 0.0;
 
+	// Without magnetization the density is time-reversal invariant. C and V are real, so the
+	// exchange blocks then follow the density: H_dd = conj(H_uu) and H_du = -conj(H_ud).
+	// Contract only uu and ud when the density satisfies this to round-off.
+	bool time_reversal = false;
+#ifdef __GDLA
+	const char* trs_switch = std::getenv("ABACUS_EXX_SOC_TRS");
+	if (this->gdla_ && !(trs_switch && std::string(trs_switch) == "0"))
+	{
+		double scale = 0.0;
+		double deviation = ExxLriDetail::soc_time_reversal_deviation(Ds, &scale);
+		MPI_Allreduce(MPI_IN_PLACE, &deviation, 1, MPI_DOUBLE, MPI_MAX, this->mpi_comm);
+		MPI_Allreduce(MPI_IN_PLACE, &scale, 1, MPI_DOUBLE, MPI_MAX, this->mpi_comm);
+		time_reversal = deviation <= 1e-10 * std::max(scale, 1.0);
+		GlobalV::ofs_running << " EXX SOC time reversal: deviation " << deviation << " max|D| " << scale
+		                     << (time_reversal ? ", contracting uu and ud only" : ", contracting all four blocks")
+		                     << std::endl;
+	}
+#endif
+
 	struct ChannelSpec
 	{
 		std::string cv_suffix;
@@ -2482,25 +3313,58 @@ void Exx_LRI<Tdata>::cal_exx_elec_soc(
 		for (int is = 0; is < 4; ++is)
 		{
 			ds_suffix[is] = std::to_string(is) + channel.ds_tail;
-			this->exx_lri.set_Ds(Ds[is], this->info.dm_threshold, ds_suffix[is]);
-			this->exx_lri.cal_Hs({channel.cv_suffix, channel.cv_suffix, ds_suffix[is]});
+			if (time_reversal && is >= 2)
+			{
+				// dd from uu, du from ud; forces and stresses still need the density.
+				if (this->runtime.cal_force || this->runtime.cal_stress)
+					{ this->exx_lri.post_2D.saves["Ds_" + ds_suffix[is]] = this->exx_lri.post_2D.set_tensors_map2(Ds[is]); }
+				Hs_irreducible[is] = ExxLriDetail::conj_blocks(Hs_irreducible[is == 3 ? 0 : 1], is == 3 ? 1.0 : -1.0);
+				continue;
+			}
+#ifdef __GDLA
+            if (this->gdla_)
+            {
+                this->gdla_contract(Ds[is], ds_suffix[is]);
+            }
+            else
+#endif
+            {
+                this->exx_lri.set_Ds(Ds[is], this->info.dm_threshold, ds_suffix[is]);
+                this->exx_lri.cal_Hs({channel.cv_suffix, channel.cv_suffix, ds_suffix[is]});
+            }
 			ExxLriDetail::maybe_print_weighted_short_stats(
 				this->exx_lri, this->info, ds_suffix[is], channel.cv_suffix, this->runtime.rank);
+			ModuleBase::timer::start("Exx_LRI", "Hs_to_post2D");
 			Hs_irreducible[is] = this->exx_lri.post_2D.set_tensors_map2(this->exx_lri.Hs);
+			ModuleBase::timer::end("Exx_LRI", "Hs_to_post2D");
 		}
 
 		auto Hs_full = p_symrot->restore_HR_nspin4(
 			ucell.symm, ucell.atoms, ucell.st, 'H', Hs_irreducible);
+		bool gdla = false;
+#ifdef __GDLA
+		gdla = static_cast<bool>(this->gdla_);
+#endif
 		for (int is = 0; is < 4; ++is)
 		{
-			this->exx_lri.energy = this->exx_lri.post_2D.cal_energy(
-				this->exx_lri.post_2D.saves["Ds_" + ds_suffix[is]],
-				this->exx_lri.post_2D.set_tensors_map2(Hs_full[is]));
-			auto Hs_channel = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
-				this->mpi_comm,
-				std::move(Hs_full[is]),
-				std::get<0>(judge[is]),
-				std::get<1>(judge[is]));
+			if (!gdla)
+			{
+				this->exx_lri.energy = this->exx_lri.post_2D.cal_energy(
+					this->exx_lri.post_2D.saves["Ds_" + ds_suffix[is]],
+					this->exx_lri.post_2D.set_tensors_map2(Hs_full[is]));
+			}
+			ModuleBase::timer::start("Exx_LRI", "Hs_to_2D");
+			auto Hs_channel = ExxLriDetail::blocks_to_2D(this->mpi_comm,
+			                                             std::move(Hs_full[is]),
+			                                             std::get<0>(judge[is]),
+			                                             std::get<1>(judge[is]));
+			ModuleBase::timer::end("Exx_LRI", "Hs_to_2D");
+			if (gdla)
+			{
+				this->exx_lri.energy = ExxLriDetail::split_energy(
+					Ds[ExxLriDetail::transposed_spin_channel(is, 4)], Hs_channel,
+					RI_Util::get_Born_vonKarmen_period(*this->p_kv), this->mpi_comm);
+			}
 			this->Hexxs[is] = this->Hexxs[is].empty()
 				? std::move(Hs_channel)
 				: LRI_CV_Tools::add(this->Hexxs[is], Hs_channel);
@@ -2520,10 +3384,19 @@ void Exx_LRI<Tdata>::post_process_Hexx( std::map<TA, std::map<TAC, RI::Tensor<Td
 {
 	ModuleBase::TITLE("Exx_LRI","post_process_Hexx");
 	constexpr Tdata frac = -1 * 2;								// why?	Hartree to Ry?
-	const std::function<void(RI::Tensor<Tdata>&)>
-		multiply_frac = [&frac](RI::Tensor<Tdata> &t)
-		{ t = t*frac; };
-	RI::Map_Operator::for_each( Hexxs_io, multiply_frac );
+	// A block may share its storage with another map, so each one is replaced by a new tensor.
+	std::vector<RI::Tensor<Tdata>*> blocks;
+	for (auto& outer : Hexxs_io)
+	{
+		for (auto& inner : outer.second) { blocks.push_back(&inner.second); }
+	}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+	for (long ib = 0; ib < static_cast<long>(blocks.size()); ++ib)
+	{
+		*blocks[ib] = *blocks[ib] * frac;
+	}
 }
 
 template<typename Tdata>

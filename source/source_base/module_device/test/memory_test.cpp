@@ -184,6 +184,23 @@ TEST_F(TestModulePsiMemory, set_memory_op_double_gpu)
     }
 }
 
+TEST_F(TestModulePsiMemory, set_memory_2d_preserves_padding_gpu)
+{
+    constexpr size_t pitch = 6;
+    constexpr size_t width = 4;
+    constexpr size_t height = 3;
+    thrust::device_vector<double> device(xx.begin(), xx.end());
+    auto* ptr = thrust::raw_pointer_cast(device.data());
+    base_device::memory::set_memory_2d_op<double, base_device::DEVICE_GPU>()(ptr, pitch, 0, width, height);
+    const thrust::host_vector<double> actual(device);
+    for (size_t i = 0; i < xx.size(); ++i)
+    {
+        const bool reset = i / pitch < height && i % pitch < width;
+        const double expected = reset ? 0.0 : xx[i];
+        EXPECT_EQ(actual[i], expected);
+    }
+}
+
 TEST_F(TestModulePsiMemory, set_memory_op_complex_double_gpu)
 {
     thrust::device_ptr<std::complex<double>> dz_xx = thrust::device_malloc<std::complex<double>>(z_xx.size());

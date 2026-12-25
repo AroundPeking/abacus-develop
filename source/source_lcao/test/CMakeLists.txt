@@ -3,6 +3,24 @@ abacus_disable_feature_definitions(__CUDA)
 abacus_disable_feature_definitions(__ROCM)
 
 if(ENABLE_LCAO)
+add_executable(test_overlap_harmonics test_overlap_harmonics.cpp)
+add_test(NAME MODULE_LCAO_overlap_harmonics COMMAND test_overlap_harmonics)
+
+add_executable(test_radial_simpson test_radial_simpson.cpp
+  ${ABACUS_SOURCE_DIR}/source_base/math_integral.cpp)
+add_test(NAME MODULE_LCAO_radial_simpson COMMAND test_radial_simpson)
+
+AddTest(
+  TARGET MODULE_LCAO_center2orb_components_test
+  LIBS parameter base device
+  SOURCES test_center2orb_components.cpp
+    ../center2orb.cpp
+    ../center2orb_orb11.cpp
+    ../center2orb_orb21.cpp
+    ${ABACUS_SOURCE_DIR}/source_basis/module_ao/orb_atomic_lm.cpp
+    ${ABACUS_SOURCE_DIR}/source_basis/module_ao/orb_gaunt_table.cpp
+)
+
 AddTest(
   TARGET MODULE_LCAO_init_dm_from_file_test
   LIBS parameter base device symmetry

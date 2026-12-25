@@ -386,4 +386,86 @@ TEST(RpaOverlapWriter, LegacyAndV1ProjectionShards)
         }
     }
 }
+
+TEST(RpaOverlapWriter, DistributedGammaProjection)
+{
+    const MPICommGroup world(MPI_COMM_WORLD);
+    const std::vector<std::size_t> small{83, 176};
+    const std::vector<std::size_t> full{141, 193};
+    const std::vector<Point> points{Point(0., 0., 0.)};
+    const std::vector<double> weights{1.5};
+    const ModuleRI::OverlapOutput out{small, full, points, weights, 1, 1, world.grank};
+    const std::string prefix = "distributed_gamma_";
+    // A 2x2 block across the atom boundary, a discarded eigenvalue,
+    // unequal atom widths and, for three ranks, one empty output shard.
+    const ModuleRI::GammaPair fill = [&](int i, int j, bool cross, double* dst, int ld)
+    {
+        const int first = i == 0 ? 0 : 83;
+        const int start = j == 0 ? 0 : (cross ? 141 : 83);
+        const int cols = cross ? full[j] : small[j];
+        for (int v = 0; v < cols; ++v)
+        {
+            for (int u = 0; u < static_cast<int>(small[i]); ++u)
+            {
+                const int r = first + u;
+                const int c = start + v;
+                double value = 0.;
+                if (cross) value = r + 0.25 * c;
+                else if (r == c) value = r == 258 ? 1.e-6 : 2.;
+                else if ((r == 82 && c == 83) || (r == 83 && c == 82)) value = 1.;
+                dst[v * ld + u] += value;
+            }
+        }
+    };
+    const bool used = ModuleRI::write_distributed_gamma(out, prefix, 0.001, MPI_COMM_WORLD, world.gsize, fill);
+    ASSERT_TRUE(used);
+    if (world.grank != 0) return;
+    std::vector<int> seen(4);
+    for (int rank = 0; rank < world.gsize; ++rank)
+    {
+        const std::string file = prefix + std::to_string(rank) + ".txt";
+        std::ifstream f(file, std::ios::binary);
+        ASSERT_TRUE(f.is_open());
+        ASSERT_EQ(read_binary<int>(f), -30241621);
+        const int count = read_binary<int>(f);
+        std::int64_t offset = 8 + 44 * count;
+        for (int k = 0; k < count; ++k)
+        {
+            ASSERT_EQ(read_binary<int>(f), 1);
+            ASSERT_EQ(read_binary<int>(f), 259);
+            ASSERT_EQ(read_binary<int>(f), 334);
+            const int a = read_binary<int>(f) - 1;
+            const int b = read_binary<int>(f);
+            const int c = read_binary<int>(f) - 1;
+            const int d = read_binary<int>(f);
+            ASSERT_TRUE((a == 0 && b == 83) || (a == 83 && b == 259));
+            ASSERT_TRUE((c == 0 && d == 141) || (c == 141 && d == 334));
+            ++seen[2 * (a != 0) + (c != 0)];
+            ASSERT_DOUBLE_EQ(read_binary<double>(f), 0.75);
+            ASSERT_EQ(read_binary<std::int64_t>(f), offset);
+            const std::streampos next = f.tellg();
+            f.seekg(offset);
+            for (int r = a; r < b; ++r)
+            {
+                for (int col = c; col < d; ++col)
+                {
+                    const double x = r + 0.25 * col;
+                    double expected = x / 2.;
+                    if (r == 82) expected = (x - 1.) / 3.;
+                    if (r == 83) expected = (x + 1.) / 3.;
+                    if (r == 258) expected = 0.;
+                    const Complex actual = read_binary<Complex>(f);
+                    ASSERT_NEAR(std::abs(actual - expected), 0., tolerance);
+                }
+            }
+            ASSERT_TRUE(f.good());
+            offset += (b - a) * (d - c) * sizeof(Complex);
+            f.seekg(next);
+        }
+        f.seekg(0, std::ios::end);
+        EXPECT_EQ(f.tellg(), std::streampos(offset));
+        std::remove(file.c_str());
+    }
+    for (int count : seen) EXPECT_EQ(count, 1);
+}
 } // namespace

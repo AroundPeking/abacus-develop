@@ -6,7 +6,10 @@
 #include "source_io/module_hs/write_hs_sparse.h"
 #include "source_lcao/module_ri/serialization_cereal.h"
 #include <RI/global/Tensor.h>
+#include <fstream>
 #include <map>
+#include <string>
+#include <type_traits>
 
 namespace ModuleIO
 {
@@ -19,7 +22,22 @@ namespace ModuleIO
         Hexxs.resize(nspin);
         for (int is = 0;is < nspin;++is)
         {
-            ModuleIO::csrFileReader<Tdata> csr(file_name + "_" + std::to_string(is) + ".csr");
+            const std::string path = file_name + "_" + std::to_string(is) + ".csr";
+            if (std::is_same<Tdata, double>::value)
+            {
+                std::ifstream lines(path);
+                std::string line;
+                while (std::getline(lines, line))
+                {
+                    const std::size_t begin = line.find_first_not_of(" \t");
+                    if (begin != std::string::npos && line[begin] == '(')
+                    {
+                        const std::string message = path + " stores complex values; set exx_real_number 0 to read it.";
+                        ModuleBase::WARNING_QUIT("read_Hexxs_csr", message);
+                    }
+                }
+            }
+            ModuleIO::csrFileReader<Tdata> csr(path);
             int nR = csr.getNumberOfR();
             int nbasis = csr.getMatrixDimension();
             // allocate Hexxs[is]
