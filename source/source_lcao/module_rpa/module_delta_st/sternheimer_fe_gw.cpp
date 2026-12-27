@@ -11,6 +11,9 @@
 #include <fstream>
 #include <iomanip>
 #include <sys/stat.h>
+#ifdef __MPI
+#include <mpi.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -627,6 +630,12 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
     std::fflush(stderr);
 
     // Stage 1: Solve FE Green's function at all nk p-points (16 positive frequencies only!)
+    int mpi_rank = 0;
+    int mpi_size = 1;
+#ifdef __MPI
+    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
+#endif
     const auto t_solve0 = std::chrono::steady_clock::now();
     int nbands = 0;
     struct PPointData
@@ -653,11 +662,12 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
 
     for (int ip = 0; ip < nk; ++ip)
     {
+        if (ip % mpi_size != mpi_rank) continue;
         const auto tp0 = std::chrono::steady_clock::now();
         std::vector<std::vector<std::complex<double>>> psi_k;
         std::vector<double> eig_ry;
         input.kpoint_wavefunctions_provider(ip, psi_k, eig_ry);
-        if (ip == 0) { nbands = static_cast<int>(psi_k.size()); result.nbands = nbands; }
+        if (nbands == 0) { nbands = static_cast<int>(psi_k.size()); result.nbands = nbands; }
 
         double p_cart[3];
         reduced_to_cart(input.kpoints_reduced[ip], p_cart);
@@ -774,10 +784,61 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
             gw_eval_fe_block_at_quad(quad_cache, ns, dy_sin_nodal.data(), pd.dy_sin_quad[itau].data());
         }
         const double tp_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
-        std::fprintf(stderr, "[FE-GW] p %d/%d nctrl=%d max_iter=%d max_res=%.2e elapsed_s=%.2f\n",
-                     ip + 1, nk, pd.nctrl, gres.max_iterations, gres.max_relative_residual, tp_s);
-        std::fflush(stderr);
+        if (mpi_rank == 0)
+        {
+            std::fprintf(stderr, "[FE-GW] p %d/%d nctrl=%d max_iter=%d max_res=%.2e elapsed_s=%.2f\n",
+                         ip + 1, nk, pd.nctrl, gres.max_iterations, gres.max_relative_residual, tp_s);
+            std::fflush(stderr);
+        }
     }
+#ifdef __MPI
+    if (mpi_size > 1)
+    {
+        const auto t_sync0 = std::chrono::steady_clock::now();
+        MPI_Bcast(&nbands, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        result.nbands = nbands;
+        int max_iter_global = result.max_iterations;
+        double max_res_global = result.max_relative_residual;
+        int all_conv_local = result.all_converged ? 1 : 0;
+        int all_conv_global = 1;
+        MPI_Allreduce(&result.max_iterations, &max_iter_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(&result.max_relative_residual, &max_res_global, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(&all_conv_local, &all_conv_global, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        result.max_iterations = max_iter_global;
+        result.max_relative_residual = max_res_global;
+        result.all_converged = (all_conv_global != 0);
+        for (int ip = 0; ip < nk; ++ip)
+        {
+            const int owner = ip % mpi_size;
+            auto& pd = pdata[ip];
+            MPI_Bcast(&pd.nctrl, 1, MPI_INT, owner, MPI_COMM_WORLD);
+            if (mpi_rank != owner)
+            {
+                pd.f_energies_ha.resize(static_cast<std::size_t>(pd.nctrl));
+                pd.u_quad.resize(static_cast<std::size_t>(nquad) * nbands);
+                pd.f_quad.resize(static_cast<std::size_t>(nquad) * pd.nctrl);
+                pd.z_quad.resize(static_cast<std::size_t>(nquad) * ns);
+                pd.dy_cos_quad.assign(nfreq, std::vector<std::complex<double>>(static_cast<std::size_t>(nquad) * ns));
+                pd.dy_sin_quad.assign(nfreq, std::vector<std::complex<double>>(static_cast<std::size_t>(nquad) * ns));
+            }
+            MPI_Bcast(pd.f_energies_ha.data(), pd.nctrl, MPI_DOUBLE, owner, MPI_COMM_WORLD);
+            MPI_Bcast(pd.u_quad.data(), 2 * nquad * nbands, MPI_DOUBLE, owner, MPI_COMM_WORLD);
+            MPI_Bcast(pd.f_quad.data(), 2 * nquad * pd.nctrl, MPI_DOUBLE, owner, MPI_COMM_WORLD);
+            MPI_Bcast(pd.z_quad.data(), 2 * nquad * ns, MPI_DOUBLE, owner, MPI_COMM_WORLD);
+            for (int itau = 0; itau < nfreq; ++itau)
+            {
+                MPI_Bcast(pd.dy_cos_quad[itau].data(), 2 * nquad * ns, MPI_DOUBLE, owner, MPI_COMM_WORLD);
+                MPI_Bcast(pd.dy_sin_quad[itau].data(), 2 * nquad * ns, MPI_DOUBLE, owner, MPI_COMM_WORLD);
+            }
+        }
+        if (mpi_rank == 0)
+        {
+            const double t_sync = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_sync0).count();
+            std::fprintf(stderr, "[FE-GW] Stage-1 MPI sync (ranks=%d) completed in %.2f s\n", mpi_size, t_sync);
+            std::fflush(stderr);
+        }
+    }
+#endif
     result.solve_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_solve0).count();
 
     // Stage 2: Contract in imaginary time tau over all q-points
@@ -802,6 +863,7 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
 
     for (int iq = 0; iq < nk; ++iq)
     {
+        if (iq % mpi_size != mpi_rank) continue;
         // Prefer raw W_q_<iq>_itau_<itau>.bin (paired with exact V_grid^{-1}) if present; else legacy K_q_*.bin.
         const std::string w0_path = input.wc_dir + "/W_q_" + std::to_string(iq) + "_itau_0.bin";
         const std::string k0_path = input.wc_dir + "/K_q_" + std::to_string(iq) + "_itau_0.bin";
@@ -1094,12 +1156,26 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
             }
         }
         const double tq_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tq0).count();
-        std::fprintf(stderr, "[FE-GW] q %d/%d contracted %d k-points in %.2f s\n", iq + 1, nk, ntk, tq_s);
-        std::fflush(stderr);
+        if (mpi_rank == 0)
+        {
+            std::fprintf(stderr, "[FE-GW] q %d/%d contracted %d k-points in %.2f s\n", iq + 1, nk, ntk, tq_s);
+            std::fflush(stderr);
+        }
     }
+#ifdef __MPI
+    if (mpi_size > 1)
+    {
+        MPI_Allreduce(MPI_IN_PLACE, sigc_det_pos.data(), static_cast<int>(sigc_det_pos.size()), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, sigc_det_neg.data(), static_cast<int>(sigc_det_neg.size()), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, sigc_comp_cos.data(), static_cast<int>(sigc_comp_cos.size()), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, sigc_comp_sin.data(), static_cast<int>(sigc_comp_sin.size()), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    }
+#endif
     result.contract_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_con0).count();
 
-    // Stage 3: Transform tau -> iw and write text outputs
+    // Stage 3: Transform tau -> iw and write text outputs (rank 0 only)
+    if (mpi_rank == 0)
+    {
     mkdir(input.out_dir.c_str(), 0755);
     std::ofstream f_det(input.out_dir + "/sigc_fe_gw_det.txt");
     std::ofstream f_cmp(input.out_dir + "/sigc_fe_gw_comp.txt");
@@ -1136,9 +1212,13 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
             }
         }
     }
-    std::fprintf(stderr, "[FE-GW] COMPLETE solve_s=%.2f contract_s=%.2f out_dir=%s\n",
-                 result.solve_seconds, result.contract_seconds, input.out_dir.c_str());
+    std::fprintf(stderr, "[FE-GW] COMPLETE solve_s=%.2f contract_s=%.2f out_dir=%s (mpi_size=%d)\n",
+                 result.solve_seconds, result.contract_seconds, input.out_dir.c_str(), mpi_size);
     std::fflush(stderr);
+    }
+#ifdef __MPI
+    if (mpi_size > 1) { MPI_Barrier(MPI_COMM_WORLD); }
+#endif
     return result;
 }
 

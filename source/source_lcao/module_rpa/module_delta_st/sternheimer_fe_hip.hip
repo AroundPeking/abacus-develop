@@ -1885,11 +1885,23 @@ struct HipContext
         {
             dev = std::atoi(lr) % ndev;
         }
-        else if (const char* lr = std::getenv("SLURM_LOCALID"))
+        else if (const char* lr = std::getenv("MPI_LOCALRANKID"))
+        {
+            dev = std::atoi(lr) % ndev;
+        }
+        else if (const char* lr = std::getenv("I_MPI_LOCAL_RANK"))
         {
             dev = std::atoi(lr) % ndev;
         }
         else if (const char* lr = std::getenv("PMI_LOCAL_RANK"))
+        {
+            dev = std::atoi(lr) % ndev;
+        }
+        else if (const char* lr = std::getenv("PMI_RANK"))
+        {
+            dev = std::atoi(lr) % ndev;
+        }
+        else if (const char* lr = std::getenv("SLURM_LOCALID"))
         {
             dev = std::atoi(lr) % ndev;
         }
