@@ -2050,7 +2050,7 @@ std::vector<SternheimerDeltaGridFunction> build_lcao_grid_functions_from_coeffic
             }
 #pragma omp parallel
             {
-                mkl_set_num_threads_local(1);
+                sternheimer_weak_q_detail::InnerThreadsGuard inner_threads(1);
                 std::vector<double> buf_re;
                 std::vector<double> buf_im;
 #pragma omp for schedule(dynamic, 2)
@@ -2065,10 +2065,10 @@ std::vector<SternheimerDeltaGridFunction> build_lcao_grid_functions_from_coeffic
                         const int N = static_cast<int>(nstates);
                         buf_re.resize(static_cast<std::size_t>(M) * nstates);
                         buf_im.resize(static_cast<std::size_t>(M) * nstates);
-                        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K,
-                                    1.0, e.active_vals.data(), K, fi.C_re.data(), N, 0.0, buf_re.data(), N);
-                        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K,
-                                    1.0, e.active_vals.data(), K, fi.C_im.data(), N, 0.0, buf_im.data(), N);
+                        BlasConnector::gemm('N', 'N', N, M, K,
+                                            1.0, fi.C_re.data(), N, e.active_vals.data(), K, 0.0, buf_re.data(), N);
+                        BlasConnector::gemm('N', 'N', N, M, K,
+                                            1.0, fi.C_im.data(), N, e.active_vals.data(), K, 0.0, buf_im.data(), N);
                         for (std::size_t s = 0; s != nstates; ++s)
                         {
                             auto* dst = functions[s].values.data();
@@ -2082,7 +2082,6 @@ std::vector<SternheimerDeltaGridFunction> build_lcao_grid_functions_from_coeffic
                         }
                     }
                 }
-                mkl_set_num_threads_local(0);
             }
             return functions;
         }
