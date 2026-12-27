@@ -4132,5 +4132,347 @@ bool contract_sternheimer_fe_chi0_hip(
     return true;
 }
 
+
+namespace
+{
+
+__global__ void k_fegw_build_M(
+    int nquad, int ntb, int n2,
+    const hipDoubleComplex* __restrict__ phase_G,
+    const hipDoubleComplex* __restrict__ uk,
+    const hipDoubleComplex* __restrict__ rhs,
+    hipDoubleComplex* __restrict__ dst)
+{
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(nquad) * ntb * n2;
+    if (idx >= total) { return; }
+    const int q = static_cast<int>(idx % static_cast<std::size_t>(nquad));
+    const std::size_t col = idx / static_cast<std::size_t>(nquad);
+    const int ib = static_cast<int>(col / static_cast<std::size_t>(n2));
+    const int j = static_cast<int>(col % static_cast<std::size_t>(n2));
+    const hipDoubleComplex pg = phase_G[q];
+    const hipDoubleComplex u = uk[static_cast<std::size_t>(ib) * nquad + q];
+    const hipDoubleComplex r = rhs[static_cast<std::size_t>(j) * nquad + q];
+    const double tx = pg.x * u.x + pg.y * u.y;
+    const double ty = pg.y * u.x - pg.x * u.y;
+    dst[idx] = make_hipDoubleComplex(tx * r.x - ty * r.y, tx * r.y + ty * r.x);
+}
+
+__global__ void k_fegw_det_reduce(
+    int nch, int nctrl, int ntb, int nfreq, int itk, int itau,
+    double inv_nq, double mu_ha, double tau,
+    const double* __restrict__ f_energies,
+    const hipDoubleComplex* __restrict__ X,
+    const hipDoubleComplex* __restrict__ KX,
+    double* __restrict__ d_pos,
+    double* __restrict__ d_neg)
+{
+    const int ib = blockIdx.x;
+    if (ib >= ntb) { return; }
+    __shared__ double sh_pos[256];
+    __shared__ double sh_neg[256];
+    double lp = 0.0, ln = 0.0;
+    const std::size_t ntot = static_cast<std::size_t>(nctrl) * nch;
+    const std::size_t base = static_cast<std::size_t>(ib) * ntot;
+    for (std::size_t t = threadIdx.x; t < ntot; t += blockDim.x)
+    {
+        const int a = static_cast<int>(t / static_cast<std::size_t>(nch));
+        const hipDoubleComplex xa = X[base + t];
+        const hipDoubleComplex kxa = KX[base + t];
+        const double w_re = xa.x * kxa.x + xa.y * kxa.y;
+        const double de = f_energies[a] - mu_ha;
+        if (de > 0.0) { lp += exp(-de * tau) * w_re; }
+        else          { ln -= exp( de * tau) * w_re; }
+    }
+    sh_pos[threadIdx.x] = lp;
+    sh_neg[threadIdx.x] = ln;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1)
+    {
+        if (threadIdx.x < stride)
+        {
+            sh_pos[threadIdx.x] += sh_pos[threadIdx.x + stride];
+            sh_neg[threadIdx.x] += sh_neg[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+    {
+        const std::size_t out_i = (static_cast<std::size_t>(itk) * ntb + ib) * nfreq + itau;
+        d_pos[out_i] = inv_nq * sh_pos[0];
+        d_neg[out_i] = inv_nq * sh_neg[0];
+    }
+}
+
+__global__ void k_fegw_stoch_reduce(
+    int nch, int ns, int ntb, int nfreq, int itk, int itau, int is_sin,
+    double inv_nq, double inv_ns,
+    const hipDoubleComplex* __restrict__ U,
+    const hipDoubleComplex* __restrict__ KV,
+    double* __restrict__ d_out)
+{
+    const int ib = blockIdx.x;
+    if (ib >= ntb) { return; }
+    __shared__ double sh[256];
+    double loc = 0.0;
+    const std::size_t ntot = static_cast<std::size_t>(ns) * nch;
+    const std::size_t base = static_cast<std::size_t>(ib) * ntot;
+    for (std::size_t t = threadIdx.x; t < ntot; t += blockDim.x)
+    {
+        const hipDoubleComplex u = U[base + t];
+        const hipDoubleComplex kv = KV[base + t];
+        if (is_sin == 0) { loc += u.x * kv.x + u.y * kv.y; }
+        else             { loc += u.x * kv.y - u.y * kv.x; }
+    }
+    sh[threadIdx.x] = loc;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1)
+    {
+        if (threadIdx.x < stride) { sh[threadIdx.x] += sh[threadIdx.x + stride]; }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+    {
+        const std::size_t out_i = (static_cast<std::size_t>(itk) * ntb + ib) * nfreq + itau;
+        d_out[out_i] = -inv_nq * inv_ns * sh[0];
+    }
+}
+
+struct FeGwContractWorkspace
+{
+    hipDoubleComplex* d_WPhi = nullptr; std::size_t cap_WPhi = 0;
+    hipDoubleComplex* d_KT   = nullptr; std::size_t cap_KT = 0;
+    hipDoubleComplex* d_pg   = nullptr; std::size_t cap_pg = 0;
+    hipDoubleComplex* d_uk   = nullptr; std::size_t cap_uk = 0;
+    hipDoubleComplex* d_rhs  = nullptr; std::size_t cap_rhs = 0;
+    double*           d_fe   = nullptr; std::size_t cap_fe = 0;
+    hipDoubleComplex* d_M    = nullptr; std::size_t cap_M = 0;
+    hipDoubleComplex* d_X    = nullptr; std::size_t cap_X = 0;
+    hipDoubleComplex* d_KX   = nullptr; std::size_t cap_KX = 0;
+    hipDoubleComplex* d_U    = nullptr; std::size_t cap_U = 0;
+    double*           d_out  = nullptr; std::size_t cap_out = 0;
+
+    template <typename T>
+    static void ensure(T*& ptr, std::size_t& cap, std::size_t need)
+    {
+        if (need <= cap) { return; }
+        if (ptr) { hipFree(ptr); ptr = nullptr; }
+        HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&ptr), need * sizeof(T)));
+        cap = need;
+    }
+
+    ~FeGwContractWorkspace()
+    {
+        if (d_WPhi) hipFree(d_WPhi);
+        if (d_KT)   hipFree(d_KT);
+        if (d_pg)   hipFree(d_pg);
+        if (d_uk)   hipFree(d_uk);
+        if (d_rhs)  hipFree(d_rhs);
+        if (d_fe)   hipFree(d_fe);
+        if (d_M)    hipFree(d_M);
+        if (d_X)    hipFree(d_X);
+        if (d_KX)   hipFree(d_KX);
+        if (d_U)    hipFree(d_U);
+        if (d_out)  hipFree(d_out);
+    }
+};
+
+FeGwContractWorkspace& get_fegw_ws()
+{
+    static FeGwContractWorkspace ws;
+    return ws;
+}
+
+} // anonymous namespace
+
+bool contract_sternheimer_fe_gw_q_hip(
+    int nquad,
+    int nch,
+    int nfreq,
+    int ntb,
+    int ns,
+    int ntk,
+    double inv_nq,
+    double inv_ns,
+    double mu_ha,
+    const double* tau_ha,
+    const std::complex<double>* WPhi_q,
+    const std::vector<std::vector<std::complex<double>>>& K_T,
+    const std::vector<const std::complex<double>*>& phase_G_list,
+    const std::vector<const std::complex<double>*>& uk_list,
+    const std::vector<int>& nctrl_list,
+    const std::vector<const std::complex<double>*>& fa_list,
+    const std::vector<const double*>& f_energies_list,
+    const std::vector<const std::complex<double>*>& zs_list,
+    const std::vector<std::vector<const std::complex<double>*>>& dy_cos_list,
+    const std::vector<std::vector<const std::complex<double>*>>& dy_sin_list,
+    double* sigc_det_pos,
+    double* sigc_det_neg,
+    double* sigc_comp_cos,
+    double* sigc_comp_sin)
+{
+    if (!sternheimer_fe_hip_enabled()) { return false; }
+    if (nquad <= 0 || nch <= 0 || nfreq <= 0 || ntb <= 0 || ntk <= 0) { return true; }
+
+    std::lock_guard<std::mutex> lock(g_hip_mutex);
+    if (!g_hip_ctx) { g_hip_ctx.reset(new HipContext()); }
+    HipContext& ctx = *g_hip_ctx;
+    ctx.init_device();
+
+    FeGwContractWorkspace& ws = get_fegw_ws();
+    int max_nctrl = ns;
+    for (int itk = 0; itk < ntk; ++itk)
+    {
+        if (nctrl_list[itk] > max_nctrl) { max_nctrl = nctrl_list[itk]; }
+    }
+    const std::size_t max_cols = static_cast<std::size_t>(ntb) * max_nctrl;
+    const std::size_t st_cols = static_cast<std::size_t>(ntb) * ns;
+    const std::size_t out_n = static_cast<std::size_t>(ntk) * ntb * nfreq;
+
+    FeGwContractWorkspace::ensure(ws.d_WPhi, ws.cap_WPhi, static_cast<std::size_t>(nquad) * nch);
+    FeGwContractWorkspace::ensure(ws.d_KT,   ws.cap_KT,   static_cast<std::size_t>(nfreq) * nch * nch);
+    FeGwContractWorkspace::ensure(ws.d_pg,   ws.cap_pg,   static_cast<std::size_t>(nquad));
+    FeGwContractWorkspace::ensure(ws.d_uk,   ws.cap_uk,   static_cast<std::size_t>(ntb) * nquad);
+    FeGwContractWorkspace::ensure(ws.d_rhs,  ws.cap_rhs,  static_cast<std::size_t>(max_nctrl) * nquad);
+    FeGwContractWorkspace::ensure(ws.d_fe,   ws.cap_fe,   static_cast<std::size_t>(max_nctrl));
+    FeGwContractWorkspace::ensure(ws.d_M,    ws.cap_M,    static_cast<std::size_t>(nquad) * max_cols);
+    FeGwContractWorkspace::ensure(ws.d_X,    ws.cap_X,    static_cast<std::size_t>(nch) * max_cols);
+    FeGwContractWorkspace::ensure(ws.d_KX,   ws.cap_KX,   static_cast<std::size_t>(nch) * max_cols);
+    FeGwContractWorkspace::ensure(ws.d_U,    ws.cap_U,    static_cast<std::size_t>(nch) * st_cols);
+    FeGwContractWorkspace::ensure(ws.d_out,  ws.cap_out,  4 * out_n);
+
+    double* d_pos = ws.d_out;
+    double* d_neg = ws.d_out + out_n;
+    double* d_cos = ws.d_out + 2 * out_n;
+    double* d_sin = ws.d_out + 3 * out_n;
+    HIP_CHECK(hipMemsetAsync(ws.d_out, 0, 4 * out_n * sizeof(double), ctx.stream));
+
+    HIP_CHECK(hipMemcpyAsync(ws.d_WPhi, WPhi_q,
+                             static_cast<std::size_t>(nquad) * nch * sizeof(hipDoubleComplex),
+                             hipMemcpyHostToDevice, ctx.stream));
+    for (int itau = 0; itau < nfreq; ++itau)
+    {
+        HIP_CHECK(hipMemcpyAsync(ws.d_KT + static_cast<std::size_t>(itau) * nch * nch,
+                                 K_T[static_cast<std::size_t>(itau)].data(),
+                                 static_cast<std::size_t>(nch) * nch * sizeof(hipDoubleComplex),
+                                 hipMemcpyHostToDevice, ctx.stream));
+    }
+
+    const hipDoubleComplex one = make_hipDoubleComplex(1.0, 0.0);
+    const hipDoubleComplex zero = make_hipDoubleComplex(0.0, 0.0);
+
+    for (int itk = 0; itk < ntk; ++itk)
+    {
+        HIP_CHECK(hipMemcpyAsync(ws.d_pg, phase_G_list[itk],
+                                 static_cast<std::size_t>(nquad) * sizeof(hipDoubleComplex),
+                                 hipMemcpyHostToDevice, ctx.stream));
+        HIP_CHECK(hipMemcpyAsync(ws.d_uk, uk_list[itk],
+                                 static_cast<std::size_t>(ntb) * nquad * sizeof(hipDoubleComplex),
+                                 hipMemcpyHostToDevice, ctx.stream));
+
+        // 1) Deterministic AO-control-space contraction
+        const int nctrl = nctrl_list[itk];
+        if (nctrl > 0)
+        {
+            const int tot_cols = ntb * nctrl;
+            HIP_CHECK(hipMemcpyAsync(ws.d_rhs, fa_list[itk],
+                                     static_cast<std::size_t>(nctrl) * nquad * sizeof(hipDoubleComplex),
+                                     hipMemcpyHostToDevice, ctx.stream));
+            HIP_CHECK(hipMemcpyAsync(ws.d_fe, f_energies_list[itk],
+                                     static_cast<std::size_t>(nctrl) * sizeof(double),
+                                     hipMemcpyHostToDevice, ctx.stream));
+            const std::size_t tot_m = static_cast<std::size_t>(nquad) * tot_cols;
+            const int grid_m = static_cast<int>((tot_m + 255) / 256);
+            k_fegw_build_M<<<grid_m, 256, 0, ctx.stream>>>(
+                nquad, ntb, nctrl, ws.d_pg, ws.d_uk, ws.d_rhs, ws.d_M);
+            HIPBLAS_CHECK(zgemm_wrap(ctx.blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                                     nch, tot_cols, nquad,
+                                     &one, ws.d_WPhi, nquad, ws.d_M, nquad,
+                                     &zero, ws.d_X, nch));
+            for (int itau = 0; itau < nfreq; ++itau)
+            {
+                const hipDoubleComplex* d_kt = ws.d_KT + static_cast<std::size_t>(itau) * nch * nch;
+                HIPBLAS_CHECK(zgemm_wrap(ctx.blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                                         nch, tot_cols, nch,
+                                         &one, d_kt, nch, ws.d_X, nch,
+                                         &zero, ws.d_KX, nch));
+                k_fegw_det_reduce<<<ntb, 256, 0, ctx.stream>>>(
+                    nch, nctrl, ntb, nfreq, itk, itau,
+                    inv_nq, mu_ha, tau_ha[itau],
+                    ws.d_fe, ws.d_X, ws.d_KX, d_pos, d_neg);
+            }
+        }
+
+        // 2) Stochastic FE-complement contraction
+        if (ns > 0)
+        {
+            const int tot_cols = ntb * ns;
+            const std::size_t tot_m = static_cast<std::size_t>(nquad) * tot_cols;
+            const int grid_m = static_cast<int>((tot_m + 255) / 256);
+
+            HIP_CHECK(hipMemcpyAsync(ws.d_rhs, zs_list[itk],
+                                     static_cast<std::size_t>(ns) * nquad * sizeof(hipDoubleComplex),
+                                     hipMemcpyHostToDevice, ctx.stream));
+            k_fegw_build_M<<<grid_m, 256, 0, ctx.stream>>>(
+                nquad, ntb, ns, ws.d_pg, ws.d_uk, ws.d_rhs, ws.d_M);
+            HIPBLAS_CHECK(zgemm_wrap(ctx.blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                                     nch, tot_cols, nquad,
+                                     &one, ws.d_WPhi, nquad, ws.d_M, nquad,
+                                     &zero, ws.d_X, nch));
+
+            for (int itau = 0; itau < nfreq; ++itau)
+            {
+                const hipDoubleComplex* d_kt = ws.d_KT + static_cast<std::size_t>(itau) * nch * nch;
+                HIPBLAS_CHECK(zgemm_wrap(ctx.blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                                         nch, tot_cols, nch,
+                                         &one, d_kt, nch, ws.d_X, nch,
+                                         &zero, ws.d_KX, nch));
+
+                // Cos part
+                HIP_CHECK(hipMemcpyAsync(ws.d_rhs, dy_cos_list[itk][itau],
+                                         static_cast<std::size_t>(ns) * nquad * sizeof(hipDoubleComplex),
+                                         hipMemcpyHostToDevice, ctx.stream));
+                k_fegw_build_M<<<grid_m, 256, 0, ctx.stream>>>(
+                    nquad, ntb, ns, ws.d_pg, ws.d_uk, ws.d_rhs, ws.d_M);
+                HIPBLAS_CHECK(zgemm_wrap(ctx.blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                                         nch, tot_cols, nquad,
+                                         &one, ws.d_WPhi, nquad, ws.d_M, nquad,
+                                         &zero, ws.d_U, nch));
+                k_fegw_stoch_reduce<<<ntb, 256, 0, ctx.stream>>>(
+                    nch, ns, ntb, nfreq, itk, itau, 0,
+                    inv_nq, inv_ns, ws.d_U, ws.d_KX, d_cos);
+
+                // Sin part
+                HIP_CHECK(hipMemcpyAsync(ws.d_rhs, dy_sin_list[itk][itau],
+                                         static_cast<std::size_t>(ns) * nquad * sizeof(hipDoubleComplex),
+                                         hipMemcpyHostToDevice, ctx.stream));
+                k_fegw_build_M<<<grid_m, 256, 0, ctx.stream>>>(
+                    nquad, ntb, ns, ws.d_pg, ws.d_uk, ws.d_rhs, ws.d_M);
+                HIPBLAS_CHECK(zgemm_wrap(ctx.blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                                         nch, tot_cols, nquad,
+                                         &one, ws.d_WPhi, nquad, ws.d_M, nquad,
+                                         &zero, ws.d_U, nch));
+                k_fegw_stoch_reduce<<<ntb, 256, 0, ctx.stream>>>(
+                    nch, ns, ntb, nfreq, itk, itau, 1,
+                    inv_nq, inv_ns, ws.d_U, ws.d_KX, d_sin);
+            }
+        }
+    }
+
+    std::vector<double> h_out(4 * out_n);
+    HIP_CHECK(hipMemcpyAsync(h_out.data(), ws.d_out, 4 * out_n * sizeof(double),
+                             hipMemcpyDeviceToHost, ctx.stream));
+    HIP_CHECK(hipStreamSynchronize(ctx.stream));
+
+    for (std::size_t i = 0; i < out_n; ++i)
+    {
+        sigc_det_pos[i]  += h_out[i];
+        sigc_det_neg[i]  += h_out[out_n + i];
+        sigc_comp_cos[i] += h_out[2 * out_n + i];
+        sigc_comp_sin[i] += h_out[3 * out_n + i];
+    }
+    return true;
+}
+
 } // namespace fe
 } // namespace ModuleRI

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -1025,12 +1026,13 @@ SternheimerFEMolecularResult run_sternheimer_fe_periodic(const SternheimerFEPeri
                              && std::abs(input.qpoint_reduced[1]) < 1e-9
                              && std::abs(input.qpoint_reduced[2]) < 1e-9);
     const char* trs_env = std::getenv("ABACUS_STERNHEIMER_FE_TRS_GAMMA");
-    const bool use_trs_gamma = is_gamma_q && (trs_env == nullptr || std::strcmp(trs_env, "0") != 0);
+    const bool use_trs_gamma = input.allow_trs_pair_reduction && is_gamma_q && (trs_env == nullptr || std::strcmp(trs_env, "0") != 0);
     auto wrap_k = [](double v) {
         double w = v - std::floor(v + 1e-9);
         if (w >= 1.0 - 1e-9 || w < 1e-9) { w = 0.0; }
         return w;
     };
+    bool custom_pair_weights = false;
     std::vector<int> pair_trs_mult(input.kq_pairs.size(), 1);
     if (use_trs_gamma)
     {
@@ -1057,6 +1059,33 @@ SternheimerFEMolecularResult run_sternheimer_fe_periodic(const SternheimerFEPeri
                     break;
                 }
             }
+        }
+    }
+
+    if (const char* pw_file = std::getenv("ABACUS_STERNHEIMER_FE_PAIR_WEIGHTS_FILE"))
+    {
+        if (pw_file[0] != '\0')
+        {
+            std::ifstream pifs(pw_file);
+            if (!pifs)
+            {
+                throw std::runtime_error(std::string("Failed to open ABACUS_STERNHEIMER_FE_PAIR_WEIGHTS_FILE: ") + pw_file);
+            }
+            std::vector<int> w_in;
+            int wv = 0;
+            while (pifs >> wv) { w_in.push_back(wv); }
+            if (w_in.size() != input.kq_pairs.size())
+            {
+                throw std::runtime_error("ABACUS_STERNHEIMER_FE_PAIR_WEIGHTS_FILE size mismatch with kq_pairs.");
+            }
+            pair_trs_mult = std::move(w_in);
+            custom_pair_weights = true;
+            int n_active = 0;
+            long long w_sum = 0;
+            for (int w : pair_trs_mult) { if (w > 0) { ++n_active; w_sum += w; } }
+            std::fprintf(stderr, "[FE-PERIODIC] Loaded custom pair weights (%s): active=%d/%zu sum_w=%lld\n",
+                         pw_file, n_active, input.kq_pairs.size(), w_sum);
+            std::fflush(stderr);
         }
     }
 
@@ -1180,9 +1209,9 @@ SternheimerFEMolecularResult run_sternheimer_fe_periodic(const SternheimerFEPeri
 
         // Assemble chi0 for this (k, k+q) pair using on-demand per-band RHS projection
         // to avoid materializing sources[nocc][nchannel][ndof] (which can exceed 150-200 GB).
-        if (n_src_occ != target_occ_fe.size())
+        if (n_src_occ == 0 || target_occ_fe.empty())
         {
-            throw std::runtime_error("FE periodic driver: insulator requires equal source and target occupied band counts.");
+            throw std::runtime_error("FE periodic driver requires nonempty source and target projector states.");
         }
         SternheimerFEChi0Input chi0_input;
         chi0_input.occupied = std::move(target_occ_fe);
@@ -1233,7 +1262,8 @@ SternheimerFEMolecularResult run_sternheimer_fe_periodic(const SternheimerFEPeri
                 {
                     const auto val = pair_res.chi0[f][static_cast<std::size_t>(r)][static_cast<std::size_t>(c)];
                     total_result.chi0[f][static_cast<std::size_t>(r)][static_cast<std::size_t>(c)]
-                        += (trs_m == 2) ? (val + std::conj(val)) : val;
+                        += custom_pair_weights ? (static_cast<double>(trs_m) * val)
+                                               : ((trs_m == 2) ? (val + std::conj(val)) : val);
                 }
             }
         }

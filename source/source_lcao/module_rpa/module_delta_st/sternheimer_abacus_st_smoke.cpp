@@ -1,3 +1,4 @@
+#include <sys/stat.h>
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_abacus_st_smoke.h"
 #include "source_lcao/module_ri/singular_value.h"
 
@@ -15,6 +16,7 @@
 #include "source_io/module_parameter/parameter.h"
 #include "source_hamilt/module_gint/gint_atom.h"
 #include "source_lcao/module_ri/matrix_orbs11.h"
+#include "source_lcao/module_ri/abfs_construct_otf_2clri.h"
 #include "source_lcao/module_ri/conv_coulomb_pot_k.h"
 #include "source_lcao/module_ri/exx_abfs_ctor_orbs.h"
 #include "source_lcao/module_ri/exx_abfs_io.h"
@@ -959,22 +961,52 @@ struct SternheimerABFSInput
     std::vector<ModuleBase::Vector3<double>> atom_positions;
 };
 
-SternheimerOrbitalSet build_sternheimer_abfs(const UnitCell& ucell,
-                                             const double pca_threshold,
-                                             const SternheimerAbacusRuntime& runtime)
+SternheimerOrbitalSet construct_sternheimer_raw_abfs(const UnitCell& ucell,
+                                                     const LCAO_Orbitals& orb,
+                                                     const double pca_threshold,
+                                                     const SternheimerAbacusRuntime& runtime)
 {
-    LCAO_Orbitals orb;
-    read_sternheimer_orbitals(ucell, orb, runtime);
     std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>> abfs;
     if (sternheimer_builds_product_pca_auxiliary_basis(runtime.abfs_files))
     {
         auto lcaos = Exx_Abfs::Construct_Orbs::change_orbs(orb, runtime.abfs_kmesh_times);
         Exx_Abfs::Construct_Orbs::filter_empty_orbs(lcaos);
-        abfs = Exx_Abfs::Construct_Orbs::abfs_same_atom(ucell,
-                                                        orb,
-                                                        lcaos,
-                                                        runtime.abfs_kmesh_times,
-                                                        pca_threshold);
+        if (runtime.input.exx_abfs_mode == "otf_2c_lri")
+        {
+            Exx_Info::Exx_Info_RI otf_info(GlobalC::exx_info.info_global);
+            otf_info.kmesh_times = runtime.abfs_kmesh_times;
+            otf_info.abfs_mode = runtime.input.exx_abfs_mode;
+            otf_info.otf_eps_cut = runtime.input.exx_otf_eps_cut;
+            otf_info.otf_eta = runtime.input.exx_otf_eta;
+            otf_info.otf_w0 = runtime.input.exx_otf_w0;
+            otf_info.otf_lcap = runtime.input.exx_otf_lcap;
+            otf_info.otf_nbessel = runtime.input.exx_otf_nbessel;
+            otf_info.otf_min_s = runtime.input.exx_otf_min_s;
+            otf_info.otf_bin_tol = runtime.input.exx_otf_bin_tol;
+            otf_info.otf_max_shells = runtime.input.exx_otf_max_shells;
+            otf_info.otf_out_abfs = runtime.input.exx_otf_out_abfs;
+            const std::string output_dir = runtime.input.rpa_outdir.empty()
+                                               ? std::string()
+                                               : (runtime.input.rpa_outdir.back() == '/'
+                                                      ? runtime.input.rpa_outdir
+                                                      : runtime.input.rpa_outdir + "/");
+            abfs = ABFs_Construct::OTF_2cLRI::generate_abfs(ucell,
+                                                            orb,
+                                                            lcaos,
+                                                            otf_info,
+                                                            runtime.rank,
+                                                            output_dir,
+                                                            runtime.log,
+                                                            runtime.input.cal_force);
+        }
+        else
+        {
+            abfs = Exx_Abfs::Construct_Orbs::abfs_same_atom(ucell,
+                                                            orb,
+                                                            lcaos,
+                                                            runtime.abfs_kmesh_times,
+                                                            pca_threshold);
+        }
     }
     else
     {
@@ -983,6 +1015,16 @@ SternheimerOrbitalSet build_sternheimer_abfs(const UnitCell& ucell,
                                             runtime.abfs_kmesh_times);
     }
     Exx_Abfs::Construct_Orbs::filter_empty_orbs(abfs);
+    return abfs;
+}
+
+SternheimerOrbitalSet build_sternheimer_abfs(const UnitCell& ucell,
+                                             const double pca_threshold,
+                                             const SternheimerAbacusRuntime& runtime)
+{
+    LCAO_Orbitals orb;
+    read_sternheimer_orbitals(ucell, orb, runtime);
+    auto abfs = construct_sternheimer_raw_abfs(ucell, orb, pca_threshold, runtime);
     const RpaAbfsPreorthReport preorth_report
         = finalize_rpa_abfs_from_input(abfs, runtime.input, runtime.input.cal_force);
     if (runtime.rank == 0)
@@ -1151,24 +1193,7 @@ SternheimerABFBuildData build_abfs_ccp_data(const UnitCell& ucell,
 {
     LCAO_Orbitals orb;
     read_sternheimer_orbitals(ucell, orb, runtime);
-    std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>> abfs;
-    if (sternheimer_builds_product_pca_auxiliary_basis(runtime.abfs_files))
-    {
-        auto lcaos = Exx_Abfs::Construct_Orbs::change_orbs(orb, runtime.abfs_kmesh_times);
-        Exx_Abfs::Construct_Orbs::filter_empty_orbs(lcaos);
-        abfs = Exx_Abfs::Construct_Orbs::abfs_same_atom(ucell,
-                                                        orb,
-                                                        lcaos,
-                                                        runtime.abfs_kmesh_times,
-                                                        pca_threshold);
-    }
-    else
-    {
-        abfs = Exx_Abfs::IO::construct_abfs(orb,
-                                            runtime.abfs_files,
-                                            runtime.abfs_kmesh_times);
-    }
-    Exx_Abfs::Construct_Orbs::filter_empty_orbs(abfs);
+    auto abfs = construct_sternheimer_raw_abfs(ucell, orb, pca_threshold, runtime);
     const RpaAbfsPreorthReport preorth_report
         = finalize_rpa_abfs_from_input(abfs, runtime.input, runtime.input.cal_force);
     if (runtime.rank == 0)
@@ -1939,6 +1964,129 @@ std::vector<SternheimerDeltaGridFunction> build_lcao_grid_functions_from_coeffic
         const int fast_chunk = 4096;
         const int nchunks = (grid_size + fast_chunk - 1) / fast_chunk;
         const int ny_nz = grid.ny * grid.nz;
+
+        struct CachedPhiEntry {
+            int task_idx = 0;
+            int img_idx = 0;
+            std::vector<int> active_local;
+            std::vector<double> active_vals;
+        };
+        struct CachedPhiGrid {
+            int nx = 0, ny = 0, nz = 0, nat = 0;
+            std::size_t total_ao = 0;
+            double lat0 = 0.0;
+            bool valid = false;
+            std::vector<std::vector<CachedPhiEntry>> chunks;
+        };
+        static CachedPhiGrid phi_cache;
+        const bool allow_phi_cache = (grid_size <= 200000 && ao_begin <= 200);
+        if (allow_phi_cache)
+        {
+            const bool key_match = phi_cache.valid
+                                   && phi_cache.nx == grid.nx && phi_cache.ny == grid.ny && phi_cache.nz == grid.nz
+                                   && phi_cache.nat == ucell.nat && phi_cache.total_ao == ao_begin
+                                   && std::abs(phi_cache.lat0 - ucell.lat0) < 1e-12;
+            if (!key_match)
+            {
+                phi_cache = CachedPhiGrid{};
+                phi_cache.nx = grid.nx; phi_cache.ny = grid.ny; phi_cache.nz = grid.nz;
+                phi_cache.nat = ucell.nat; phi_cache.total_ao = ao_begin; phi_cache.lat0 = ucell.lat0;
+                phi_cache.chunks.resize(static_cast<std::size_t>(nchunks));
+#pragma omp parallel
+                {
+                    std::vector<ModuleGint::Vec3d> active_coords;
+                    std::vector<std::array<double, 3>> chunk_pos(static_cast<std::size_t>(fast_chunk));
+                    active_coords.reserve(static_cast<std::size_t>(fast_chunk));
+#pragma omp for schedule(dynamic, 2)
+                    for (int ich = 0; ich < nchunks; ++ich)
+                    {
+                        const int first = ich * fast_chunk;
+                        const int cur_chunk = std::min(fast_chunk, grid_size - first);
+                        for (int local = 0; local != cur_chunk; ++local)
+                        {
+                            const int linear = first + local;
+                            const int ix = linear / ny_nz;
+                            const int rem = linear - ix * ny_nz;
+                            const int iy = rem / grid.nz;
+                            const int iz = rem - iy * grid.nz;
+                            chunk_pos[static_cast<std::size_t>(local)] = sternheimer_fd_grid_cartesian_position(grid, ix, iy, iz);
+                        }
+                        auto& cvec = phi_cache.chunks[static_cast<std::size_t>(ich)];
+                        for (int ti = 0; ti < static_cast<int>(atom_tasks.size()); ++ti)
+                        {
+                            const FastAtomTask& task = atom_tasks[static_cast<std::size_t>(ti)];
+                            const ModuleGint::GintAtom& sampler = *task.sampler;
+                            const int K = task.orbital_count;
+                            const double r2max = task.rcut2;
+                            for (int ii = 0; ii < static_cast<int>(task.images.size()); ++ii)
+                            {
+                                const FastAtomImage& fi = task.images[static_cast<std::size_t>(ii)];
+                                std::vector<int> al;
+                                active_coords.clear();
+                                const double sx = fi.shift[0], sy = fi.shift[1], sz = fi.shift[2];
+                                for (int local = 0; local != cur_chunk; ++local)
+                                {
+                                    const auto& pos = chunk_pos[static_cast<std::size_t>(local)];
+                                    const double dx = pos[0] - sx, dy = pos[1] - sy, dz = pos[2] - sz;
+                                    if (dx * dx + dy * dy + dz * dz < r2max)
+                                    {
+                                        al.push_back(first + local);
+                                        active_coords.emplace_back(dx, dy, dz);
+                                    }
+                                }
+                                if (active_coords.empty()) continue;
+                                const int M = static_cast<int>(active_coords.size());
+                                CachedPhiEntry entry;
+                                entry.task_idx = ti;
+                                entry.img_idx = ii;
+                                entry.active_local = std::move(al);
+                                entry.active_vals.assign(static_cast<std::size_t>(M) * static_cast<std::size_t>(K), 0.0);
+                                sampler.set_phi(active_coords, K, entry.active_vals.data());
+                                cvec.push_back(std::move(entry));
+                            }
+                        }
+                    }
+                }
+                phi_cache.valid = true;
+            }
+#pragma omp parallel
+            {
+                mkl_set_num_threads_local(1);
+                std::vector<double> buf_re;
+                std::vector<double> buf_im;
+#pragma omp for schedule(dynamic, 2)
+                for (int ich = 0; ich < nchunks; ++ich)
+                {
+                    for (const CachedPhiEntry& e : phi_cache.chunks[static_cast<std::size_t>(ich)])
+                    {
+                        const FastAtomTask& task = atom_tasks[static_cast<std::size_t>(e.task_idx)];
+                        const FastAtomImage& fi = task.images[static_cast<std::size_t>(e.img_idx)];
+                        const int M = static_cast<int>(e.active_local.size());
+                        const int K = task.orbital_count;
+                        const int N = static_cast<int>(nstates);
+                        buf_re.resize(static_cast<std::size_t>(M) * nstates);
+                        buf_im.resize(static_cast<std::size_t>(M) * nstates);
+                        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K,
+                                    1.0, e.active_vals.data(), K, fi.C_re.data(), N, 0.0, buf_re.data(), N);
+                        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K,
+                                    1.0, e.active_vals.data(), K, fi.C_im.data(), N, 0.0, buf_im.data(), N);
+                        for (std::size_t s = 0; s != nstates; ++s)
+                        {
+                            auto* dst = functions[s].values.data();
+                            for (int i = 0; i != M; ++i)
+                            {
+                                dst[e.active_local[static_cast<std::size_t>(i)]]
+                                    += SternheimerFDHamiltonian::Complex(
+                                        buf_re[static_cast<std::size_t>(i) * nstates + s],
+                                        buf_im[static_cast<std::size_t>(i) * nstates + s]);
+                            }
+                        }
+                    }
+                }
+                mkl_set_num_threads_local(0);
+            }
+            return functions;
+        }
 #pragma omp parallel
         {
             mkl_set_num_threads_local(1);
@@ -4246,9 +4394,25 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
             || env_is_true("ABACUS_STERNHEIMER_SPECTRUM_AUDIT")
             || env_is_true("ABACUS_STERNHEIMER_GALERKIN_AUDIT")))
         throw std::invalid_argument("Weak q unit requires one rank, complete KS target states, a fixed frequency file except for Coulomb-only bootstrap, and no other audit route.");
-    if (runtime.input.nspin != 1)
+    const int nspin = runtime.input.nspin;
+    if (nspin != 1 && nspin != 2)
     {
-        throw std::runtime_error("The first periodic Sternheimer driver supports only nspin=1 insulators.");
+        throw std::runtime_error("The periodic Sternheimer driver supports only nspin=1 or nspin=2 insulators.");
+    }
+    if (nspin == 2)
+    {
+        if (runtime.input.symmetry != "-1")
+        {
+            throw std::runtime_error("Periodic Sternheimer nspin=2 currently requires symmetry=-1.");
+        }
+        if (runtime.input.sternheimer_response_discretization != "fe")
+        {
+            throw std::runtime_error("Periodic Sternheimer nspin=2 currently requires sternheimer_response_discretization=fe.");
+        }
+        if (use_weak_q_unit)
+        {
+            throw std::runtime_error("Periodic Sternheimer nspin=2 does not support weak_q_unit.");
+        }
     }
     if (runtime.input.symmetry != "-1" && runtime.input.symmetry != "1")
     {
@@ -4331,8 +4495,59 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
         }
     }
 
-    const auto& response_kpoints
-        = full_supercell_response ? recovered_supercell_kpoints : occupied_kpoints;
+    if (nspin == 2 && use_supercell_translation_sum)
+    {
+        throw std::runtime_error("Periodic Sternheimer nspin=2 does not support supercell translation sum.");
+    }
+    std::vector<std::vector<SternheimerLCAOOccupiedKPoint>> spin_response_kpoints(
+        static_cast<std::size_t>(nspin));
+    if (nspin == 1)
+    {
+        spin_response_kpoints[0]
+            = full_supercell_response ? recovered_supercell_kpoints : occupied_kpoints;
+    }
+    else
+    {
+        for (const auto& rec : occupied_kpoints)
+        {
+            if (rec.spin_index < 0 || rec.spin_index >= nspin)
+            {
+                throw std::runtime_error("Periodic Sternheimer nspin=2 encountered invalid spin_index.");
+            }
+            spin_response_kpoints[static_cast<std::size_t>(rec.spin_index)].push_back(rec);
+        }
+        if (spin_response_kpoints[0].empty()
+            || spin_response_kpoints[0].size() != spin_response_kpoints[1].size())
+        {
+            throw std::runtime_error("Periodic Sternheimer nspin=2 requires equal spatial k-point counts for both spins.");
+        }
+        for (int ispin = 0; ispin < nspin; ++ispin)
+        {
+            auto& vec = spin_response_kpoints[static_cast<std::size_t>(ispin)];
+            std::sort(vec.begin(), vec.end(),
+                      [](const SternheimerLCAOOccupiedKPoint& a, const SternheimerLCAOOccupiedKPoint& b) {
+                          return a.global_k_index < b.global_k_index;
+                      });
+            for (std::size_t ik = 0; ik < vec.size(); ++ik)
+            {
+                vec[ik].global_k_index = static_cast<int>(ik);
+            }
+        }
+        for (std::size_t ik = 0; ik < spin_response_kpoints[0].size(); ++ik)
+        {
+            for (int d = 0; d < 3; ++d)
+            {
+                double diff = spin_response_kpoints[0][ik].kpoint[static_cast<std::size_t>(d)]
+                              - spin_response_kpoints[1][ik].kpoint[static_cast<std::size_t>(d)];
+                diff -= std::round(diff);
+                if (std::abs(diff) > 1.0e-10)
+                {
+                    throw std::runtime_error("Periodic Sternheimer nspin=2 spin-up and spin-down k-points do not match.");
+                }
+            }
+        }
+    }
+    const auto& response_kpoints = spin_response_kpoints[0];
     const int supercell_primitive_cell_count
         = use_supercell_translation_sum
               ? sternheimer_supercell_primitive_cell_count(supercell_translation_sum)
@@ -4605,7 +4820,7 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
     const SternheimerRPA::TransitionEnergyWindow transition_window
         = full_supercell_response
               ? transition_window_from_recovered_kpoints(response_kpoints)
-              : transition_window_from_all_kpoints(elec_state, response_kpoints);
+              : transition_window_from_all_kpoints(elec_state, occupied_kpoints);
     const bool use_frequency_grid_file = !frequency_grid_file.empty();
     const std::string frequency_grid_source = use_frequency_grid_file ? "file" : "greenx_minimax";
     const SternheimerRPA::FrequencyGrid frequency_grid
@@ -5293,9 +5508,17 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
         const int fe_max_iter = positive_int_from_env("ABACUS_STERNHEIMER_FE_MAX_ITER", 5000);
         const int fe_quad = positive_int_from_env("ABACUS_STERNHEIMER_FE_QUAD", 5);
 
-        const std::vector<double> fe_local_potential = response_grid.independent
-            ? independent_response_full_potential
-            : (use_kpoint_mpi ? kpoint_parallel_full_potential : copy_sternheimer_full_local_potential(potential, pw_basis, 0));
+        auto get_fe_local_potential_for_spin = [&](int ispin) -> std::vector<double> {
+            if (ispin == 0)
+            {
+                return response_grid.independent
+                    ? independent_response_full_potential
+                    : (use_kpoint_mpi ? kpoint_parallel_full_potential : copy_sternheimer_full_local_potential(potential, pw_basis, 0));
+            }
+            std::vector<double> spin_pot = copy_sternheimer_full_local_potential(potential, pw_basis, ispin);
+            return response_grid.independent ? restrict_response_field(spin_pot) : spin_pot;
+        };
+        const std::vector<double> fe_local_potential = get_fe_local_potential_for_spin(0);
         const auto fd_lattice = sternheimer_fd_grid_lattice_vectors(grid_data.grid);
         int fe_dims[3] = {grid_data.grid.nx, grid_data.grid.ny, grid_data.grid.nz};
         double fe_cell[3][3];
@@ -5335,8 +5558,10 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                 gw_input.seed = std::stoull(sd);
             if (const char* p = std::getenv("ABACUS_STERNHEIMER_FE_GW_TFGRID")) gw_input.tfgrid_path = p;
             if (const char* p = std::getenv("ABACUS_STERNHEIMER_FE_GW_WC_DIR")) gw_input.wc_dir = p;
-            if (const char* p = std::getenv("ABACUS_STERNHEIMER_FE_GW_OUT_DIR")) gw_input.out_dir = p;
-            if (gw_input.out_dir.empty()) gw_input.out_dir = "fe_gw_out";
+            std::string gw_base_out_dir = "fe_gw_out";
+            if (const char* p = std::getenv("ABACUS_STERNHEIMER_FE_GW_OUT_DIR")) gw_base_out_dir = p;
+            gw_input.out_dir = gw_base_out_dir;
+            int gw_active_spin = 0;
             if (const char* ks = std::getenv("ABACUS_STERNHEIMER_FE_GW_K_INDICES"))
             {
                 std::stringstream ss(ks);
@@ -5351,7 +5576,7 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
             gw_input.kpoint_wavefunctions_provider = [&](int ik,
                                                          std::vector<std::vector<std::complex<double>>>& psi_k,
                                                          std::vector<double>& eig_ry) {
-                const auto& rec = response_kpoints[static_cast<std::size_t>(ik)];
+                const auto& rec = spin_response_kpoints[static_cast<std::size_t>(gw_active_spin)][static_cast<std::size_t>(ik)];
                 SternheimerSampledLCAOKPoint sampled = sample_sternheimer_lcao_kpoint(
                     ucell, grid_data.grid, orbitals, rec, 0, true,
                     delta_options.max_virtual_states, grid_data.volume_element,
@@ -5385,6 +5610,8 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                 return sternheimer_periodic_gamma_inverse_k2(
                     q_red, runtime.input.exx_singularity_correction, q_massidda_chi);
             };
+            int cached_fe_gw_pots_iq = -1;
+            std::vector<SternheimerABFBlochGridChannel> cached_fe_gw_pots;
             gw_input.qpoint_channels_provider = [&](int iq,
                                                     std::vector<std::vector<std::complex<double>>>& chan_r) {
                 const auto& q_red = gw_input.kpoints_reduced[static_cast<std::size_t>(iq)];
@@ -5393,6 +5620,15 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                 {
                     std::cerr << "[FE-GW] iq=" << iq
                               << " applying Gamma inverse_k2=" << q_gamma_inverse_k2 << std::endl;
+                }
+                if (cached_fe_gw_pots_iq == iq && !cached_fe_gw_pots.empty())
+                {
+                    chan_r.resize(cached_fe_gw_pots.size());
+                    for (std::size_t a = 0; a < cached_fe_gw_pots.size(); ++a)
+                        chan_r[a] = std::move(cached_fe_gw_pots[a].potential_r);
+                    cached_fe_gw_pots.clear();
+                    cached_fe_gw_pots_iq = -1;
+                    return;
                 }
                 std::vector<SternheimerABFBlochGridChannel> pots = limit_sternheimer_abf_channels_per_atom(
                     sample_sternheimer_abf_bloch_grid_channels(fe_gw_abfs_input.radials_by_type,
@@ -5423,8 +5659,38 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                 std::vector<SternheimerABFBlochGridChannel> pots = dens;
                 solve_sternheimer_abf_periodic_full_coulomb_in_place(pots, grid_data.grid, q_red, q_gamma_inverse_k2);
                 vgrid_row = sternheimer_grid_projected_matrix(dens, pots, grid_data.volume_element);
+                cached_fe_gw_pots = std::move(pots);
+                cached_fe_gw_pots_iq = iq;
             };
-            ModuleRI::fe::run_sternheimer_fe_gw_periodic(gw_input);
+            int gw_spin_begin = 0;
+            int gw_spin_end = nspin;
+            if (const char* sp_env = std::getenv("ABACUS_STERNHEIMER_FE_GW_SPIN"))
+            {
+                const int req_spin = std::atoi(sp_env);
+                if (req_spin >= 1 && req_spin <= nspin)
+                {
+                    gw_spin_begin = req_spin - 1;
+                    gw_spin_end = req_spin;
+                }
+            }
+            if (nspin == 2)
+            {
+                mkdir(gw_base_out_dir.c_str(), 0755);
+            }
+            for (int ispin = gw_spin_begin; ispin < gw_spin_end; ++ispin)
+            {
+                gw_active_spin = ispin;
+                gw_input.local_potential.values = get_fe_local_potential_for_spin(ispin);
+                gw_input.out_dir = (nspin == 1)
+                    ? gw_base_out_dir
+                    : (gw_base_out_dir + "/spin_" + std::to_string(ispin + 1));
+                if (nspin == 2 && runtime.rank == 0)
+                {
+                    std::cerr << "[FE-GW] Running spin channel " << (ispin + 1) << "/" << nspin
+                              << " -> " << gw_input.out_dir << std::endl;
+                }
+                ModuleRI::fe::run_sternheimer_fe_gw_periodic(gw_input);
+            }
             return;
         }
 
@@ -5494,7 +5760,8 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
         }
         std::vector<FELittleGroupOp> fe_lg_ops;
         std::vector<int> fe_pair_orbit_weight(response_plan.kq_pairs.size(), 1);
-        if (fe_use_little_group && !use_symmetry_partial_response && !use_supercell_translation_sum
+        fe_input.allow_trs_pair_reduction = (nspin == 1);
+        if (nspin == 1 && fe_use_little_group && !use_symmetry_partial_response && !use_supercell_translation_sum
             && prof_max_pairs_sample <= 0 && owned_pair_indices.size() == response_plan.kq_pairs.size()
             && response_plan.kq_pairs.size() > 1)
         {
@@ -5628,15 +5895,24 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                 std::vector<std::complex<double>> U_buf(nc * nc), T_buf(nc * nc), G_rot(nc * nc);
                 double max_accepted_gram_err = 0.0;
                 int n_unitary = 0, n_trs = 0;
+                const char* lg_full_pg_env = std::getenv("ABACUS_STERNHEIMER_FE_LITTLE_GROUP_FULL_PG");
+                const bool lg_full_pg = (lg_full_pg_env == nullptr || std::atoi(lg_full_pg_env) != 0);
                 for (const bool trs : {false, true})
                 {
                     for (int isym = 0; isym < symm.nrotk; ++isym)
                     {
-                        if (!op_preserves_fe_mesh(symm.gmatrix[isym], symm.gtrans[isym])) continue;
-                        // Require exact zero reciprocal fold (G_0 = 0) so the cell-periodic FE space V_h is strictly invariant
+                        if (!lg_full_pg && !op_preserves_fe_mesh(symm.gmatrix[isym], symm.gtrans[isym])) continue;
+                        // Require exact zero reciprocal fold (G_0 = 0) unless lg_full_pg is enabled
                         ModuleBase::Vector3<double> q_rot = q_raw * symm.kgmatrix[isym];
                         if (trs) q_rot = q_rot * -1.0;
-                        if (!same_k(q_rot, q_raw)) continue;
+                        if (lg_full_pg)
+                        {
+                            if (!same_k(canonical_k(q_rot), canonical_k(q_raw))) continue;
+                        }
+                        else
+                        {
+                            if (!same_k(q_rot, q_raw)) continue;
+                        }
 
                         // Check k-grid permutation
                         std::vector<int> k_perm(npairs, -1);
@@ -5706,7 +5982,8 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                         double d2 = 0.0;
                         for (std::size_t idx = 0; idx < nc * nc; ++idx) d2 += std::norm(G_rot[idx] - G_mat[idx]);
                         const double rel_err = (G_norm > 0.0) ? (std::sqrt(d2) / G_norm) : 0.0;
-                        if (!std::isfinite(rel_err) || rel_err > 1.0e-4) continue;
+                        const double gram_tol = lg_full_pg ? 5.0e-3 : 1.0e-4;
+                        if (!std::isfinite(rel_err) || rel_err > gram_tol) continue;
 
                         max_accepted_gram_err = std::max(max_accepted_gram_err, rel_err);
                         FELittleGroupOp op;
@@ -5770,16 +6047,29 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
             }
         }
 
-        int sampled_pair_count = 0;
-        for (const std::size_t pair_index: owned_pair_indices)
+        double fe_elapsed_total = 0.0;
+        int fe_ndof_last = 0;
+        int fe_max_iter_all = 0;
+        double fe_max_res_all = 0.0;
+        for (int ispin = 0; ispin < nspin; ++ispin)
         {
-            if (fe_pair_orbit_weight[pair_index] <= 0) continue;
-            if (prof_max_pairs_sample > 0 && sampled_pair_count >= prof_max_pairs_sample) break;
-            ++sampled_pair_count;
-            const double orbit_w = static_cast<double>(fe_pair_orbit_weight[pair_index]);
-            const SternheimerKQPair& pair = response_plan.kq_pairs[pair_index];
-            const auto& source_record = response_kpoints[static_cast<std::size_t>(response_plan.record_index_by_global_k[static_cast<std::size_t>(pair.source_index)])];
-            const auto& target_record = response_kpoints[static_cast<std::size_t>(response_plan.record_index_by_global_k[static_cast<std::size_t>(pair.target_index)])];
+            const auto& spin_kpts = spin_response_kpoints[static_cast<std::size_t>(ispin)];
+            if (ispin > 0)
+            {
+                fe_input.local_potential = ModuleRI::fe::read_grid(fe_dims, fe_cell, get_fe_local_potential_for_spin(ispin));
+                fe_input.local_potential.z_fastest = true;
+            }
+            fe_input.kq_pairs.clear();
+            int sampled_pair_count = 0;
+            for (const std::size_t pair_index: owned_pair_indices)
+            {
+                if (fe_pair_orbit_weight[pair_index] <= 0) continue;
+                if (prof_max_pairs_sample > 0 && sampled_pair_count >= prof_max_pairs_sample) break;
+                ++sampled_pair_count;
+                const double orbit_w = static_cast<double>(fe_pair_orbit_weight[pair_index]);
+                const SternheimerKQPair& pair = response_plan.kq_pairs[pair_index];
+                const auto& source_record = spin_kpts[static_cast<std::size_t>(response_plan.record_index_by_global_k[static_cast<std::size_t>(pair.source_index)])];
+                const auto& target_record = spin_kpts[static_cast<std::size_t>(response_plan.record_index_by_global_k[static_cast<std::size_t>(pair.target_index)])];
             SternheimerSampledLCAOKPoint target = sample_sternheimer_lcao_kpoint(
                 ucell, grid_data.grid, orbitals, target_record, 0, sample_unocc,
                 delta_options.max_virtual_states, grid_data.volume_element, runtime.input.sternheimer_delta_norm_tol, false);
@@ -5886,6 +6176,18 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                 }
             }
         }
+            fe_elapsed_total += fe_elapsed;
+            fe_ndof_last = fe_result.ndof;
+            fe_max_iter_all = std::max(fe_max_iter_all, fe_result.max_iterations);
+            fe_max_res_all = std::max(fe_max_res_all, fe_result.max_relative_residual);
+            if (nspin == 2 && runtime.rank == 0)
+            {
+                std::cerr << "[FE-NSPIN2] Completed spin " << (ispin + 1) << "/" << nspin
+                          << " fe_s=" << fe_elapsed
+                          << " max_iter=" << fe_result.max_iterations
+                          << " max_res=" << fe_result.max_relative_residual << std::endl;
+            }
+        }
         append_chi0_progress_event("fe_periodic_complete",
                                    0,
                                    -1,
@@ -5895,10 +6197,10 @@ void run_sternheimer_periodic_lcao_chi0_output(const elecstate::Potential& poten
                                    nullptr,
                                    -1.0,
                                    elapsed_seconds_since(chi0_start_time),
-                                   "ndof=" + std::to_string(fe_result.ndof)
-                                       + ",fe_s=" + std::to_string(fe_elapsed)
-                                       + ",max_iter=" + std::to_string(fe_result.max_iterations)
-                                       + ",max_res=" + precise_double_string(fe_result.max_relative_residual),
+                                   "ndof=" + std::to_string(fe_ndof_last)
+                                       + ",fe_s=" + std::to_string(fe_elapsed_total)
+                                       + ",max_iter=" + std::to_string(fe_max_iter_all)
+                                       + ",max_res=" + precise_double_string(fe_max_res_all),
                                    runtime);
     }
     else

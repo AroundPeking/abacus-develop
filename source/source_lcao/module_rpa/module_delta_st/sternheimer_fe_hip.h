@@ -92,6 +92,35 @@ bool assemble_sternheimer_fe_chi0_band_hip(
     const std::vector<std::complex<double>>* src_u_quad_n_ptr = nullptr,
     double* t_src_accum = nullptr);
 
+
+// GPU-accelerated Stage-2 FE-GW contraction for one q-point across all target k-points.
+// Returns true if executed on GPU; false if HIP is disabled/unavailable.
+bool contract_sternheimer_fe_gw_q_hip(
+    int nquad,
+    int nch,
+    int nfreq,
+    int ntb,
+    int ns,
+    int ntk,
+    double inv_nq,
+    double inv_ns,
+    double mu_ha,
+    const double* tau_ha,
+    const std::complex<double>* WPhi_q,
+    const std::vector<std::vector<std::complex<double>>>& K_T,
+    const std::vector<const std::complex<double>*>& phase_G_list,
+    const std::vector<const std::complex<double>*>& uk_list,
+    const std::vector<int>& nctrl_list,
+    const std::vector<const std::complex<double>*>& fa_list,
+    const std::vector<const double*>& f_energies_list,
+    const std::vector<const std::complex<double>*>& zs_list,
+    const std::vector<std::vector<const std::complex<double>*>>& dy_cos_list,
+    const std::vector<std::vector<const std::complex<double>*>>& dy_sin_list,
+    double* sigc_det_pos,
+    double* sigc_det_neg,
+    double* sigc_comp_cos,
+    double* sigc_comp_sin);
+
 } // namespace fe
 } // namespace ModuleRI
 

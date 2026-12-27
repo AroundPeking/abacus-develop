@@ -3,6 +3,9 @@
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_assembly.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_mesh.h"
 #include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_transfer.h"
+#ifdef __DELTA_ST_HIP
+#include "source_lcao/module_rpa/module_delta_st/sternheimer_fe_hip.h"
+#endif
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -496,27 +499,31 @@ void build_kt_from_raw_w_and_vgrid(int iq,
     zgemm_(&transN, &transC, &nch, &nch, &nch, &one,
            u_scaled.data(), &nch, u_scaled.data(), &nch, &zero, v_inv.data(), &nch);
 
-    std::vector<std::complex<double>> w_col(mat_sz);
-    std::vector<std::complex<double>> tmp(mat_sz);
-    for (std::size_t itau = 0; itau < w_rows.size(); ++itau)
+#pragma omp parallel
     {
-        for (int col = 0; col < nch; ++col)
+        std::vector<std::complex<double>> w_col(mat_sz);
+        std::vector<std::complex<double>> tmp(mat_sz);
+#pragma omp for schedule(static)
+        for (std::size_t itau = 0; itau < w_rows.size(); ++itau)
         {
-            for (int row = 0; row < nch; ++row)
+            for (int col = 0; col < nch; ++col)
             {
-                const std::complex<double> w1 = w_rows[itau][static_cast<std::size_t>(row) * nch_sz + col];
-                const std::complex<double> w2 = w_rows[itau][static_cast<std::size_t>(col) * nch_sz + row];
-                w_col[static_cast<std::size_t>(col) * nch_sz + row] = 0.5 * (w1 + std::conj(w2));
+                for (int row = 0; row < nch; ++row)
+                {
+                    const std::complex<double> w1 = w_rows[itau][static_cast<std::size_t>(row) * nch_sz + col];
+                    const std::complex<double> w2 = w_rows[itau][static_cast<std::size_t>(col) * nch_sz + row];
+                    w_col[static_cast<std::size_t>(col) * nch_sz + row] = 0.5 * (w1 + std::conj(w2));
+                }
             }
-        }
-        zgemm_(&transN, &transN, &nch, &nch, &nch, &one,
-               w_col.data(), &nch, v_inv.data(), &nch, &zero, tmp.data(), &nch);
-        zgemm_(&transN, &transN, &nch, &nch, &nch, &one,
-               v_inv.data(), &nch, tmp.data(), &nch, &zero, k_cols[itau].data(), &nch);
-        // Conjugate so Fortran column-major zgemm_ sees K^T = K^*, matching row-major K_q_*.bin.
-        for (std::size_t idx = 0; idx < mat_sz; ++idx)
-        {
-            k_cols[itau][idx] = std::conj(k_cols[itau][idx]);
+            zgemm_(&transN, &transN, &nch, &nch, &nch, &one,
+                   w_col.data(), &nch, v_inv.data(), &nch, &zero, tmp.data(), &nch);
+            zgemm_(&transN, &transN, &nch, &nch, &nch, &one,
+                   v_inv.data(), &nch, tmp.data(), &nch, &zero, k_cols[itau].data(), &nch);
+            // Conjugate so Fortran column-major zgemm_ sees K^T = K^*, matching row-major K_q_*.bin.
+            for (std::size_t idx = 0; idx < mat_sz; ++idx)
+            {
+                k_cols[itau][idx] = std::conj(k_cols[itau][idx]);
+            }
         }
     }
     if (iq == 0)
@@ -862,6 +869,70 @@ SternheimerFEGWPeriodicResult run_sternheimer_fe_gw_periodic(
             }
         }
 
+        bool q_contracted_on_gpu = false;
+#ifdef __DELTA_ST_HIP
+        if (sternheimer_fe_hip_enabled())
+        {
+            std::vector<std::vector<std::complex<double>>> phase_G_vecs(static_cast<std::size_t>(ntk), std::vector<std::complex<double>>(nquad));
+            std::vector<const std::complex<double>*> phase_G_ptrs(static_cast<std::size_t>(ntk));
+            std::vector<const std::complex<double>*> uk_ptrs(static_cast<std::size_t>(ntk));
+            std::vector<int> nctrl_vec(static_cast<std::size_t>(ntk));
+            std::vector<const std::complex<double>*> fa_ptrs(static_cast<std::size_t>(ntk));
+            std::vector<const double*> fe_ptrs(static_cast<std::size_t>(ntk));
+            std::vector<const std::complex<double>*> zs_ptrs(static_cast<std::size_t>(ntk));
+            std::vector<std::vector<const std::complex<double>*>> dy_cos_ptrs(static_cast<std::size_t>(ntk), std::vector<const std::complex<double>*>(nfreq));
+            std::vector<std::vector<const std::complex<double>*>> dy_sin_ptrs(static_cast<std::size_t>(ntk), std::vector<const std::complex<double>*>(nfreq));
+
+            for (int itk = 0; itk < ntk; ++itk)
+            {
+                const int ik = target_ks[itk];
+                int ip_found = -1;
+                int g_int[3] = {0, 0, 0};
+                for (int ip = 0; ip < nk; ++ip)
+                {
+                    bool ok = true;
+                    int gtmp[3];
+                    for (int d = 0; d < 3; ++d)
+                    {
+                        const double diff = input.kpoints_reduced[ik][d] - input.kpoints_reduced[iq][d] - input.kpoints_reduced[ip][d];
+                        const double rd = std::round(diff);
+                        if (std::abs(diff - rd) > 1e-5) { ok = false; break; }
+                        gtmp[d] = static_cast<int>(rd);
+                    }
+                    if (ok) { ip_found = ip; g_int[0] = gtmp[0]; g_int[1] = gtmp[1]; g_int[2] = gtmp[2]; break; }
+                }
+                if (ip_found < 0) { throw std::runtime_error("FE-GW: failed to match p = k - q in kpoints_reduced."); }
+                for (int q = 0; q < nquad; ++q)
+                {
+                    const double arg = -kTwoPi * (g_int[0] * quad_frac[q][0] + g_int[1] * quad_frac[q][1] + g_int[2] * quad_frac[q][2]);
+                    phase_G_vecs[itk][q] = std::complex<double>(std::cos(arg), std::sin(arg));
+                }
+                const PPointData& pk = pdata[ik];
+                const PPointData& pp = pdata[ip_found];
+                phase_G_ptrs[itk] = phase_G_vecs[itk].data();
+                uk_ptrs[itk] = pk.u_quad.data();
+                nctrl_vec[itk] = pp.nctrl;
+                fa_ptrs[itk] = pp.f_quad.data();
+                fe_ptrs[itk] = pp.f_energies_ha.data();
+                zs_ptrs[itk] = pp.z_quad.data();
+                for (int itau = 0; itau < nfreq; ++itau)
+                {
+                    dy_cos_ptrs[itk][itau] = pp.dy_cos_quad[itau].data();
+                    dy_sin_ptrs[itk][itau] = pp.dy_sin_quad[itau].data();
+                }
+            }
+
+            q_contracted_on_gpu = contract_sternheimer_fe_gw_q_hip(
+                nquad, nch, nfreq, ntb, ns, ntk,
+                inv_nq, inv_ns, tfg.mu_ha, tfg.tau_ha.data(),
+                WPhi_q.data(), K_T,
+                phase_G_ptrs, uk_ptrs, nctrl_vec, fa_ptrs, fe_ptrs, zs_ptrs,
+                dy_cos_ptrs, dy_sin_ptrs,
+                sigc_det_pos.data(), sigc_det_neg.data(),
+                sigc_comp_cos.data(), sigc_comp_sin.data());
+        }
+#endif
+        if (!q_contracted_on_gpu)
         for (int itk = 0; itk < ntk; ++itk)
         {
             const int ik = target_ks[itk];

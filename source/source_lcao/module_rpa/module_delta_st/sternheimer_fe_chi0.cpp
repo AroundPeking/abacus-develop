@@ -46,15 +46,15 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
                                                      const SternheimerFEChi0Input& input,
                                                      const SternheimerFESolveOptions& options)
 {
-    const int nocc = static_cast<int>(input.occupied.size());
+    const int nocc = static_cast<int>(input.occupied_energies.size());
     const int nfreq = static_cast<int>(input.frequencies.size());
-    if (nocc == 0 || nfreq == 0)
+    if (nocc == 0 || nfreq == 0 || input.occupied.empty())
     {
-        throw std::invalid_argument("FE chi0 needs at least one occupied state and one frequency.");
+        throw std::invalid_argument("FE chi0 needs at least one source state, one projected state, and one frequency.");
     }
-    if (static_cast<int>(input.occupied_energies.size()) != nocc)
+    if (!input.channel_sources_band_provider && static_cast<int>(input.channel_sources.size()) != nocc)
     {
-        throw std::invalid_argument("FE chi0: occupied energies and states differ in size.");
+        throw std::invalid_argument("FE chi0: channel_sources and occupied_energies differ in size.");
     }
     const bool use_band_provider = static_cast<bool>(input.channel_sources_band_provider);
     const int nchannel = use_band_provider ? input.num_channels_override
@@ -161,7 +161,7 @@ SternheimerFEChi0Result assemble_sternheimer_fe_chi0(const SternheimerFEHamilton
     if (const char* pmn = std::getenv("ABACUS_STERNHEIMER_FE_PROFILE_MAX_N")) { const int v = std::atoi(pmn); if (v > 0 && v < prof_max_n) prof_max_n = v; }
     int prof_min_n = 0;
     if (const char* pmin = std::getenv("ABACUS_STERNHEIMER_FE_PROFILE_MIN_N")) { const int v = std::atoi(pmin); if (v > 0 && v < prof_max_n) prof_min_n = v; }
-    double svd_tol = 0.0;
+    double svd_tol = 1.0e-5;
     if (const char* svd_env = std::getenv("ABACUS_STERNHEIMER_FE_CHANNEL_SVD_TOL"))
     {
         const double parsed = std::atof(svd_env);
