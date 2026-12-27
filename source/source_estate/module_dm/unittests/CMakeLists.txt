@@ -52,3 +52,20 @@ AddTest(
   ${ABACUS_SOURCE_DIR}/source_hamilt/module_hcontainer/atom_pair.cpp
   ${ABACUS_SOURCE_DIR}/source_basis/module_ao/parallel_orbitals.cpp
 )
+
+AddTest(
+  TARGET MODULE_ESTATE_dm_empty_bands_test
+  LIBS parameter  base device symmetry psi
+  SOURCES test_dm_empty_bands.cpp ../dm_from_psi.cpp ../density_matrix.cpp ../dmr_gamma.cpp ../dmr_init.cpp ../dm_setter.cpp ../dm_getter.cpp tmp_mocks.cpp
+  ${ABACUS_SOURCE_DIR}/source_hamilt/module_hcontainer/base_matrix.cpp
+  ${ABACUS_SOURCE_DIR}/source_hamilt/module_hcontainer/hcontainer.cpp
+  ${ABACUS_SOURCE_DIR}/source_hamilt/module_hcontainer/atom_pair.cpp
+  ${ABACUS_SOURCE_DIR}/source_basis/module_ao/parallel_orbitals.cpp
+  ${ABACUS_SOURCE_DIR}/source_cell/klist.cpp ${ABACUS_SOURCE_DIR}/source_cell/klist_io.cpp
+  ${ABACUS_SOURCE_DIR}/source_cell/parallel_kpoints.cpp
+  ${ABACUS_SOURCE_DIR}/source_cell/reciprocal_grid.cpp
+)
+add_test(NAME MODULE_ESTATE_dm_empty_bands_test_np4
+  COMMAND mpirun -np 4 $<TARGET_FILE:MODULE_ESTATE_dm_empty_bands_test>
+  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)

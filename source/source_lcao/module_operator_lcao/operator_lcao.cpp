@@ -212,7 +212,8 @@ void OperatorLCAO<TK, TR>::init(const int ik_in) {
             }
             if(PARAM.inp.esolver_type == "tddft"
                || (PARAM.inp.calculation == "nscf"
-                   && operator_lcao_debug_dump_exx_ao_enabled()))
+                   && operator_lcao_debug_dump_exx_ao_enabled())
+               || this->separate_hR(nullptr) != nullptr)
             {
                 this->contributeHk(ik_in);
             }

@@ -399,6 +399,40 @@ TEST_F(TransferTest, paraAllToserialAll)
 #endif
 }
 
+#ifdef __MPI
+TEST_F(TransferTest, RanksWithoutAtomPairs)
+{
+    // One block holds every orbital, so only the first process owns atom pairs.
+    const int order = test_size * test_nw;
+    Parallel_Orbitals one_block;
+    one_block.init(order, order, order, MPI_COMM_WORLD, false);
+    one_block.set_atomic_trace(ucell.get_iat2iwt(), test_size, order);
+
+    hamilt::HContainer<double> grid(ucell);
+    const std::vector<int> ijr_info = grid.get_ijr_info();
+    for (size_t i = 0; i < grid.get_nnr(); ++i)
+    {
+        grid.get_wrapper()[i] = 1.0 + i;
+    }
+    hamilt::HContainer<double> block(&one_block, nullptr, &ijr_info);
+    block.set_zero();
+    const size_t expected_pairs = my_rank == 0 ? grid.size_atom_pairs() : 0;
+    ASSERT_EQ(block.size_atom_pairs(), expected_pairs);
+
+    hamilt::transferSerials2Parallels(grid, &block);
+    for (size_t i = 0; i < block.get_nnr(); ++i)
+    {
+        EXPECT_EQ(block.get_wrapper()[i], dsize * (1.0 + i));
+    }
+    hamilt::HContainer<double> gathered(ucell);
+    hamilt::transferParallels2Serials(block, &gathered);
+    for (size_t i = 0; i < gathered.get_nnr(); ++i)
+    {
+        EXPECT_EQ(gathered.get_wrapper()[i], dsize * (1.0 + i));
+    }
+}
+#endif
+
 int main(int argc, char** argv)
 {
 #ifdef __MPI

@@ -64,3 +64,17 @@ AddTest(
 )
 
 endif() 
+
+if(USE_ROCM AND ENABLE_LCAO)
+  add_executable(test_density_fold_hip test_density_fold_hip.cpp)
+  target_link_libraries(test_density_fold_hip PRIVATE device_rocm hip::host)
+  add_test(NAME MODULE_LCAO_density_fold_hip COMMAND test_density_fold_hip)
+endif()
+
+if(USE_CUDA AND ENABLE_LCAO)
+  add_executable(test_density_fold_cuda test_density_fold_hip.cpp
+                                        ../kernel/fold_hip.hip.cu)
+  target_link_libraries(test_density_fold_cuda PRIVATE CUDA::cudart)
+  add_test(NAME MODULE_LCAO_density_fold_cuda COMMAND test_density_fold_cuda)
+  set_tests_properties(MODULE_LCAO_density_fold_cuda PROPERTIES LABELS gpu)
+endif()

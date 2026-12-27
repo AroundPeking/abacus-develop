@@ -10,3 +10,4 @@ Accelerated versions of CUDA GPU implementations have been added to ABACUS, whic
    :maxdepth: 2
 
    cuda
+   rocm-lcao

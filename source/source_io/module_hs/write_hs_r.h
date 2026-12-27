@@ -92,7 +92,13 @@ std::string dhr_gen_fname(const std::string& prefix,
                           const bool append,
                           const int istep);
 
-/// Write a single HContainer to CSR file with header.
+/// Resolve effective truncation threshold for real-space CSR/binary output.
+double resolve_csr_sparse_threshold(const double configured_threshold,
+                                    const bool rpa_enabled,
+                                    const int hsr_precision,
+                                    const int r_matrix_precision);
+
+/// Write a single HContainer to CSR file with header (legacy 1e-10 threshold).
 template <typename TR>
 void write_hcontainer_csr(const std::string& fname,
                           const UnitCell* ucell,
@@ -104,14 +110,35 @@ void write_hcontainer_csr(const std::string& fname,
                           const std::string& label,
                           const std::string& representation_note);
 
-/// Write one HContainer record in the native binary CSR format.
+/// Write a single HContainer to CSR file with an explicit sparse threshold.
+template <typename TR>
+void write_hcontainer_csr(const std::string& fname,
+                          const UnitCell* ucell,
+                          const int precision,
+                          hamilt::HContainer<TR>* mat_serial,
+                          const int istep,
+                          const int ispin,
+                          const int nspin,
+                          const std::string& label,
+                          const std::string& representation_note,
+                          const double sparse_threshold);
+
+/// Write one HContainer record in the native binary CSR format (legacy 1e-10 threshold).
 template <typename TR>
 void write_hcontainer_csr_binary(const std::string& fname,
                                  hamilt::HContainer<TR>* mat_serial,
                                  const int istep,
                                  const bool append);
 
-/// Write H(R) and S(R) in CSR format, unified with write_dmr interface.
+/// Write one HContainer record in the native binary CSR format with an explicit sparse threshold.
+template <typename TR>
+void write_hcontainer_csr_binary(const std::string& fname,
+                                 hamilt::HContainer<TR>* mat_serial,
+                                 const int istep,
+                                 const bool append,
+                                 const double sparse_threshold);
+
+/// Write H(R) and S(R) in CSR format, unified with write_dmr interface (legacy 1e-10 threshold).
 template <typename TR>
 void write_hsr(const std::vector<hamilt::HContainer<TR>*>& hr_vec,
                const hamilt::HContainer<TR>* sr,
@@ -125,7 +152,22 @@ void write_hsr(const std::vector<hamilt::HContainer<TR>*>& hr_vec,
                const int nat,
                const int istep);
 
-/// Write real-space matrix in CSR format (generic interface).
+/// Write H(R) and S(R) in CSR/binary format with an explicit sparse threshold.
+template <typename TR>
+void write_hsr(const std::vector<hamilt::HContainer<TR>*>& hr_vec,
+               const hamilt::HContainer<TR>* sr,
+               const UnitCell* ucell,
+               const int out_type,
+               const int precision,
+               const Parallel_2D& paraV,
+               const bool append,
+               const bool gamma_only,
+               const int* iat2iwt,
+               const int nat,
+               const int istep,
+               const double sparse_threshold);
+
+/// Write real-space matrix in CSR format (generic interface, legacy 1e-10 threshold).
 template <typename TR>
 void write_matrix_r(const std::string& matrix_label,
                     const std::string& description,
@@ -137,6 +179,20 @@ void write_matrix_r(const std::string& matrix_label,
                     const int* iat2iwt,
                     const int nat,
                     const int istep);
+
+/// Write real-space matrix in CSR format with an explicit sparse threshold.
+template <typename TR>
+void write_matrix_r(const std::string& matrix_label,
+                    const std::string& description,
+                    const std::vector<hamilt::HContainer<TR>*>& matrices,
+                    const UnitCell* ucell,
+                    const int precision,
+                    const Parallel_2D& paraV,
+                    const bool append,
+                    const int* iat2iwt,
+                    const int nat,
+                    const int istep,
+                    const double sparse_threshold);
 
 } // namespace ModuleIO
 

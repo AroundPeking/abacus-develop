@@ -1,4 +1,5 @@
 #include "center2orb.h"
+#include "radial_simpson.h"
 
 #include "source_base/constants.h"
 #include "source_base/math_integral.h"
@@ -128,10 +129,6 @@ void Center2_Orb::cal_ST_Phi12_R(const int& job,
     // Drs
     // djl = (l*j(l-1) - (l+1)j(l+1))/(2l+1)
 
-    // previous version
-
-    // double* integrated_func = new double[kmesh];
-
     assert(psb->get_jlx().size()>=l+2);
     const int lml = (l>0) ? (l-1) : 0;
     const std::vector<std::vector<double>>& jlm1 = psb->get_jlx().at(lml);
@@ -141,51 +138,22 @@ void Center2_Orb::cal_ST_Phi12_R(const int& job,
     assert(jl.size()>=rmesh);
     assert(jlp1.size()>=rmesh);
 
-    auto accumulate_radial = [&](const int ir) {
-        std::vector<double> integrated_func(kmesh);
-        const std::vector<double>& jl_r = jl[ir];
-        assert(jl_r.size()>=kmesh);
-        for (int ik = 0; ik < kmesh; ++ik)
-        {
-            integrated_func[ik] = jl_r[ik] * k1_dot_k2[ik];
-        }
-        // Call simpson integration
-        double temp = 0.0;
-
-        ModuleBase::Integral::Simpson_Integral(kmesh, integrated_func.data(), dk, temp);
-        rs[ir] = temp * ModuleBase::FOUR_PI;
-
-        // Peize Lin accelerate 2017-10-02
-        const std::vector<double>& jlm1_r = jlm1[ir];
-        const std::vector<double>& jlp1_r = jlp1[ir];
-        assert(jlm1_r.size()>=kmesh);
-        assert(jlp1_r.size()>=kmesh);
-        const double fac = l / (l + 1.0);
-        if (l == 0)
-        {
-            for (int ik = 0; ik < kmesh; ++ik)
-            {
-                integrated_func[ik] = jlp1_r[ik] * k1_dot_k2_dot_kpoint[ik];
-            }
-        }
-        else
-        {
-            for (int ik = 0; ik < kmesh; ++ik)
-            {
-                integrated_func[ik] = (jlp1_r[ik] - fac * jlm1_r[ik]) * k1_dot_k2_dot_kpoint[ik];
-            }
-        }
-
-        ModuleBase::Integral::Simpson_Integral(kmesh, integrated_func.data(), dk, temp);
-        drs[ir] = -ModuleBase::FOUR_PI * (l + 1) / (2.0 * l + 1) * temp;
-    };
-
+    const double derivative_scale = -ModuleBase::FOUR_PI * (l + 1) / (2.0 * l + 1);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-    for (int ir = 0; ir < rmesh; ir++)
+    for (int ir = 0; ir < rmesh; ++ir)
     {
-        accumulate_radial(ir);
+        const double* lower = jlm1[ir].data();
+        const double* current = jl[ir].data();
+        const double* upper = jlp1[ir].data();
+        assert(jlm1[ir].size() >= kmesh && jl[ir].size() >= kmesh && jlp1[ir].size() >= kmesh);
+        double value = 0.0;
+        double derivative = 0.0;
+        RadialSimpson::integrate(kmesh, dk, l, k1_dot_k2.data(), k1_dot_k2_dot_kpoint.data(),
+                                 lower, current, upper, value, derivative);
+        rs[ir] = value * ModuleBase::FOUR_PI;
+        drs[ir] = derivative_scale * derivative;
     }
 
     // liaochen modify on 2010/4/22

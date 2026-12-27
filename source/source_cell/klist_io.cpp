@@ -273,17 +273,12 @@ void pack_kpts(const std::vector<int>& isk,
         kvec_d_aux[3 * ik] = kvec_d[ik].x;
         kvec_d_aux[3 * ik + 1] = kvec_d[ik].y;
         kvec_d_aux[3 * ik + 2] = kvec_d[ik].z;
-        kvec_c_full_aux[3 * ik] = kvec_c_full[ik].x;
-        kvec_c_full_aux[3 * ik + 1] = kvec_c_full[ik].y;
-        kvec_c_full_aux[3 * ik + 2] = kvec_c_full[ik].z;
     }
-    // `kvec_c_full` is the UNREDUCED mesh and is larger than `nkstot` whenever the
-    // k list has been reduced to the IBZ (or distributed over pools). It must be
-    // broadcast completely: Ewald_Vq sums over all of it on every rank. The loop
-    // above only covers the first `nkstot` entries, so the remainder used to be
-    // left zero (or, before the buffer was sized from nkstot_nospin, truncated).
-    const std::size_t n_full = kvec_c_full.size();
-    for (std::size_t j = static_cast<std::size_t>(nkstot); j < n_full; ++j)
+    // `kvec_c_full` is the UNREDUCED mesh, which every rank needs completely (Ewald_Vq sums
+    // over all of it). Its length is unrelated to `nkstot`: larger after the IBZ reduction,
+    // smaller once the down-spin copies are in the list.
+    const std::size_t n_full = std::min(kvec_c_full.size(), kvec_c_full_aux.size() / 3);
+    for (std::size_t j = 0; j < n_full; ++j)
     {
         kvec_c_full_aux[3 * j] = kvec_c_full[j].x;
         kvec_c_full_aux[3 * j + 1] = kvec_c_full[j].y;

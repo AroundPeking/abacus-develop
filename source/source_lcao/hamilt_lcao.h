@@ -8,6 +8,7 @@
 #include "source_hamilt/hs_matrix_k.h"
 #include "source_hamilt/module_hcontainer/hcontainer.h"
 
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -125,6 +126,14 @@ class HamiltLCAO : public Hamilt<TK>
     }
 #endif
 
+    /// Atom pairs and cells of H(R), in the format of HContainer::get_ijr_info(), before exact exchange
+    /// added all cells of the Born-von Karman supercell. Empty if exact exchange added nothing on this
+    /// rank, or if this rank held no atom pair before.
+    const std::vector<int>& get_ijr_before_exx() const
+    {
+        return this->ijr_before_exx_;
+    }
+
     /// get hRS2 buffer for NSPIN=2 case (spin-up in first half, spin-down in second half)
     std::vector<TR>& getHRS2() { return this->hRS2; }
 
@@ -138,6 +147,12 @@ class HamiltLCAO : public Hamilt<TK>
 
     // for target K point, update consequence of hPsi() and matrix()
     void updateHk(const int ik) override;
+
+    /// On the DCU (ABACUS_HIP_FOLD=1): H(k) and S(k) of all iks folded from H(R) and S(R) in one
+    /// pass. Builds H(R) and H(k) of iks[0] the usual way first and refuses (false) unless the
+    /// folded H(k), S(k) of that k agree with them, e.g. when an operator adds to H(k) directly.
+    bool updateHks(const std::vector<int>& iks, std::vector<TK>& hk, std::vector<TK>& sk,
+                   bool* sk_same = nullptr) override;
 
     /**
      * @brief special for LCAO, update SK only
@@ -180,6 +195,17 @@ class HamiltLCAO : public Hamilt<TK>
     std::unique_ptr<HContainer<TR>> hr_spin_dn_;
 
     int refresh_times = 1;
+
+    //! see get_ijr_before_exx()
+    std::vector<int> ijr_before_exx_;
+
+    //! updateHks: H(k) of the operators' separate H(R) terms by k-point list, for separate_version_
+    std::map<std::vector<int>, std::vector<TK>> separate_hk_;
+    int separate_version_ = -1;
+
+    //! updateHks: S(k) of the first k point of every k-point list whose S(k) was returned, to
+    //! tell a caller that still holds them whether they changed
+    std::map<std::vector<int>, std::vector<TK>> sk_returned_;
 
     //! current_spin for NSPIN=2 case 
     //! 0: Hamiltonian for spin up, 

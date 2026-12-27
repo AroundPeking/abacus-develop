@@ -193,14 +193,14 @@ void ESolver_KS_LCAO<TK, TR>::before_scf(UnitCell& ucell, const int istep)
     // 11) set xc type before the first cal of xc in pelec->init_scf, Peize Lin add 2016-12-03
     this->exx_nao.before_scf(ucell, this->kv, orb_, this->p_chgmix, istep, *this->inp_, this->exx_info_);
 
-    // 12) initalize DM(R), which has the same size with Hamiltonian(R)
+    // 12) initialize DM(R) with the sparsity pattern of H(R), without the cells only exact exchange needs
     auto* hamilt_lcao = dynamic_cast<hamilt::HamiltLCAO<TK, TR>*>(this->p_hamilt);
 
     if(!hamilt_lcao)
     {
         ModuleBase::WARNING_QUIT("ESolver_KS_LCAO::before_scf","p_hamilt does not exist");
     }
-    this->dmat.dm->init_dmr(*hamilt_lcao->getHR());
+    LCAO_domain::init_dmr(*this->inp_, *hamilt_lcao, *this->dmat.dm);
 
     // 13.1) decide the strategy for initializing DMR and HR
     if(istep == 0)//if the first scf step, readin DMR from file,
@@ -559,7 +559,23 @@ void ESolver_KS_LCAO<TK, TR>::iter_finish(UnitCell& ucell, const int istep, int&
     // eig and occ are printed, magnetization is calculated,
     // charge mixing is performed, potential is updated,
     // HF and kS energies are computed, meta-GGA, Jason and restart
+#ifdef __EXX
+    // the separate EXX loop may stop an inner SCF above scf_thr (ABACUS_EXX_INNER_THR)
+    const double scf_thr_input = this->scf_thr;
+    const double scf_ene_thr_input = this->scf_ene_thr;
+    if (this->exx_info_.info_global.cal_exx)
+    {
+        this->scf_thr = this->exx_info_.info_ri.real_number
+            ? this->exx_nao.exd->inner_scf_thr(iter, this->drho, scf_thr_input)
+            : this->exx_nao.exc->inner_scf_thr(iter, this->drho, scf_thr_input);
+        this->scf_ene_thr *= this->scf_thr / scf_thr_input;
+    }
+#endif
     ESolver_KS::iter_finish(ucell, istep, iter, conv_esolver);
+#ifdef __EXX
+    this->scf_thr = scf_thr_input;
+    this->scf_ene_thr = scf_ene_thr_input;
+#endif
     const bool precision_switched = this->gint_precision_controller_.update_after_iteration(this->drho, this->scf_thr);
     this->gint_info_->set_exec_precision(this->gint_precision_controller_.current_precision());
     if (precision_switched)

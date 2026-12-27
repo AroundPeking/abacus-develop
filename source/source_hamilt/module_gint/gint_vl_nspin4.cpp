@@ -5,6 +5,10 @@
 #include "phi_operator.h"
 #include "gint_helper.h"
 
+#ifdef __ROCM
+#include "kernel/gint_hip.h"
+#endif
+
 namespace ModuleGint
 {
 void Gint_vl_nspin4::cal_gint()
@@ -12,7 +16,24 @@ void Gint_vl_nspin4::cal_gint()
     ModuleBase::TITLE("Gint", "cal_gint_vl");
     ModuleBase::timer::start("Gint", "cal_gint_vl");
     init_hr_gint_();
-    cal_hr_gint_();
+#ifdef __ROCM
+    if (auto* grid = gint_info_->hip_grid())
+    {
+        for (int is = 0; is < nspin_; ++is)
+        {
+            // Without magnetization the x and y channels are not used by merge_hr_part_to_hR.
+            if (!gint_info_->get_domag() && (is == 1 || is == 2))
+            {
+                continue;
+            }
+            HipGrid::potential(*grid, vr_eff_[is], dr3_, hr_gint_part_[is].get_wrapper());
+        }
+    }
+    else
+#endif
+    {
+        cal_hr_gint_();
+    }
     merge_hr_part_to_hR(hr_gint_part_, hR_, *gint_info_);
     ModuleBase::timer::end("Gint", "cal_gint_vl");
 }

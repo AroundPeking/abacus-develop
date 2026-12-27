@@ -52,6 +52,8 @@ struct Exx_Info
         int ewald_tail_guard_cells = 1;
         int ewald_tail_max_expansions = 3;
         int ewald_dimension = 3;
+        std::string exx_backend = "libri";
+        bool exx_k2r_fft = false;
         bool exx_symmetry_realspace = true;
         double kmesh_times = 4;
         double Cs_inv_thr = -1;

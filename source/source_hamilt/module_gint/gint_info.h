@@ -21,9 +21,29 @@
 namespace ModuleGint
 {
 
+#ifdef __ROCM
+namespace HipGrid
+{
+struct Plan;
+}
+#endif
+
 class GintInfo
 {
     public:
+#ifdef __ROCM
+    // Owned by this geometry. Replacing GintInfo invalidates orbital samples and pair offsets.
+    HipGrid::Plan* hip_grid();
+    HipGrid::Plan* hip_force_grid();
+
+  private:
+    std::shared_ptr<HipGrid::Plan> hip_grid_;
+    // the big grids on the device in the order of the plan
+    std::vector<const BigGrid*> hip_order_;
+    bool hip_grid_checked_ = false;
+
+  public:
+#endif
     // constructor
     GintInfo(
         int nbx, int nby, int nbz,
@@ -57,9 +77,11 @@ class GintInfo
     int get_bgrids_num() const { return static_cast<int>(biggrids_.size()); }
     const std::vector<int>& get_trace_lo() const{ return trace_lo_; }
     int get_lgd() const { return lgd_; }
-    int get_nat() const { return ucell_->nat; }        // return the number of atoms in the unitcell
-    const UnitCell* get_ucell() const { return ucell_; }
-    const std::vector<int>& get_ijr_info() const {return ijr_info_;}
+    int get_nat() const { return ucell_->nat; } // return the number of atoms in the unitcell
+    const UnitCell *get_ucell() const { return ucell_; }
+    const std::vector<int> &get_ijr_info() const { return ijr_info_; }
+    // Moves fields between the FFT slabs and the local big grids. Null if both are the same.
+    const GridRedistribution *get_redistribution() const { return divide_info_->get_redistribution().get(); }
     int get_local_mgrid_num() const { return localcell_info_->get_mgrids_num(); }
     double get_mgrid_volume() const { return meshgrid_info_->get_volume(); }
     GintPrecision get_exec_precision() const { return exec_precision_; }
@@ -86,6 +108,9 @@ class GintInfo
     
     private:
     GintInfo() = default;
+
+    // number of orbitals within the cutoff of the center of every big grid of the unit cell
+    std::vector<int> count_orbitals_(const ModuleBase::CommunicationDomain &comm) const;
 
     // initialize the atoms
     void init_atoms_(int ntype, const Atom* atoms, const Numerical_Orbital* Phi);

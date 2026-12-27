@@ -591,7 +591,8 @@ parameters:
       * scalapack_gvx: Use Scalapack to diagonalize the Hamiltonian.
       * cusolver: Use CUSOLVER to diagonalize the Hamiltonian, at least one GPU is needed.
       * cusolvermp: Use CUSOLVER to diagonalize the Hamiltonian, supporting multi-GPU devices. Note that you should set the number of MPI processes equal to the number of GPUs.
-      * elpa: The ELPA solver supports both CPU and GPU. By setting the `device` to GPU, you can launch the ELPA solver with GPU acceleration (provided that you have installed a GPU-supported version of ELPA, which requires you to manually compile and install ELPA, and the ABACUS should be compiled with -DENABLE_ELPA=ON and -DUSE_CUDA=ON). The ELPA solver also supports multi-GPU acceleration.
+      * ddla: Optional LibDDLA eigensolver for MPI LCAO with kpar=1. Requires ENABLE_DDLA and a matching CPU or GPU backend.
+      * elpa: The ELPA solver supports both CPU and GPU. By setting the `device` to GPU, you can launch the ELPA solver with GPU acceleration (provided that you have installed a GPU-supported version of ELPA, which requires you to manually compile and install ELPA, and the ABACUS should be compiled with -DENABLE_ELPA=ON and either -DUSE_CUDA=ON or -DUSE_ROCM=ON with AMD ELPA API >= 20241103). The ELPA solver also supports multi-GPU acceleration.
 
       If you set ks_solver=`genelpa` for basis_type=`pw`, the program will stop with an error message:
 
@@ -3500,6 +3501,14 @@ parameters:
     default_value: False 8
     unit: Bohr
     availability: basis_type==lcao and gamma_only==0
+  - name: out_mat_sparse_threshold
+    category: Output information
+    type: Real
+    description: |
+      Truncation threshold below which real-space sparse matrix entries (H(R), S(R), r(R), T(R), dH/dR, and dS/dR) are omitted from CSR or binary output. When set to -1, ABACUS uses 1e-12 if rpa is enabled or if out_hsr / out_mat_r text precision is at least 12 digits, and 1e-10 otherwise. Any non-negative value explicitly sets the truncation threshold.
+    default_value: "-1.0"
+    unit: ""
+    availability: basis_type==lcao
   - name: out_mat_t
     category: Output information
     type: "Boolean \\[Integer\\](optional)"
@@ -3782,6 +3791,14 @@ parameters:
     default_value: "False"
     unit: ""
     availability: ""
+  - name: rpa_export_only
+    category: Output information
+    type: Boolean
+    description: |
+      Write the LibRPA v1 inputs without evaluating the post-SCF exact-exchange energy. This omits rpa_lcao_exx and Etot_without_rpa. SCF exchange and the exported RI coefficients and Coulomb matrices are unchanged. Requires basis_type=lcao, rpa=1 and out_librpa_reader_version=1. Incompatible with the ABACUS_DUMP_EXX_AO diagnostic.
+    default_value: "False"
+    unit: ""
+    availability: basis_type==lcao and rpa==true and out_librpa_reader_version==1
   - name: out_librpa_reader_version
     category: Output information
     type: Integer
@@ -4710,9 +4727,10 @@ parameters:
     category: Exact Exchange (LCAO)
     type: String
     description: |
-      * True: Enforce LibRI to use double data type.
-      * False: Enforce LibRI to use complex data type. Setting it to True can effectively improve the speed of self-consistent calculations with hybrid functionals.
-    default_value: depends on the gamma_only option
+      Data type of the RI coefficients, the Coulomb matrix, D(R) and Hexx(R) in LCAO exact exchange.
+      * 1: Real. Faster and needs less memory. D(R) must be real, as it is for `nspin` 1 and 2 with time-reversal symmetry.
+      * 0: Complex. Required for exact exchange with `nspin=4` (SOC or noncollinear) and for RT-TDDFT with complex D(R).
+    default_value: "0 for `nspin=4`, and for `esolver_type` tddft, lr and ks-lr unless `gamma_only=1`; otherwise 1"
     unit: ""
     availability: ""
   - name: exx_singularity_correction
@@ -4730,6 +4748,22 @@ parameters:
     description: |
       How many times larger the radial mesh required is to that of atomic orbitals in the postprocess calculation of the bare Coulomb matrix for RPA, GW, etc.
     default_value: "10"
+    unit: ""
+    availability: ""
+  - name: exx_backend
+    category: Exact Exchange (LCAO)
+    type: String
+    description: |
+      Choose libri, gdla_cpu or gdla_gpu. GDLA requires ENABLE_GDLA and supports energy-only LCAO HSE SCF with standard screening.
+    default_value: libri
+    unit: ""
+    availability: ""
+  - name: exx_k2r_fft
+    category: Exact Exchange (LCAO)
+    type: Boolean
+    description: |
+      Use a batched FFT on complete unshifted k meshes for nspin 1 or 4. Other inputs use the direct sum.
+    default_value: "False"
     unit: ""
     availability: ""
   - name: exx_symmetry_realspace

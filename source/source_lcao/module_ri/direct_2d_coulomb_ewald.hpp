@@ -6,13 +6,15 @@
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
+#include <set>
 #include <vector>
 
 template <typename Tdata>
 void Ewald_Vq<Tdata>::output_direct_2d_coulomb(const UnitCell& ucell,
                                                const double ecut_ry,
                                                const int kz_order,
-                                               const int gamma_order)
+                                               const int gamma_order,
+                                               const std::string& output_dir)
 {
     if (this->ewald_dimension != 2)
     {
@@ -124,6 +126,118 @@ void Ewald_Vq<Tdata>::output_direct_2d_coulomb(const UnitCell& ucell,
                   << this->nks0 << "-point full-q mesh." << std::endl;
     }
 
+#ifdef __MPI
+    constexpr int preferred_block_size = 64;
+    constexpr std::size_t panel_cols = 4096;
+    Direct2dCoulomb::DistributedResult result;
+    Direct2dCoulomb::init_distributed_matrix(
+        result.matrix, basis.size(), this->mpi_comm, preferred_block_size);
+    const std::string prefix = output_dir + "v1_coulomb_full_iq_";
+    const double lz_bohr = ucell.a3.norm() * ucell.lat0;
+#ifdef VERSION
+    const std::string build_version = VERSION;
+#else
+    const std::string build_version = "unknown";
+#endif
+    for (std::size_t requested = 0; requested < q_outputs.size(); ++requested)
+    {
+        const auto& q_output = q_outputs[requested];
+        const int iq = q_output.reader_iq;
+        const auto q_cart = q_output.q_cart;
+        const auto q_direct = q_output.q_direct;
+        const bool is_gamma = q_cart.norm2() <= 1.0e-20;
+        const auto lines = Direct2dCoulomb::enumerate_reciprocal_lines(
+            ucell.G, q_direct, ucell.tpiba, ecut_ry);
+        std::vector<Direct2dCoulomb::ReciprocalLine2D> regular_lines;
+        regular_lines.reserve(lines.size());
+        for (const auto& line: lines)
+        {
+            if (line.k_parallel_bohr > 1.0e-14)
+            {
+                regular_lines.push_back(line);
+            }
+        }
+        bool use_gamma_halfspace = false;
+        std::vector<Direct2dCoulomb::ReciprocalLine2D> active_lines;
+        if (is_gamma && !regular_lines.empty() && (regular_lines.size() % 2 == 0))
+        {
+            std::set<std::pair<int, int>> line_set;
+            for (const auto& line: regular_lines)
+            {
+                line_set.insert({line.g_direct[0], line.g_direct[1]});
+            }
+            bool symmetric_pairs = (line_set.size() == regular_lines.size());
+            if (symmetric_pairs)
+            {
+                active_lines.reserve(regular_lines.size() / 2);
+                for (const auto& line: regular_lines)
+                {
+                    const int gx = line.g_direct[0];
+                    const int gy = line.g_direct[1];
+                    if (line_set.find({-gx, -gy}) == line_set.end())
+                    {
+                        symmetric_pairs = false;
+                        break;
+                    }
+                    if (gx > 0 || (gx == 0 && gy > 0))
+                    {
+                        active_lines.push_back(line);
+                    }
+                }
+            }
+            if (symmetric_pairs && active_lines.size() * 2 == regular_lines.size())
+            {
+                use_gamma_halfspace = true;
+            }
+        }
+        const auto points = Direct2dCoulomb::expand_mixed_fourier_points(
+            use_gamma_halfspace ? active_lines : regular_lines, ucell.tpiba, kz_order);
+        Direct2dCoulomb::build_gram_matrix_distributed(
+            result,
+            basis,
+            points,
+            ucell.omega,
+            lz_bohr,
+            alpha,
+            this->mpi_comm,
+            preferred_block_size,
+            panel_cols,
+            use_gamma_halfspace);
+        if (is_gamma)
+        {
+            Direct2dCoulomb::add_gamma_zero_line_exact_distributed(
+                result, basis, ucell.omega, lz_bohr, ucell.tpiba, ecut_ry, alpha, chi, kz_order);
+        }
+        Direct2dCoulomb::write_reader_v1_distributed(result.matrix, atom_naux, iq + 1, prefix);
+        if (mpi_rank == 0)
+        {
+            std::ostringstream stem;
+            stem << "direct_2d_coulomb_iq" << iq;
+            const Direct2dCoulomb::Metadata metadata{iq,
+                                                       q_direct,
+                                                       q_cart,
+                                                       ecut_ry,
+                                                       alpha,
+                                                       chi,
+                                                       0,
+                                                       mpi_size,
+                                                       build_version};
+            Direct2dCoulomb::write_distributed_metadata(result, metadata, stem.str() + ".json");
+            std::cout << "Direct G-sum Coulomb diagnostic: iq=" << iq
+                      << " full_iq=" << q_output.full_iq
+                      << " dimension=" << this->ewald_dimension
+                      << " naux=" << result.matrix.dimension
+                      << " regular_points=" << result.regular_g_count
+                      << " ecut_ry=" << ecut_ry
+                      << " kz_order=" << kz_order
+                      << " gamma_plane_order=" << gamma_order
+                      << " hermitian_residual=" << result.hermitian_residual
+                      << " peak_local_mb=" << result.peak_local_mb
+                      << " elapsed_seconds=" << result.elapsed_seconds
+                      << std::endl;
+        }
+    }
+#else
     for (std::size_t requested = 0; requested < q_outputs.size(); ++requested)
     {
         const int owner = static_cast<int>(requested % static_cast<std::size_t>(mpi_size));
@@ -160,8 +274,8 @@ void Ewald_Vq<Tdata>::output_direct_2d_coulomb(const UnitCell& ucell,
         }
         std::ostringstream stem;
         stem << "direct_2d_coulomb_iq" << iq;
-        Direct2dCoulomb::write_reader_v1(
-            result.matrix, atom_naux, iq + 1, mpi_rank, "v1_coulomb_full_iq_");
+        const std::string prefix = output_dir + "v1_coulomb_full_iq_";
+        Direct2dCoulomb::write_reader_v1(result.matrix, atom_naux, iq + 1, mpi_rank, prefix);
 #ifdef VERSION
         const std::string build_version = VERSION;
 #else
@@ -189,6 +303,7 @@ void Ewald_Vq<Tdata>::output_direct_2d_coulomb(const UnitCell& ucell,
                   << " elapsed_seconds=" << result.elapsed_seconds
                   << std::endl;
     }
+#endif
     MPI_Barrier(this->mpi_comm);
     if (mpi_rank == 0)
     {
@@ -205,7 +320,7 @@ void Ewald_Vq<Tdata>::output_direct_2d_coulomb(const UnitCell& ucell,
             static_cast<int>(q_outputs.size()),
             basis.size(),
             source_revision};
-        const std::string filename = "librpa_2d_coulomb_method.dat";
+        const std::string filename = output_dir + "librpa_2d_coulomb_method.dat";
         std::ofstream output(filename, std::ios::out | std::ios::trunc);
         if (!output.good())
         {

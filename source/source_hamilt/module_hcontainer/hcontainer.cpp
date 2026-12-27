@@ -236,9 +236,13 @@ void HContainer<T>::allocate(T* data_array, bool is_zero)
 template <typename T>
 void HContainer<T>::set_zero()
 {
-    for(auto& it : this->atom_pairs)
+    // every atom pair owns its own blocks
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+    for (int it = 0; it < static_cast<int>(this->atom_pairs.size()); ++it)
     {
-        it.set_zero();
+        this->atom_pairs[it].set_zero();
     }
 }
 
@@ -433,6 +437,28 @@ AtomPair<T>& HContainer<T>::get_atom_pair(int index) const
 template <typename T>
 void HContainer<T>::add(const HContainer<T>& other)
 {
+    // When this already holds every atom pair of other, the pair list does not change and each
+    // pair of other is merged into its own target, so the pairs are merged in parallel.
+    const int npairs = other.size_atom_pairs();
+    std::vector<AtomPair<T>*> targets(npairs, nullptr);
+    bool present = true;
+    for (int iap = 0; iap < npairs && present; ++iap)
+    {
+        const AtomPair<T>& tmp = other.get_atom_pair(iap);
+        targets[iap] = this->find_pair(tmp.get_atom_i(), tmp.get_atom_j());
+        present = targets[iap] != nullptr;
+    }
+    if (present)
+    {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+        for (int iap = 0; iap < npairs; ++iap)
+        {
+            targets[iap]->merge(other.get_atom_pair(iap), this->gamma_only);
+        }
+        return;
+    }
     for(int iap=0;iap<other.size_atom_pairs();iap++)
     {
         auto tmp = other.get_atom_pair(iap);

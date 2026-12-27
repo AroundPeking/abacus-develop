@@ -72,6 +72,16 @@ namespace ModuleSymmetry
         std::vector<std::complex<double>> rot_matrix_ao(const std::vector<std::complex<double>>& DMkibz,
             const int ik_ibz, const int kstar_size, const int isym, const Parallel_2D& pv, const bool TRS_conj = false) const;
 
+        /// The non-zeros of the global M(k_ibz, isym), by column (compressed sparse column).
+        /// M maps each atom's orbitals onto the rotated atom within one l shell, so a column has
+        /// at most 2(2l+1) non-zeros (times 2 for spinors).
+        struct SparseColumns
+        {
+            std::vector<int> start;    // size nbasis+1
+            std::vector<int> row;
+            std::vector<std::complex<double>> value;
+        };
+
         /// (nspin=4) build the 2*nao spin operator Sigma_y = I_nao (x) sigma_y in 2d-block layout.
         std::vector<std::complex<double>> set_sigma_y_2d(const Parallel_2D& pv) const;
 
@@ -117,6 +127,7 @@ namespace ModuleSymmetry
             const std::vector<std::vector<int>>& little_groups, const int nsym, const int nspin)
         {
             this->Ms_ = Ms;
+            this->Ms_sparse_.clear();
             this->little_groups_ = little_groups;
             this->nsym_ = nsym;
             this->nspin_ = nspin;
@@ -158,6 +169,15 @@ namespace ModuleSymmetry
         /// The unitary matrix associate D(Rk) with D(k) for each ibz-kpoint Rk and each symmetry operation.
         /// size: [nks_ibz][nsym][nbasis*nbasis], only need to calculate once.
         std::vector<std::map<int, std::vector<std::complex<double>>>> Ms_;
+
+        /// Ms_ in sparse global form, filled on first use by restore_dm and cleared with Ms_.
+        mutable std::vector<std::map<int, SparseColumns>> Ms_sparse_;
+        const SparseColumns& sparse_M(const int ik_ibz, const int isym, const Parallel_2D& pv) const;
+
+        /// restore_dm for complex D(k) without dense products: every process gathers D(k_ibz)
+        /// and computes its own elements of M^T D M^* from the sparse columns of M.
+        std::vector<std::vector<std::complex<double>>> restore_dm_sparse(const K_Vectors& kv,
+            const std::vector<std::vector<std::complex<double>>>& dm_k_ibz, const Parallel_2D& pv) const;
 
         /// The little group of each ibz-kpoint: the subset of unitary space-group operations that
         /// fix kvec_d_ibz modulo a reciprocal lattice vector. D(k_ibz) is averaged over this group

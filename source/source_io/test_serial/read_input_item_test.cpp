@@ -127,6 +127,30 @@ TEST_F(InputTest, MolecularCoulombReaderRejectsOrphanAOPotentialFile)
                 testing::HasSubstr("requires sternheimer_molecular_coulomb isolated_ri"));
 }
 
+TEST_F(InputTest, RpaExportOnlyRequiresLcaoReaderV1)
+{
+    ModuleIO::ReadInput readinput(0);
+    auto it = find_label("rpa_export_only", readinput.input_lists);
+    ASSERT_NE(it, readinput.input_lists.end());
+    Parameter export_param;
+    EXPECT_FALSE(export_param.input.rpa_export_only);
+    it->second.str_values = {"1"};
+    it->second.read_value(it->second, export_param);
+    EXPECT_TRUE(export_param.input.rpa_export_only);
+    export_param.input.basis_type = "lcao";
+    export_param.input.rpa = true;
+    export_param.input.out_librpa_reader_version = 1;
+    it->second.check_value(it->second, export_param);
+    export_param.input.rpa = false;
+    EXPECT_EXIT(it->second.check_value(it->second, export_param), ::testing::ExitedWithCode(1), "");
+    export_param.input.rpa = true;
+    export_param.input.out_librpa_reader_version = 0;
+    EXPECT_EXIT(it->second.check_value(it->second, export_param), ::testing::ExitedWithCode(1), "");
+    export_param.input.out_librpa_reader_version = 1;
+    export_param.input.basis_type = "pw";
+    EXPECT_EXIT(it->second.check_value(it->second, export_param), ::testing::ExitedWithCode(1), "");
+}
+
 TEST_F(InputTest, Item_test)
 {
     ModuleIO::ReadInput readinput(0);
@@ -1755,17 +1779,39 @@ TEST_F(InputTest, Item_test2)
         output = testing::internal::GetCapturedStdout();
         EXPECT_THAT(output, testing::HasSubstr("NOTICE"));
     }
-    { // exx_real_number
+    { // exx_real_number: real unless D(R) is complex
         auto it = find_label("exx_real_number", readinput.input_lists);
-        param.input.exx_real_number = "default";
-        param.input.gamma_only = true;
-        it->second.reset_value(it->second, param);
-        EXPECT_EQ(param.input.exx_real_number, "1");
-
-        param.input.exx_real_number = "default";
+        struct Case
+        {
+            std::string solver;
+            int nspin;
+            bool gamma_only;
+            std::string expected;
+        };
+        const std::vector<Case> cases = {
+            {"ksdft", 1, false, "1"}, {"ksdft", 2, false, "1"}, {"ksdft", 4, false, "0"},
+            {"ksdft", 1, true, "1"},  {"tddft", 1, false, "0"}, {"tddft", 2, false, "0"},
+            {"ks-lr", 1, false, "0"}, {"lr", 2, false, "0"},    {"ks-lr", 1, true, "1"},
+        };
+        const std::string solver = param.input.esolver_type;
+        const int nspin = param.input.nspin;
+        for (const Case& entry : cases)
+        {
+            param.input.esolver_type = entry.solver;
+            param.input.nspin = entry.nspin;
+            param.input.gamma_only = entry.gamma_only;
+            param.input.exx_real_number = "default";
+            it->second.reset_value(it->second, param);
+            EXPECT_EQ(param.input.exx_real_number, entry.expected) << entry.solver << " nspin " << entry.nspin;
+            // An explicit value is kept.
+            const std::string opposite = entry.expected == "1" ? "0" : "1";
+            param.input.exx_real_number = opposite;
+            it->second.reset_value(it->second, param);
+            EXPECT_EQ(param.input.exx_real_number, opposite);
+        }
+        param.input.esolver_type = solver;
+        param.input.nspin = nspin;
         param.input.gamma_only = false;
-        it->second.reset_value(it->second, param);
-        EXPECT_EQ(param.input.exx_real_number, "0");
     }
     { // exx_singluarity_correction
         auto it = find_label("exx_singularity_correction", readinput.input_lists);
@@ -2672,6 +2718,31 @@ TEST_F(InputTest, Item_test_out_mat_vec)
         it->second.read_value(it->second, param);
         EXPECT_EQ(param.input.out_mat_r[0], 1);
         EXPECT_EQ(param.input.out_mat_r[1], 6);
+    }
+    { // out_mat_sparse_threshold
+        auto it = find_label("out_mat_sparse_threshold", readinput.input_lists);
+        EXPECT_DOUBLE_EQ(param.input.out_mat_sparse_threshold, -1.0);
+        it->second.str_values = {"1e-12"};
+        it->second.read_value(it->second, param);
+        it->second.check_value(it->second, param);
+        EXPECT_DOUBLE_EQ(param.input.out_mat_sparse_threshold, 1e-12);
+
+        it->second.str_values = {"0.0"};
+        it->second.read_value(it->second, param);
+        it->second.check_value(it->second, param);
+        EXPECT_DOUBLE_EQ(param.input.out_mat_sparse_threshold, 0.0);
+
+        it->second.str_values = {"-1"};
+        it->second.read_value(it->second, param);
+        it->second.check_value(it->second, param);
+        EXPECT_DOUBLE_EQ(param.input.out_mat_sparse_threshold, -1.0);
+
+        for (const std::string& bad : {"-1e-12", "-2.0"})
+        {
+            it->second.str_values = {bad};
+            it->second.read_value(it->second, param);
+            EXPECT_EXIT(it->second.check_value(it->second, param), ::testing::ExitedWithCode(1), "");
+        }
     }
     { // out_mat_xc2
         auto it = find_label("out_mat_xc2", readinput.input_lists);

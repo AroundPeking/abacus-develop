@@ -1,6 +1,9 @@
 #include "source_base/global_function.h"
 #include "gint_fvl.h"
 #include "gint_common.h"
+#ifdef __ROCM
+#include "kernel/gint_hip.h"
+#endif
 #include "phi_operator.h"
 
 namespace ModuleGint
@@ -12,6 +15,22 @@ void Gint_fvl::cal_gint()
     ModuleBase::timer::start("Gint", "cal_gint_fvl");
     init_dm_gint_();
     dm_2d_to_gint(*gint_info_, dm_vec_, dm_gint_vec_);
+#ifdef __ROCM
+    if (isforce_ && !isstress_ && fvl_ && fvl_->nc == 3 && gint_info_->get_exec_precision() == GintPrecision::fp64)
+    {
+        if (HipGrid::Plan* plan = gint_info_->hip_force_grid())
+        {
+            ModuleBase::timer::start("Gint", "hip_force");
+            for (int is = 0; is < nspin_; ++is)
+            {
+                HipGrid::force(*plan, dm_gint_vec_[is].get_wrapper(), vr_eff_[is], dr3_, fvl_->c, fvl_->nr);
+            }
+            ModuleBase::timer::end("Gint", "hip_force");
+            ModuleBase::timer::end("Gint", "cal_gint_fvl");
+            return;
+        }
+    }
+#endif
     cal_fvl_svl_();
     ModuleBase::timer::end("Gint", "cal_gint_fvl");
 }

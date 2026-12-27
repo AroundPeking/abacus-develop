@@ -2,6 +2,12 @@ abacus_disable_feature_definitions(__CUDA)
 abacus_disable_feature_definitions(__ROCM)
 abacus_disable_feature_definitions(__EXX)
 
+if(ENABLE_LCAO)
+  add_executable(MODULE_HSOLVER_k_batch_check test_k_batch_check.cpp ../k_batch_check.cpp)
+  target_link_libraries(MODULE_HSOLVER_k_batch_check PRIVATE abacus_compile_requirements abacus_linalg_libs)
+  add_test(NAME MODULE_HSOLVER_k_batch_check COMMAND MODULE_HSOLVER_k_batch_check)
+endif()
+
 set(TD_LINEAR_TEST_SOURCES
   ../hsolver_linear.cpp
   ../linear_bicgstab.cpp
@@ -172,6 +178,22 @@ if(ENABLE_MPI)
         ../diag_hs_para.cpp
         ../diago_pxxxgvx.cpp
         ../diago_scalapack.cpp
+    )
+  endif()
+
+  # The test counts the ScaLAPACK calls with GNU linker wrappers.
+  if(ENABLE_LCAO AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    AddTest(
+      TARGET MODULE_HSOLVER_LCAO_scalapack
+      LIBS parameter base psi device
+      SOURCES test_diago_scalapack.cpp ../diago_scalapack.cpp
+    )
+    target_link_libraries(MODULE_HSOLVER_LCAO_scalapack PRIVATE
+      "-Wl,--wrap=pdsygvx_" "-Wl,--wrap=pzhegvx_")
+    add_test(
+      NAME MODULE_HSOLVER_LCAO_scalapack_np4
+      COMMAND mpirun -np 4 ./MODULE_HSOLVER_LCAO_scalapack
+      WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
     )
   endif()
 

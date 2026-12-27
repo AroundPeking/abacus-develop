@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "../module_wf/write_wfc_nao.h"
 #include "source_base/module_out/filename.h"
 
@@ -385,6 +386,8 @@ TEST(ModuleIOTest, WriteWfcNaoBinary)
                 EXPECT_DOUBLE_EQ(ctot, 0.1 + i * 0.2 + j * 0.1);
             }
         }
+        EXPECT_EQ(std::fgetc(wfc.fileptr), EOF);
+        EXPECT_NE(std::feof(wfc.fileptr), 0);
         wfc.close();
 
         // clean up
@@ -496,6 +499,8 @@ TEST(ModuleIOTest, WriteWfcNaoComplexBinary)
                 EXPECT_DOUBLE_EQ(ctot.imag(), 0.0 + i * 4.0 + j * 2.0);
             }
         }
+        EXPECT_EQ(std::fgetc(wfc.fileptr), EOF);
+        EXPECT_NE(std::feof(wfc.fileptr), 0);
         wfc.close();
         // Clean up
         std::remove(name.c_str());

@@ -754,6 +754,30 @@ For binary output, each file uses the same basename as text output with a .dat s
         this->add_item(item);
     }
     {
+        Input_Item item("out_mat_sparse_threshold");
+        item.annotation = "truncation threshold for real-space sparse matrices (-1 for automatic selection)";
+        item.category = "Output information";
+        item.type = "Real";
+        item.description = "Truncation threshold below which real-space sparse matrix entries (H(R), S(R), r(R), "
+                           "T(R), dH/dR, and dS/dR) are omitted from CSR or binary output. "
+                           "When set to -1, ABACUS uses 1e-12 if rpa is enabled or if out_hsr / out_mat_r "
+                           "text precision is at least 12 digits, and 1e-10 otherwise. "
+                           "Any non-negative value explicitly sets the truncation threshold.";
+        item.default_value = "-1.0";
+        item.unit = "";
+        item.set_availability("basis_type==lcao");
+        read_sync_double(input.out_mat_sparse_threshold);
+        item.check_value = [](const Input_Item& item, const Parameter& para) {
+            const double threshold = para.input.out_mat_sparse_threshold;
+            if (!std::isfinite(threshold) || (threshold < 0.0 && threshold != -1.0))
+            {
+                ModuleBase::WARNING_QUIT("ReadInput",
+                                         item.label + " must be non-negative or -1 for automatic selection.");
+            }
+        };
+        this->add_item(item);
+    }
+    {
         Input_Item item("out_mat_t");
         item.annotation = "output T(R) matrix";
         item.category = "Output information";
@@ -1479,6 +1503,30 @@ If EXX(exact exchange) is calculated (i.e. dft_fuctional==hse/hf/pbe0/scan0 or r
         item.unit = "";
         item.set_availability("basis_type==lcao");
         read_sync_bool(input.rpa);
+        this->add_item(item);
+    }
+    {
+        Input_Item item("rpa_export_only");
+        item.annotation = "skip the post-SCF exact-exchange diagnostic during LibRPA v1 export";
+        item.category = "Output information";
+        item.type = "Boolean";
+        item.description = "Write the LibRPA v1 inputs without evaluating the post-SCF exact-exchange "
+                           "energy. This omits rpa_lcao_exx and Etot_without_rpa. SCF exchange and "
+                           "the exported RI coefficients and Coulomb matrices are unchanged. Requires "
+                           "basis_type=lcao, rpa=1 and out_librpa_reader_version=1. Incompatible with "
+                           "the ABACUS_DUMP_EXX_AO diagnostic.";
+        item.default_value = "False";
+        item.unit = "";
+        item.set_availability("basis_type==lcao and rpa==true and out_librpa_reader_version==1");
+        read_sync_bool(input.rpa_export_only);
+        item.check_value = [](const Input_Item&, const Parameter& para) {
+            if (para.input.rpa_export_only &&
+                (para.input.basis_type != "lcao" || !para.input.rpa || para.input.out_librpa_reader_version != 1))
+            {
+                ModuleBase::WARNING_QUIT("INPUT", "rpa_export_only requires basis_type=lcao, rpa=1 "
+                                                  "and out_librpa_reader_version=1.");
+            }
+        };
         this->add_item(item);
     }
     {

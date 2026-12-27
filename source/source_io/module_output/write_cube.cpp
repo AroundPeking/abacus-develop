@@ -1,4 +1,5 @@
 #include "source_base/element_name.h"
+#include "source_base/module_out/parallel_text.h"
 #include "source_base/parallel_comm.h"
 #include "source_base/parallel_grid.h"
 #include "source_io/module_output/cube_io.h"
@@ -247,18 +248,15 @@ void ModuleIO::write_cube(const std::string& file,
     ofs.unsetf(std::ofstream::fixed);
     ofs << std::setprecision(precision);
     ofs << std::scientific;
-    const int nxy = nx * ny;
-    for (int ixy = 0; ixy < nxy; ++ixy)
-    {
-        for (int iz = 0; iz < nz; ++iz)
+    const auto append_value = [&](const std::size_t i, std::string& text) {
+        const int iz = i % nz;
+        text += ' ';
+        append_number(text, data[i], precision);
+        if ((iz + 1) % ndata_line == 0 || iz == nz - 1)
         {
-            ofs << " " << data[ixy * nz + iz];
-            if ((iz + 1) % ndata_line == 0 && iz != nz - 1)
-            {
-                ofs << "\n";
-            }
+            text += '\n';
         }
-        ofs << "\n";
-    }
+    };
+    write_text(ofs, static_cast<std::size_t>(nx) * ny * nz, append_value);
     ofs.close();
 }

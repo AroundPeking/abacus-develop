@@ -60,6 +60,16 @@ class Hamilt : public HamiltBase
 
     virtual std::vector<T> matrix() { return std::vector<T>(); }
 
+    /// H(k) and S(k) for several k points in the local layout of matrix(), one block per k.
+    /// False when the Hamiltonian cannot build them together (then use updateHk and matrix).
+    /// With sk_same, the caller still holds the S(k) of iks this object returned before: when it
+    /// is unchanged, sk is left empty and *sk_same set to true.
+    virtual bool updateHks(const std::vector<int>& iks, std::vector<T>& hk, std::vector<T>& sk,
+                           bool* sk_same = nullptr)
+    {
+        return false;
+    }
+
     std::string classname = "none";
 
     /// first node operator, add operations from each operators

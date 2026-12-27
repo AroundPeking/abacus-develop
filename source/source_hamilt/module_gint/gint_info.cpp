@@ -27,8 +27,12 @@ GintInfo::GintInfo(
     meshgrid_info_ = biggrid_info_->get_mgrid_info();
 
     // initialize the divide information
-    divide_info_ = std::make_shared<DivideInfo>(startidx_bx, startidx_by, startidx_bz,
-                                                nbx_local, nby_local, nbz_local, unitcell_info_, false);
+    GridBox slab;
+    slab.start = Vec3i(startidx_bx, startidx_by, startidx_bz);
+    slab.size = Vec3i(nbx_local, nby_local, nbz_local);
+    const ModuleBase::CommunicationDomain comm = ModuleBase::world_comm_domain();
+    const std::vector<int> orbitals = count_orbitals_(comm);
+    divide_info_ = std::make_shared<DivideInfo>(slab, orbitals, comm, unitcell_info_);
 
     // initialize the localcell information
     localcell_info_ = divide_info_->get_localcell_info();
@@ -56,8 +60,8 @@ GintInfo::GintInfo(
     #ifdef __CUDA
     if(use_gpu_)
     {
-        streams_num_ = nstream;  // the default value of num_stream is 4
-        const int batch_size = nbz_local;
+        streams_num_ = nstream; // the default value of num_stream is 4
+        const int batch_size = localcell_info_->get_nbz();
         init_bgrid_batches_(batch_size);
         gpu_vars_ = std::make_shared<GintGpuVars>(biggrid_info_, ucell, Phi);
     }
@@ -70,7 +74,44 @@ GintInfo::~GintInfo()
     ModuleBase::Memory::record("GintInfo::ijr_info_", -(long long)(sizeof(int) * ijr_info_.size()), true);
 }
 
-void GintInfo::init_atoms_(int ntype, const Atom* atoms, const Numerical_Orbital* Phi)
+std::vector<int> GintInfo::count_orbitals_(const ModuleBase::CommunicationDomain &comm) const
+{
+    ModuleBase::timer::start("GintInfo", "count_orbitals");
+    std::vector<int> orbitals(unitcell_info_->get_bgrids_num(), 0);
+    const Vec3d half(0.5, 0.5, 0.5);
+    // Every process takes a share of the atoms. The integer sum is identical everywhere.
+    for (int iat = comm.rank(); iat < ucell_->nat; iat += comm.size())
+    {
+        const Atom& atom = ucell_->atoms[ucell_->iat2it[iat]];
+        const Vec3d& taud = atom.taud[ucell_->iat2ia[iat]];
+        const Vec3d position(
+            taud.x * unitcell_info_->get_nbx(), taud.y * unitcell_info_->get_nby(), taud.z * unitcell_info_->get_nbz());
+        const Vec3i center(
+            static_cast<int>(position.x), static_cast<int>(position.y), static_cast<int>(position.z));
+        const Vec3i ext = biggrid_info_->max_ext_bgrid_num(atom.Rcut);
+        for (int ix = center.x - ext.x; ix <= center.x + ext.x; ++ix)
+        {
+            for (int iy = center.y - ext.y; iy <= center.y + ext.y; ++iy)
+            {
+                for (int iz = center.z - ext.z; iz <= center.z + ext.z; ++iz)
+                {
+                    const Vec3d offset = Vec3d(ix, iy, iz) + half - position;
+                    if (biggrid_info_->get_cartesian_coord(offset).norm() < atom.Rcut)
+                    {
+                        const Vec3i cell = unitcell_info_->map_ext_idx_to_ucell(Vec3i(ix, iy, iz));
+                        orbitals[unitcell_info_->bgrid_idx_3Dto1D(cell)] += atom.nw;
+                    }
+                }
+            }
+        }
+    }
+    const int count = static_cast<int>(orbitals.size());
+    comm.sum(orbitals.data(), count);
+    ModuleBase::timer::end("GintInfo", "count_orbitals");
+    return orbitals;
+}
+
+void GintInfo::init_atoms_(int ntype, const Atom *atoms, const Numerical_Orbital *Phi)
 {
     ModuleBase::timer::start("GintInfo", "init_atoms");
     int iat = 0;

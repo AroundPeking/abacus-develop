@@ -5,6 +5,9 @@
 #include "source_cell/module_neighlist/domain_decomposition.h"
 #include "source_esolver/esolver_factory.h"
 #include "source_hsolver/kernels/hegvd_op.h"
+#ifdef ABACUS_DDLA_K_BATCH
+#include "source_hsolver/k_batch_ddla.h"
+#endif
 #include "source_io/module_json/para_json.h"
 #include "source_io/module_parameter/parameter.h"
 #include "source_main/driver.h"
@@ -170,6 +173,9 @@ void Driver::init_hardware()
 
 void Driver::finalize_hardware()
 {
+#ifdef ABACUS_DDLA_K_BATCH
+    hsolver::release_ddla_batch();
+#endif
 #if defined(__CUDA) || defined(__ROCM)
     if (PARAM.inp.device == "gpu")
     {

@@ -639,22 +639,20 @@ void ReadInput::item_exx()
         item.annotation = "exx calculated in real or complex";
         item.category = "Exact Exchange (LCAO)";
         item.type = "String";
-        item.description = R"(* True: Enforce LibRI to use double data type.
-* False: Enforce LibRI to use complex data type. Setting it to True can effectively improve the speed of self-consistent calculations with hybrid functionals.)";
-        item.default_value = "depends on the gamma_only option";
+        item.description = R"(Data type of the RI coefficients, the Coulomb matrix, D(R) and Hexx(R) in LCAO exact exchange.
+* 1: Real. Faster and needs less memory. D(R) must be real, as it is for `nspin` 1 and 2 with time-reversal symmetry.
+* 0: Complex. Required for exact exchange with `nspin=4` (SOC or noncollinear) and for RT-TDDFT with complex D(R).)";
+        item.default_value = "0 for `nspin=4`, and for `esolver_type` tddft, lr and ks-lr unless `gamma_only=1`; otherwise 1";
         item.unit = "";
         read_sync_string(input.exx_real_number);
         item.reset_value = [](const Input_Item& item, Parameter& para) {
             if (para.input.exx_real_number == "default")
-            {  // to run through here, the default value of para.input.exx_real_number should be "default"
-                if (para.input.gamma_only)
-                {
-                    para.input.exx_real_number = "1";
-                }
-                else
-                {
-                    para.input.exx_real_number = "0";
-                }
+            {
+                // D(R) is complex for spinors and in real time. LR shares the complex multi-k tensors.
+                const std::string& solver = para.input.esolver_type;
+                const bool response = solver == "tddft" || solver == "lr" || solver == "ks-lr";
+                const bool complex_density = para.input.nspin == 4 || (response && !para.input.gamma_only);
+                para.input.exx_real_number = complex_density ? "0" : "1";
             }
         };
         this->add_item(item);
@@ -883,6 +881,48 @@ void ReadInput::item_exx()
                 ModuleBase::WARNING_QUIT("ReadInput", "rpa_ccp_rmesh_times must >= 1");
             }
         };
+        this->add_item(item);
+    }
+    {
+        Input_Item item("exx_backend");
+        item.annotation = "LCAO HSE exchange contraction backend";
+        item.category = "Exact Exchange (LCAO)";
+        item.type = "String";
+        item.description = "Choose libri, gdla_cpu or gdla_gpu. GDLA requires ENABLE_GDLA and supports energy-only LCAO HSE SCF with standard screening.";
+        item.default_value = "libri";
+        item.unit = "";
+        read_sync_string(input.exx_backend);
+        item.check_value = [](const Input_Item&, const Parameter& para) {
+            const auto& in = para.input;
+            if (in.exx_backend == "libri")
+            {
+                return;
+            }
+            if (in.exx_backend != "gdla_cpu" && in.exx_backend != "gdla_gpu")
+            {
+                ModuleBase::WARNING_QUIT("ReadInput", "exx_backend must be libri, gdla_cpu or gdla_gpu");
+            }
+#ifndef __GDLA
+            ModuleBase::WARNING_QUIT("ReadInput", "GDLA exchange requires ENABLE_GDLA=ON");
+#endif
+            if (in.calculation != "scf" || in.basis_type != "lcao" || in.dft_functional != "hse"
+                || in.cal_force || in.cal_stress || in.rpa || in.exx_vcd_threshold > 0
+                || in.exx_rotate_abfs || in.out_sternheimer_librpa)
+            {
+                ModuleBase::WARNING_QUIT("ReadInput", "GDLA requires energy-only LCAO HSE SCF with standard RI screening");
+            }
+        };
+        this->add_item(item);
+    }
+    {
+        Input_Item item("exx_k2r_fft");
+        item.annotation = "FFT of mixed multi-k EXX density matrices";
+        item.category = "Exact Exchange (LCAO)";
+        item.type = "Boolean";
+        item.description = "Use a batched FFT on complete unshifted k meshes for nspin 1 or 4. Other inputs use the direct sum.";
+        item.default_value = "False";
+        item.unit = "";
+        read_sync_bool(input.exx_k2r_fft);
         this->add_item(item);
     }
     {

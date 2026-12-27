@@ -6,6 +6,9 @@
 #include "matrix_orbs21.h"
 
 #include "exx_abfs_ctor_orbs.h"
+#ifdef __ROCM
+#include "ri_radial_batch.h"
+#endif
 #include "source_base/timer.h"
 #include "source_base/tool_title.h"
 
@@ -120,6 +123,11 @@ void Matrix_Orbs21::init_radial_table()
 {
     ModuleBase::TITLE("Matrix_Orbs21", "init_radial_table");
     ModuleBase::timer::start("Matrix_Orbs21", "init_radial_table");
+#ifdef __ROCM
+    const bool batch = RiRadial::enabled();
+    std::vector<Center2_Orb::Orb11*> pairs;
+    const Center2_Orb::Orb21* previous = nullptr;
+#endif
     for (auto& coA: center2_orb21_s)
     {
         for (auto& coB: coA.second)
@@ -136,6 +144,14 @@ void Matrix_Orbs21::init_radial_table()
                             {
                                 for (auto& coH: coG.second)
                                 {
+#ifdef __ROCM
+                                    if (batch)
+                                    {
+                                        coH.second.prepare_radial_batch(previous, pairs);
+                                        previous = &coH.second;
+                                        continue;
+                                    }
+#endif
                                     coH.second.init_radial_table();
                                 }
                             }
@@ -145,6 +161,12 @@ void Matrix_Orbs21::init_radial_table()
             }
         }
     }
+#ifdef __ROCM
+    if (!pairs.empty())
+    {
+        Center2_Orb::Orb11::init_radial_batch(pairs);
+    }
+#endif
     ModuleBase::timer::end("Matrix_Orbs21", "init_radial_table");
 }
 
@@ -173,6 +195,13 @@ void Matrix_Orbs21::init_radial_table(const std::map<size_t, std::map<size_t, st
                         radials.insert(iq + i);
                     }
                 }
+#ifdef __ROCM
+                // PCA requests only the interpolation stencil around R=0.
+                // Keep the sparse CPU quadrature and reuse the A1*A2 transform.
+                const bool reuse = RiRadial::enabled();
+                const Center2_Orb::Orb21* previous = nullptr;
+                std::vector<Center2_Orb::Orb11*> subset;
+#endif
                 for (auto& coC: *center2_orb21_sAB)
                 {
                     for (auto& coD: coC.second)
@@ -185,6 +214,19 @@ void Matrix_Orbs21::init_radial_table(const std::map<size_t, std::map<size_t, st
                                 {
                                     for (auto& coH: coG.second)
                                     {
+#ifdef __ROCM
+                                        if (reuse)
+                                        {
+                                            subset.clear();
+                                            coH.second.prepare_radial_batch(previous, subset);
+                                            previous = &coH.second;
+                                            for (auto* pair : subset)
+                                            {
+                                                pair->init_radial_table(radials);
+                                            }
+                                            continue;
+                                        }
+#endif
                                         coH.second.init_radial_table(radials);
                                     }
                                 }

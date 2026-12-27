@@ -638,6 +638,102 @@ void cal_r_overlap_R::get_psi_r_beta(const UnitCell& ucell,
     }
 }
 
+void cal_r_overlap_R::cal_psi_r_psi_sparse(const UnitCell& ucell,
+                                           const ModuleBase::Vector3<double>& R_car,
+                                           std::map<size_t, std::map<size_t, double>> (&sparse)[3]) const
+{
+    const int npol = PARAM.globalv.npol;
+    // Radial functions with the local rows or columns of their orbitals.
+    struct Shell
+    {
+        int it, ia, iL, iN;
+        int first; // orbital with m = 0, without spin
+        std::vector<int> local;
+    };
+    const auto add_orbital = [this, npol](const int iw, std::vector<Shell>& shells) {
+        const int orbital = iw / npol;
+        const int first = orbital - iw2im[orbital];
+        if (shells.empty() || shells.back().first != first)
+        {
+            shells.push_back({iw2it[orbital], iw2ia[orbital], iw2iL[orbital], iw2iN[orbital], first, {}});
+        }
+        shells.back().local.push_back(iw);
+    };
+    std::vector<Shell> row_shells;
+    std::vector<Shell> col_shells;
+    for (int irow = 0; irow < this->ParaV->get_row_size(); ++irow)
+    {
+        const int iw = this->ParaV->local2global_row(irow);
+        add_orbital(iw, row_shells);
+        for (std::map<size_t, std::map<size_t, double>>& component: sparse)
+        {
+            component[iw];
+        }
+    }
+    for (int icol = 0; icol < this->ParaV->get_col_size(); ++icol)
+    {
+        add_orbital(this->ParaV->local2global_col(icol), col_shells);
+    }
+
+    const double factor = sqrt(ModuleBase::FOUR_PI / 3.0);
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+    {
+        Center2_Orb::Orb11::Displacement displacement;
+        std::vector<double> overlap_o;
+        std::vector<double> overlap_r; // [m1][m][m2], m = 0, 1, -1 for z, x, y
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic)
+#endif
+        for (int ishell1 = 0; ishell1 < static_cast<int>(row_shells.size()); ++ishell1)
+        {
+            const Shell& shell1 = row_shells[ishell1];
+            const ModuleBase::Vector3<double> tau1 = ucell.atoms[shell1.it].tau[shell1.ia] * ucell.lat0;
+            for (std::size_t ishell2 = 0; ishell2 < col_shells.size(); ++ishell2)
+            {
+                const Shell& shell2 = col_shells[ishell2];
+                if (ishell2 == 0 || shell2.it != col_shells[ishell2 - 1].it || shell2.ia != col_shells[ishell2 - 1].ia)
+                {
+                    displacement.set(tau1, (ucell.atoms[shell2.it].tau[shell2.ia] + R_car) * ucell.lat0);
+                }
+                const int count_2 = 2 * shell2.iL + 1;
+                overlap_o.resize((2 * shell1.iL + 1) * count_2);
+                center2_orb11.at(shell1.it).at(shell2.it).at(shell1.iL).at(shell1.iN).at(shell2.iL).at(shell2.iN)
+                    .cal_overlap(displacement, overlap_o.data());
+                center2_orb21_r.at(shell1.it).at(shell2.it).at(shell1.iL).at(shell1.iN).at(shell2.iL).at(shell2.iN)
+                    .cal_overlap(displacement, overlap_r);
+                for (const int iw1: shell1.local)
+                {
+                    for (const int iw2: shell2.local)
+                    {
+                        // The spin-off-diagonal terms are zero and the two diagonal ones are equal.
+                        if (iw1 % npol != iw2 % npol)
+                        {
+                            continue;
+                        }
+                        const int m1 = iw1 / npol - shell1.first;
+                        const int m2 = iw2 / npol - shell2.first;
+                        const double* r_z = overlap_r.data() + 3 * m1 * count_2;
+                        const ModuleBase::Vector3<double> value
+                            = ModuleBase::Vector3<double>(-factor * r_z[count_2 + m2],
+                                                          -factor * r_z[2 * count_2 + m2],
+                                                          factor * r_z[m2])
+                              + tau1 * overlap_o[m1 * count_2 + m2];
+                        for (int direction = 0; direction < 3; ++direction)
+                        {
+                            if (std::abs(value[direction]) > sparse_threshold)
+                            {
+                                sparse[direction].at(iw1)[iw2] = value[direction];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 void cal_r_overlap_R::out_rR(const UnitCell& ucell, const Grid_Driver& gd, const int& istep, const int precision)
 {
     ModuleBase::TITLE("cal_r_overlap_R", "out_rR");
@@ -667,9 +763,6 @@ void cal_r_overlap_R::out_rR(const UnitCell& ucell, const Grid_Driver& gd, const
     }
 
     // calculate rR matrix
-    ModuleBase::Vector3<double> tau1, tau2, dtau;
-    ModuleBase::Vector3<double> origin_point(0.0, 0.0, 0.0);
-    double factor = sqrt(ModuleBase::FOUR_PI / 3.0);
     int output_R_number = 0;
     ModuleIO::SparseWriteOptions single_R_options;
     single_R_options.threshold = sparse_threshold;
@@ -708,87 +801,7 @@ void cal_r_overlap_R::out_rR(const UnitCell& ucell, const Grid_Driver& gd, const
 
         ModuleBase::Vector3<double> R_car = ModuleBase::Vector3<double>(dRx, dRy, dRz) * ucell.latvec;
 
-        int ir, ic;
-        for (int iw1 = 0; iw1 < PARAM.globalv.nlocal; iw1++)
-        {
-            ir = this->ParaV->global2local_row(iw1);
-            if (ir >= 0)
-            {
-                for (int iw2 = 0; iw2 < PARAM.globalv.nlocal; iw2++)
-                {
-                    ic = this->ParaV->global2local_col(iw2);
-                    if (ic >= 0)
-                    {
-                        int orb_index_row = iw1 / PARAM.globalv.npol;
-                        int orb_index_col = iw2 / PARAM.globalv.npol;
-
-                        // The off-diagonal term in SOC calculaiton is zero, and the two diagonal terms are the same
-                        int new_index
-                            = iw1 - PARAM.globalv.npol * orb_index_row + (iw2 - PARAM.globalv.npol * orb_index_col) * PARAM.globalv.npol;
-
-                        if (new_index == 0 || new_index == 3)
-                        {
-                            int it1 = iw2it[orb_index_row];
-                            int ia1 = iw2ia[orb_index_row];
-                            int iN1 = iw2iN[orb_index_row];
-                            int iL1 = iw2iL[orb_index_row];
-                            int im1 = iw2im[orb_index_row];
-
-                            int it2 = iw2it[orb_index_col];
-                            int ia2 = iw2ia[orb_index_col];
-                            int iN2 = iw2iN[orb_index_col];
-                            int iL2 = iw2iL[orb_index_col];
-                            int im2 = iw2im[orb_index_col];
-
-                            ModuleBase::Vector3<double> r_distance
-                                = (ucell.atoms[it2].tau[ia2] - ucell.atoms[it1].tau[ia1] + R_car) * ucell.lat0;
-
-                            double overlap_o
-                                = center2_orb11[it1][it2][iL1][iN1][iL2].at(iN2).cal_overlap(origin_point, r_distance, im1, im2);
-
-                            double overlap_x = -1 * factor
-                                               * center2_orb21_r[it1][it2][iL1][iN1][iL2].at(iN2).cal_overlap(origin_point,
-                                                                                                              r_distance,
-                                                                                                              im1,
-                                                                                                              1,
-                                                                                                              im2); // m =  1
-
-                            double overlap_y = -1 * factor
-                                               * center2_orb21_r[it1][it2][iL1][iN1][iL2].at(iN2).cal_overlap(origin_point,
-                                                                                                              r_distance,
-                                                                                                              im1,
-                                                                                                              2,
-                                                                                                              im2); // m = -1
-
-                            double overlap_z = factor
-                                               * center2_orb21_r[it1][it2][iL1][iN1][iL2].at(iN2).cal_overlap(origin_point,
-                                                                                                              r_distance,
-                                                                                                              im1,
-                                                                                                              0,
-                                                                                                              im2); // m =  0
-
-                            ModuleBase::Vector3<double> temp_prp = ModuleBase::Vector3<double>(overlap_x, overlap_y, overlap_z)
-                                                                   + ucell.atoms[it1].tau[ia1] * ucell.lat0 * overlap_o;
-
-                            if (std::abs(temp_prp.x) > sparse_threshold)
-                            {
-                                psi_r_psi_sparse[0][iw1][iw2] = temp_prp.x;
-                            }
-
-                            if (std::abs(temp_prp.y) > sparse_threshold)
-                            {
-                                psi_r_psi_sparse[1][iw1][iw2] = temp_prp.y;
-                            }
-
-                            if (std::abs(temp_prp.z) > sparse_threshold)
-                            {
-                                psi_r_psi_sparse[2][iw1][iw2] = temp_prp.z;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        this->cal_psi_r_psi_sparse(ucell, R_car, psi_r_psi_sparse);
 
         int rR_nonzero_num[3] = {0, 0, 0};
         for (int direction = 0; direction < 3; ++direction)
@@ -883,9 +896,6 @@ void cal_r_overlap_R::out_rR_other(const UnitCell& ucell,
     ModuleBase::timer::start("cal_r_overlap_R", "out_rR_other");
 
     // calculate rR matrix
-    ModuleBase::Vector3<double> tau1, tau2, dtau;
-    ModuleBase::Vector3<double> origin_point(0.0, 0.0, 0.0);
-    double factor = sqrt(ModuleBase::FOUR_PI / 3.0);
     int output_R_number = 0;
     int step = istep;
     ModuleIO::SparseWriteOptions single_R_options;
@@ -934,88 +944,7 @@ void cal_r_overlap_R::out_rR_other(const UnitCell& ucell,
 
         ModuleBase::Vector3<double> R_car = ModuleBase::Vector3<double>(dRx, dRy, dRz) * ucell.latvec;
 
-        int ir = 0;
-        int ic = 0;
-        for (int iw1 = 0; iw1 < PARAM.globalv.nlocal; iw1++)
-        {
-            ir = this->ParaV->global2local_row(iw1);
-            if (ir >= 0)
-            {
-                for (int iw2 = 0; iw2 < PARAM.globalv.nlocal; iw2++)
-                {
-                    ic = this->ParaV->global2local_col(iw2);
-                    if (ic >= 0)
-                    {
-                        int orb_index_row = iw1 / PARAM.globalv.npol;
-                        int orb_index_col = iw2 / PARAM.globalv.npol;
-
-                        // The off-diagonal term in SOC calculaiton is zero, and the two diagonal terms are the same
-                        int new_index
-                            = iw1 - PARAM.globalv.npol * orb_index_row + (iw2 - PARAM.globalv.npol * orb_index_col) * PARAM.globalv.npol;
-
-                        if (new_index == 0 || new_index == 3)
-                        {
-                            int it1 = iw2it[orb_index_row];
-                            int ia1 = iw2ia[orb_index_row];
-                            int iN1 = iw2iN[orb_index_row];
-                            int iL1 = iw2iL[orb_index_row];
-                            int im1 = iw2im[orb_index_row];
-
-                            int it2 = iw2it[orb_index_col];
-                            int ia2 = iw2ia[orb_index_col];
-                            int iN2 = iw2iN[orb_index_col];
-                            int iL2 = iw2iL[orb_index_col];
-                            int im2 = iw2im[orb_index_col];
-
-                            ModuleBase::Vector3<double> r_distance
-                                = (ucell.atoms[it2].tau[ia2] - ucell.atoms[it1].tau[ia1] + R_car) * ucell.lat0;
-
-                            double overlap_o
-                                = center2_orb11[it1][it2][iL1][iN1][iL2].at(iN2).cal_overlap(origin_point, r_distance, im1, im2);
-
-                            double overlap_x = -1 * factor
-                                               * center2_orb21_r[it1][it2][iL1][iN1][iL2].at(iN2).cal_overlap(origin_point,
-                                                                                                              r_distance,
-                                                                                                              im1,
-                                                                                                              1,
-                                                                                                              im2); // m =  1
-
-                            double overlap_y = -1 * factor
-                                               * center2_orb21_r[it1][it2][iL1][iN1][iL2].at(iN2).cal_overlap(origin_point,
-                                                                                                              r_distance,
-                                                                                                              im1,
-                                                                                                              2,
-                                                                                                              im2); // m = -1
-
-                            double overlap_z = factor
-                                               * center2_orb21_r[it1][it2][iL1][iN1][iL2].at(iN2).cal_overlap(origin_point,
-                                                                                                              r_distance,
-                                                                                                              im1,
-                                                                                                              0,
-                                                                                                              im2); // m =  0
-
-                            ModuleBase::Vector3<double> temp_prp = ModuleBase::Vector3<double>(overlap_x, overlap_y, overlap_z)
-                                                                   + ucell.atoms[it1].tau[ia1] * ucell.lat0 * overlap_o;
-
-                            if (std::abs(temp_prp.x) > sparse_threshold)
-                            {
-                                psi_r_psi_sparse[0][iw1][iw2] = temp_prp.x;
-                            }
-
-                            if (std::abs(temp_prp.y) > sparse_threshold)
-                            {
-                                psi_r_psi_sparse[1][iw1][iw2] = temp_prp.y;
-                            }
-
-                            if (std::abs(temp_prp.z) > sparse_threshold)
-                            {
-                                psi_r_psi_sparse[2][iw1][iw2] = temp_prp.z;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        this->cal_psi_r_psi_sparse(ucell, R_car, psi_r_psi_sparse);
 
         int rR_nonzero_num[3] = {0, 0, 0};
         for (int direction = 0; direction < 3; ++direction)

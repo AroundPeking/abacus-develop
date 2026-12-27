@@ -56,9 +56,20 @@ struct InverseMatrixTraits<double>
 {
     using matrix_type = ModuleBase::matrix;
     using value_type = double;
+    // The divide-and-conquer solver replaces the scalar QR rotations of dsyev by matrix products.
     static void syev(RI::Tensor<double>& A, value_type* w, int& info)
     {
-        ABFs_Construct::PCA::tensor_syev('V', 'U', A, w, info);
+        const char jobz = 'V';
+        const char uplo = 'U';
+        const int n = A.shape[0];
+        const int query = -1;
+        double work_size = 0.0;
+        int iwork_size = 0;
+        dsyevd_(&jobz, &uplo, &n, A.ptr(), &n, w, &work_size, &query, &iwork_size, &query, &info);
+        std::vector<double> work(static_cast<std::size_t>(work_size));
+        std::vector<int> iwork(iwork_size);
+        const int lwork = work.size();
+        dsyevd_(&jobz, &uplo, &n, A.ptr(), &n, w, work.data(), &lwork, iwork.data(), &iwork_size, &info);
     }
     static constexpr char gemm_trans = 'T';
 };

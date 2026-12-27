@@ -18,6 +18,8 @@
 // Plus_U_Base forward declaration, full definition in source_pw/module_pwdft/dftu_base.h
 class Plus_U_Base;
 
+namespace hamilt { template <typename TK, typename TR> class HamiltLCAO; }
+
 namespace LCAO_domain
 {
 
@@ -56,6 +58,23 @@ void set_pot(
         Setup_DeePKS<TK> &deepks,
         const Input_para &inp,
         Exx_Info& exx_info);
+
+/**
+ * @brief allocate DM(R) with the atom pairs and cells of H(R)
+ *
+ * With exact exchange H(R) covers the whole Born-von Karman supercell. Exact exchange itself uses
+ * DM(k), and the charge density needs DM(R) only where two orbitals overlap. The additional cells
+ * are therefore left out, unless a later step reads DM(R) over the range of H(R).
+ *
+ * @param inp input parameters
+ * @param hamilt_lcao Hamiltonian that holds H(R)
+ * @param dm density matrix
+ */
+template <typename TK, typename TR>
+void init_dmr(
+    const Input_para& inp,
+    const hamilt::HamiltLCAO<TK, TR>& hamilt_lcao,
+    module_dm::DensityMatrix<TK, double>& dm);
 
 /**
  * @brief read in DMR from file, and save it into dmat

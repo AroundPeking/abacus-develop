@@ -1,4 +1,5 @@
 #include "write_wfc_nao.h"
+#include <cstddef>
 
 #include "source_io/module_parameter/parameter.h"
 #include "source_base/memory_recorder.h"
@@ -53,9 +54,12 @@ void wfc_nao_write2file(const std::string& name,
             ofs << ekb(ik, i);
             ofs << wg(ik, i);
 
-            for (int j = 0; j < nlocal; j++)
+            // Binstream checks and flushes each write. Keep the existing
+            // record layout and flush the contiguous coefficients once per band.
+            if (nlocal > 0)
             {
-                ofs << ctot[i * nlocal + j];
+                const double* band = ctot + static_cast<std::size_t>(i) * nlocal;
+                ofs.write(band, nlocal);
             }
         }
         ofs.close();
@@ -147,9 +151,12 @@ void wfc_nao_write2file_complex(const std::string& name,
             ofs << ekb(ik, i);
             ofs << wg(ik, i);
 
-            for (int j = 0; j < nlocal; j++)
+            // Binstream checks and flushes each write. Keep the existing
+            // record layout and flush the contiguous coefficients once per band.
+            if (nlocal > 0)
             {
-                ofs << ctot[i * nlocal + j].real() << ctot[i * nlocal + j].imag();
+                const std::complex<double>* band = ctot + static_cast<std::size_t>(i) * nlocal;
+                ofs.write(band, nlocal);
             }
         }
         ofs.close();

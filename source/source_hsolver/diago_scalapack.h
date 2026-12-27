@@ -71,7 +71,10 @@ private:
                                                   double *const ekb,
                                                   psi::Psi<std::complex<double>> &wfc_2d) const;
 
-    int degeneracy_max = 12; // For reorthogonalized memory. 12 followes siesta.
+    /// Eigenvectors that fit in the reorthogonalization memory added to the
+    /// ScaLAPACK default. All instances share it: a solver lives for one SCF
+    /// step, and forgetting the size makes every step repeat the eigensolve.
+    static int degeneracy_max;
 
     void post_processing(const int info, const std::vector<int> &vec);
 

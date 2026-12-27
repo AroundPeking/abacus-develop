@@ -5,6 +5,10 @@
 #include "phi_operator.h"
 #include "gint_helper.h"
 
+#ifdef __ROCM
+#include "kernel/gint_hip.h"
+#endif
+
 namespace ModuleGint
 {
 
@@ -19,6 +23,16 @@ void Gint_vl::cal_gint()
         break;
     case GintPrecision::fp64:
     default:
+#ifdef __ROCM
+        if (auto* grid = gint_info_->hip_grid())
+        {
+            auto hr = gint_info_->get_hr<double>();
+            HipGrid::potential(*grid, vr_eff_, dr3_, hr.get_wrapper());
+            compose_hr_gint(hr);
+            hr_gint_to_hR(hr, *hR_);
+            break;
+        }
+#endif
         cal_gint_impl_<double>();
         break;
     }

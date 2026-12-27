@@ -62,7 +62,7 @@ void assemble_overlaps(const RealSpaceOverlaps<T>& ss,
                        ReciprocalOverlaps& sf_q);
 
 // Offsets include the total reduced basis size as the last entry.
-void invert_overlaps(ReciprocalOverlaps& ss_q, const std::vector<int>& offsets, double cutoff);
+void invert_overlaps(ReciprocalOverlaps& ss_q, const std::vector<int>& offsets, double cutoff, int nproc = 1);
 void run_overlap_tasks(std::size_t count, std::size_t scratch_bytes, const std::function<void(std::size_t)>& task);
 } // namespace ModuleRI
 #endif

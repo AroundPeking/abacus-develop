@@ -20,6 +20,7 @@
 #include <functional>
 #include <map>
 #include <mpi.h>
+#include <string>
 #include <utility>
 
 template <typename Tdata>
@@ -66,6 +67,17 @@ class Ewald_Vq
               const int& ewald_dimension_in = 3,
               const ModuleBase::Element_Basis_Index::IndexPermutation &abfs_old_to_new = {});
 
+    // Direct reciprocal-space export uses the original ABFs and the q mesh.
+    // It does not consume the Gaussian split or real-space integral tables.
+    void init_reciprocal(
+        const UnitCell& ucell,
+        const MPI_Comm& mpi_comm_in,
+        const K_Vectors* kv_in,
+        const std::vector<std::vector<std::vector<Numerical_Orbital_Lm>>>& abfs_in,
+        const std::map<Conv_Coulomb_Pot_K::Coulomb_Type, std::vector<std::map<std::string, std::string>>>& coulomb_param_in,
+        int ewald_dimension_in,
+        const ModuleBase::Element_Basis_Index::IndexPermutation& abfs_old_to_new);
+
     void init_ions(const UnitCell& ucell, const std::array<Tcell, Ndim>& period_Vs_NAO);
 
     inline double get_exact_ccp_rmesh_times() const { return this->exact_ccp_rmesh_times; }
@@ -75,8 +87,9 @@ class Ewald_Vq
     void output_direct_2d_coulomb(const UnitCell& ucell,
                                   double ecut_ry,
                                   int kz_order,
-                                  int gamma_order);
-    void output_direct_3d_coulomb(const UnitCell& ucell, double ecut_ry);
+                                  int gamma_order,
+                                  const std::string& output_dir);
+    void output_direct_3d_coulomb(const UnitCell& ucell, double ecut_ry, const std::string& output_dir);
 
     inline std::map<TA, std::map<TAK, RI::Tensor<std::complex<double>>>> cal_Vq(
         const UnitCell& ucell,

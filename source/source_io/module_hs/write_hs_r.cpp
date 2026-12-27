@@ -291,6 +291,22 @@ std::string ModuleIO::dhr_gen_fname(const std::string& prefix,
     return fname;
 }
 
+double ModuleIO::resolve_csr_sparse_threshold(const double configured_threshold,
+                                              const bool rpa_enabled,
+                                              const int hsr_precision,
+                                              const int r_matrix_precision)
+{
+    if (configured_threshold >= 0.0)
+    {
+        return configured_threshold;
+    }
+    if (rpa_enabled || hsr_precision >= 12 || r_matrix_precision >= 12)
+    {
+        return 1e-12;
+    }
+    return 1e-10;
+}
+
 template <typename TR>
 void ModuleIO::write_hcontainer_csr(const std::string& fname,
                                      const UnitCell* ucell,
@@ -301,6 +317,22 @@ void ModuleIO::write_hcontainer_csr(const std::string& fname,
                                      const int nspin,
                                      const std::string& label,
                                      const std::string& representation_note)
+{
+    write_hcontainer_csr(
+        fname, ucell, precision, mat_serial, istep, ispin, nspin, label, representation_note, 1e-10);
+}
+
+template <typename TR>
+void ModuleIO::write_hcontainer_csr(const std::string& fname,
+                                     const UnitCell* ucell,
+                                     const int precision,
+                                     hamilt::HContainer<TR>* mat_serial,
+                                     const int istep,
+                                     const int ispin,
+                                     const int nspin,
+                                     const std::string& label,
+                                     const std::string& representation_note,
+                                     const double sparse_threshold)
 {
     std::ofstream ofs;
     if (istep <= 0)
@@ -332,8 +364,8 @@ void ModuleIO::write_hcontainer_csr(const std::string& fname,
     }
     ofs << std::endl;
 
-    const double sparse_threshold = 1e-10;
-    hamilt::Output_HContainer<TR> out(mat_serial, ofs, sparse_threshold, precision);
+    const double effective_threshold = sparse_threshold < 0.0 ? 1e-10 : sparse_threshold;
+    hamilt::Output_HContainer<TR> out(mat_serial, ofs, effective_threshold, precision);
     out.write();
     ofs.close();
 }
@@ -398,6 +430,16 @@ void ModuleIO::write_hcontainer_csr_binary(const std::string& fname,
                                             const int istep,
                                             const bool append)
 {
+    write_hcontainer_csr_binary(fname, mat_serial, istep, append, 1e-10);
+}
+
+template <typename TR>
+void ModuleIO::write_hcontainer_csr_binary(const std::string& fname,
+                                            hamilt::HContainer<TR>* mat_serial,
+                                            const int istep,
+                                            const bool append,
+                                            const double sparse_threshold)
+{
     std::ios_base::openmode mode = std::ios::out | std::ios::binary;
     if (append && istep > 0)
     {
@@ -436,14 +478,14 @@ void ModuleIO::write_hcontainer_csr_binary(const std::string& fname,
     write_native_value(ofs, nbasis);
     write_native_value(ofs, nR);
 
-    const double sparse_threshold = 1e-10;
+    const double effective_threshold = sparse_threshold < 0.0 ? 1e-10 : sparse_threshold;
     for (const auto& R_coordinate: R_coordinates)
     {
         const int rx = std::get<0>(R_coordinate);
         const int ry = std::get<1>(R_coordinate);
         const int rz = std::get<2>(R_coordinate);
         const SparseMatrix<TR> sparse_matrix
-            = make_sparse_R_block(mat_serial, rx, ry, rz, sparse_threshold);
+            = make_sparse_R_block(mat_serial, rx, ry, rz, effective_threshold);
         const auto& elements = sparse_matrix.getElements();
         if (elements.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
         {
@@ -499,6 +541,23 @@ void ModuleIO::write_hsr(const std::vector<hamilt::HContainer<TR>*>& hr_vec,
                           const int nat,
                           const int istep)
 {
+    write_hsr(hr_vec, sr, ucell, out_type, precision, paraV, append, gamma_only, iat2iwt, nat, istep, 1e-10);
+}
+
+template <typename TR>
+void ModuleIO::write_hsr(const std::vector<hamilt::HContainer<TR>*>& hr_vec,
+                          const hamilt::HContainer<TR>* sr,
+                          const UnitCell* ucell,
+                          const int out_type,
+                          const int precision,
+                          const Parallel_2D& paraV,
+                          const bool append,
+                          const bool gamma_only,
+                          const int* iat2iwt,
+                          const int nat,
+                          const int istep,
+                          const double sparse_threshold)
+{
     if (out_type != 1 && out_type != 2)
     {
         ModuleBase::WARNING_QUIT("ModuleIO::write_hsr", "out_type must be 1 or 2");
@@ -531,12 +590,13 @@ void ModuleIO::write_hsr(const std::vector<hamilt::HContainer<TR>*>& hr_vec,
                                 + hsr_gen_fname("hrs", ispin, append, istep, out_type);
             if (out_type == 2)
             {
-                write_hcontainer_csr_binary(fname, &hr_serial, istep, append);
+                write_hcontainer_csr_binary(fname, &hr_serial, istep, append, sparse_threshold);
             }
             else
             {
                 write_hcontainer_csr(
-                    fname, ucell, precision, &hr_serial, istep, ispin, nspin, "H", representation_note);
+                    fname, ucell, precision, &hr_serial, istep, ispin, nspin, "H", representation_note,
+                    sparse_threshold);
             }
         }
     }
@@ -561,12 +621,13 @@ void ModuleIO::write_hsr(const std::vector<hamilt::HContainer<TR>*>& hr_vec,
                                 + sr_gen_fname(append, istep, out_type);
             if (out_type == 2)
             {
-                write_hcontainer_csr_binary(fname, &sr_serial, istep, append);
+                write_hcontainer_csr_binary(fname, &sr_serial, istep, append, sparse_threshold);
             }
             else
             {
                 write_hcontainer_csr(
-                    fname, ucell, precision, &sr_serial, istep, 0, 1, "S", representation_note);
+                    fname, ucell, precision, &sr_serial, istep, 0, 1, "S", representation_note,
+                    sparse_threshold);
             }
         }
     }
@@ -579,11 +640,21 @@ template void ModuleIO::write_hcontainer_csr<double>(
 template void ModuleIO::write_hcontainer_csr<std::complex<double>>(
     const std::string&, const UnitCell*, const int,
     hamilt::HContainer<std::complex<double>>*, const int, const int, const int, const std::string&, const std::string&);
+template void ModuleIO::write_hcontainer_csr<double>(
+    const std::string&, const UnitCell*, const int,
+    hamilt::HContainer<double>*, const int, const int, const int, const std::string&, const std::string&, const double);
+template void ModuleIO::write_hcontainer_csr<std::complex<double>>(
+    const std::string&, const UnitCell*, const int,
+    hamilt::HContainer<std::complex<double>>*, const int, const int, const int, const std::string&, const std::string&, const double);
 
 template void ModuleIO::write_hcontainer_csr_binary<double>(
     const std::string&, hamilt::HContainer<double>*, const int, const bool);
 template void ModuleIO::write_hcontainer_csr_binary<std::complex<double>>(
     const std::string&, hamilt::HContainer<std::complex<double>>*, const int, const bool);
+template void ModuleIO::write_hcontainer_csr_binary<double>(
+    const std::string&, hamilt::HContainer<double>*, const int, const bool, const double);
+template void ModuleIO::write_hcontainer_csr_binary<std::complex<double>>(
+    const std::string&, hamilt::HContainer<std::complex<double>>*, const int, const bool, const double);
 
 template void ModuleIO::write_hsr<double>(
     const std::vector<hamilt::HContainer<double>*>&,
@@ -595,6 +666,16 @@ template void ModuleIO::write_hsr<std::complex<double>>(
     const hamilt::HContainer<std::complex<double>>*,
     const UnitCell*, const int, const int, const Parallel_2D&,
     const bool, const bool, const int*, const int, const int);
+template void ModuleIO::write_hsr<double>(
+    const std::vector<hamilt::HContainer<double>*>&,
+    const hamilt::HContainer<double>*,
+    const UnitCell*, const int, const int, const Parallel_2D&,
+    const bool, const bool, const int*, const int, const int, const double);
+template void ModuleIO::write_hsr<std::complex<double>>(
+    const std::vector<hamilt::HContainer<std::complex<double>>*>&,
+    const hamilt::HContainer<std::complex<double>>*,
+    const UnitCell*, const int, const int, const Parallel_2D&,
+    const bool, const bool, const int*, const int, const int, const double);
 
 
 template <typename TR>
@@ -608,6 +689,22 @@ void ModuleIO::write_matrix_r(const std::string& matrix_label,
                                const int* iat2iwt,
                                const int nat,
                                const int istep)
+{
+    write_matrix_r(matrix_label, description, matrices, ucell, precision, paraV, append, iat2iwt, nat, istep, 1e-10);
+}
+
+template <typename TR>
+void ModuleIO::write_matrix_r(const std::string& matrix_label,
+                               const std::string& description,
+                               const std::vector<hamilt::HContainer<TR>*>& matrices,
+                               const UnitCell* ucell,
+                               const int precision,
+                               const Parallel_2D& paraV,
+                               const bool append,
+                               const int* iat2iwt,
+                               const int nat,
+                               const int istep,
+                               const double sparse_threshold)
 {
     const int nspin = matrices.size();
     assert(nspin > 0);
@@ -639,11 +736,13 @@ void ModuleIO::write_matrix_r(const std::string& matrix_label,
         if (GlobalV::MY_RANK == 0)
         {
             write_hcontainer_csr(
-                fname, ucell, precision, &matrix_serial, istep, ispin, nspin, description, "");
+                fname, ucell, precision, &matrix_serial, istep, ispin, nspin, description, "",
+                sparse_threshold);
         }
 #else
         write_hcontainer_csr(
-            fname, ucell, precision, matrices[ispin], istep, ispin, nspin, description, "");
+            fname, ucell, precision, matrices[ispin], istep, ispin, nspin, description, "",
+            sparse_threshold);
 #endif
     }
 }
@@ -672,3 +771,29 @@ template void ModuleIO::write_matrix_r<std::complex<double>>(
     const int*,
     const int,
     const int);
+
+template void ModuleIO::write_matrix_r<double>(
+    const std::string&,
+    const std::string&,
+    const std::vector<hamilt::HContainer<double>*>&,
+    const UnitCell*,
+    const int,
+    const Parallel_2D&,
+    const bool,
+    const int*,
+    const int,
+    const int,
+    const double);
+
+template void ModuleIO::write_matrix_r<std::complex<double>>(
+    const std::string&,
+    const std::string&,
+    const std::vector<hamilt::HContainer<std::complex<double>>*>&,
+    const UnitCell*,
+    const int,
+    const Parallel_2D&,
+    const bool,
+    const int*,
+    const int,
+    const int,
+    const double);

@@ -49,6 +49,7 @@ void Exx_LRI_Interface<T, Tdata>::cal_exx_elec(const std::vector<std::map<TA, st
         { throw std::runtime_error("Exx init unfinished when "+std::string(__FILE__)+" line "+std::to_string(__LINE__)); }
 
     this->exx_ptr->cal_exx_elec(Ds, ucell, pv, p_symrot);
+    ++this->hexx_version_;
     this->flag_finish.elec = true;
 }
 
@@ -171,6 +172,8 @@ void Exx_LRI_Interface<T, Tdata>::exx_beforescf(const int istep,
 
         // for exx two_level scf
         this->two_level_step = 0;
+        this->inner_loose_ = false;
+        this->inner_tight_ = false;
     }
 #endif // __MPI
 }
@@ -225,7 +228,8 @@ void Exx_LRI_Interface<T, Tdata>::exx_eachiterinit(const int istep,
                         this->mix_DMk_2D.get_DMk_out(),
                         pv,
                         PARAM.inp.nspin,
-                        this->exx_spacegroup_symmetry);
+                        this->exx_spacegroup_symmetry,
+                        this->exx_ptr->info.exx_k2r_fft);
                 if(this->exx_spacegroup_symmetry && this->exx_ptr->info.exx_symmetry_realspace)
                     { this->cal_exx_elec(Ds, ucell, pv, &this->symrot_); }
                 else
@@ -361,6 +365,31 @@ void Exx_LRI_Interface<T, Tdata>::exx_iter_finish(const K_Vectors& kv,
 }
 
 template<typename T, typename Tdata>
+double Exx_LRI_Interface<T, Tdata>::inner_scf_thr(const int iter, const double drho, const double scf_thr)
+{
+    this->inner_loose_ = false;
+    if (!this->info_global.cal_exx || !this->info_global.separate_loop
+        || this->inner_ratio_ <= 0.0 || this->inner_tight_
+        || this->hybrid_step_ < 10) // the limit ends the outer loop, so its last Hexx needs converged densities
+        { return scf_thr; }
+    if (iter == 1)
+    {
+        this->inner_drho1_ = drho;
+#ifdef __MPI
+        // every rank must take the same branch in exx_after_converge
+        MPI_Bcast(&this->inner_drho1_, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+#endif
+    }
+    const double thr = this->inner_ratio_ * this->inner_drho1_;
+    if (thr <= scf_thr)
+        { return scf_thr; }
+    if (iter == 1)
+        { std::cout << FmtCore::format(" inner SCF threshold of this outer step: %.3e\n", thr); }
+    this->inner_loose_ = true;
+    return thr;
+}
+
+template<typename T, typename Tdata>
 bool Exx_LRI_Interface<T, Tdata>::exx_after_converge(
     const UnitCell& ucell,
     hamilt::Hamilt<T>& hamilt,
@@ -414,6 +443,13 @@ bool Exx_LRI_Interface<T, Tdata>::exx_after_converge(
             || (iter == 1 && this->two_level_step != 0) // density convergence of outer loop
             || (ediff < scf_ene_thr && this->two_level_step != 0))   //energy convergence of outer loop
         {
+            if (this->inner_loose_)
+            {
+                // this inner SCF stopped above scf_thr: continue it to scf_thr with the same Hexx
+                this->inner_tight_ = true;
+                std::cout << " EXX outer loop converged, finishing the inner SCF at scf_thr" << std::endl;
+                return false;
+            }
             restart_reset();
             return true;
         }
@@ -441,7 +477,8 @@ bool Exx_LRI_Interface<T, Tdata>::exx_after_converge(
                     this->mix_DMk_2D.get_DMk_out(),
                     pv,
                     nspin,
-                    this->exx_spacegroup_symmetry);
+                    this->exx_spacegroup_symmetry,
+                    this->exx_ptr->info.exx_k2r_fft);
             if(this->exx_spacegroup_symmetry && this->exx_ptr->info.exx_symmetry_realspace)
                 { this->cal_exx_elec(Ds, ucell, pv, &this->symrot_); }
             else

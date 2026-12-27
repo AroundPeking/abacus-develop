@@ -39,7 +39,10 @@ set(_abacus_feature_definitions
   $<$<BOOL:${WIN32}>:NOMINMAX>
   $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
   $<$<BOOL:${ENABLE_LCAO}>:__LCAO>
+  $<$<BOOL:${ENABLE_DDLA}>:__DDLA>
+  $<$<BOOL:${ENABLE_GDLA}>:__GDLA>
   $<$<BOOL:${ENABLE_ELPA}>:__ELPA>
+  $<$<BOOL:${ENABLE_RPA_ELPA_GPU}>:__RPA_ELPA_GPU>
   $<$<BOOL:${ENABLE_FFT_TWO_CENTER}>:__FFT_TWO_CENTER>
   $<$<BOOL:${ENABLE_PEXSI}>:__PEXSI>
   $<$<BOOL:${DEBUG_INFO}>:__DEBUG>
@@ -251,6 +254,8 @@ endif()
 
 set(_abacus_feature_libs
   $<$<BOOL:${ENABLE_JSON}>:nlohmann_json::nlohmann_json>
+  $<$<BOOL:${ENABLE_DDLA}>:ddla::ddla>
+  $<$<BOOL:${ENABLE_GDLA}>:gdla::gdla>
   $<$<BOOL:${ENABLE_ELPA}>:ELPA::ELPA>
   $<$<BOOL:${ENABLE_PEXSI}>:PEXSI::PEXSI>
   $<$<BOOL:${ENABLE_CNPY}>:cnpy>
@@ -351,10 +356,12 @@ endif()
 if(USE_ROCM)
   list(APPEND _abacus_feature_libs
     hip::host
-    hip::device
     hip::hipfft
     roc::hipblas
     roc::hipsolver)
+  if(ENABLE_ROCSOLVER_K_BATCH)
+    list(APPEND _abacus_feature_libs roc::rocsolver roc::rocblas)
+  endif()
   list(APPEND _abacus_feature_include_dirs ${ROCM_PATH}/include)
 endif()
 
@@ -390,7 +397,6 @@ foreach(_abacus_feature_target IN ITEMS
     cusolverMp::cusolverMp
     cublasMp::cublasMp
     hip::host
-    hip::device
     hip::hipfft
     roc::hipblas
     roc::hipsolver)
@@ -562,6 +568,9 @@ add_library(
   OBJECT
   source_main/driver.cpp
   source_main/driver_run.cpp)
+if(ENABLE_DDLA_K_BATCH)
+  target_compile_definitions(driver PRIVATE ABACUS_DDLA_K_BATCH)
+endif()
 
 # __USE_NVTX gates the NVTX code in source_base/timer.cpp (target base) and
 # source_main/driver.cpp (target driver), so it must be defined on those
@@ -646,10 +655,19 @@ if(USE_CUDA)
     source_pw/module_pwdft/kernels/cuda/vec_mul_vec_complex.cu
     source_pw/module_pwdft/kernels/cuda/exx_cal_energy_op.cu
     source_pw/module_pwdft/kernels/cuda/exx_batch_op.cu)
+  if(ENABLE_LCAO)
+    list(APPEND device_srcs
+         source_hamilt/module_hcontainer/kernel/fold_hip.hip.cu)
+  endif()
 endif()
 
 if(USE_ROCM)
+  if(ENABLE_LCAO)
+    list(APPEND rocm_lcao_sources source_hamilt/module_gint/kernel/gint_hip.hip.cu
+                                  source_hamilt/module_hcontainer/kernel/fold_hip.hip.cu)
+  endif()
   hip_add_library(device_rocm STATIC
+    ${rocm_lcao_sources}
     source_pw/module_pwdft/kernels/rocm/projector_gradient_op.hip.cu
     source_pw/module_pwdft/kernels/rocm/nonlocal_op.hip.cu
     source_pw/module_pwdft/kernels/rocm/veff_op.hip.cu
@@ -663,6 +681,7 @@ if(USE_ROCM)
     source_hsolver/kernels/rocm/linear_op.hip.cu
     source_estate/kernels/rocm/elecstate_op.hip.cu
     source_base/module_device/rocm/memory_op.hip.cu
+    source_pw/module_pwdft/kernels/rocm/exx_pw_op.hip.cu
     source_pw/module_pwdft/kernels/rocm/force_op.hip.cu
     source_pw/module_pwdft/kernels/rocm/stress_op.hip.cu
     source_pw/module_pwdft/kernels/rocm/wf_op.hip.cu
@@ -670,7 +689,8 @@ if(USE_ROCM)
     source_base/kernels/rocm/math_kernel_op.hip.cu
     source_base/kernels/rocm/math_kernel_op_vec.hip.cu
     source_base/kernels/rocm/math_ylm_op.hip.cu
-    source_hamilt/module_xc/kernels/rocm/xc_functional_op.hip.cu)
+    source_hamilt/module_xc/kernels/rocm/xc_functional_op.hip.cu
+    HIPCC_OPTIONS -fno-gpu-rdc --std=c++${CMAKE_CXX_STANDARD})
 endif()
 
 if(USE_DSP)
@@ -691,7 +711,6 @@ elseif(USE_ROCM)
   target_link_libraries(device PRIVATE
     device_rocm
     hip::host
-    hip::device
     hip::hipfft
     roc::hipblas
     roc::hipsolver)
@@ -786,6 +805,19 @@ if(ENABLE_LIBRI)
 endif()
 if(ENABLE_JSON)
   target_link_libraries(${ABACUS_BIN_NAME} PRIVATE json_output)
+endif()
+
+# Some ROCm distributions export a serial dgemm_ from librocsolver.
+# Put the selected shared OpenBLAS before that transitive dependency. Keep
+# the usual transitive closure for static libraries and other BLAS providers.
+if(ENABLE_ROCSOLVER_K_BATCH AND "BLAS::BLAS" IN_LIST _abacus_linalg_libs)
+  get_target_property(_host_blas BLAS::BLAS INTERFACE_LINK_LIBRARIES)
+  foreach(_provider IN LISTS _host_blas)
+    if(_provider MATCHES "/libopenblas[^/]*[.]so([.][0-9]+)*$")
+      target_link_libraries(${ABACUS_BIN_NAME} PRIVATE "${_provider}")
+    endif()
+  endforeach()
+  unset(_host_blas)
 endif()
 
 # External closure: feature consumers precede numerical providers and runtimes.
